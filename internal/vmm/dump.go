@@ -58,7 +58,7 @@ func (m *Manager) KDDump(ctx context.Context, targetID string, o KDDumpOptions) 
 	if o.Wait <= 0 {
 		o.Wait = 10 * time.Minute
 	}
-	file, n, d, err := m.dumpGuest(ctx, tvm)
+	file, n, d, err := m.dumpGuest(ctx, tvm, "win-dmp", ".dmp")
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +118,9 @@ func (m *Manager) KDDump(ctx context.Context, targetID string, o KDDumpOptions) 
 
 // dumpGuest writes a win-dmp of vm into its run dir, replacing the previous
 // one (a dump is as large as the VM's RAM).
-func (m *Manager) dumpGuest(ctx context.Context, vm *VM) (string, int64, time.Duration, error) {
+// dumpGuest has QEMU write the guest's memory to run/dumps/<timestamp><ext>
+// in format ("win-dmp" or "elf"), replacing earlier dumps of the VM.
+func (m *Manager) dumpGuest(ctx context.Context, vm *VM, format, ext string) (string, int64, time.Duration, error) {
 	q, err := vm.QMP()
 	if err != nil {
 		return "", 0, 0, err
@@ -128,17 +130,17 @@ func (m *Manager) dumpGuest(ctx context.Context, vm *VM) (string, int64, time.Du
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", 0, 0, err
 	}
-	name := time.Now().UTC().Format("20060102T150405") + ".dmp"
+	name := time.Now().UTC().Format("20060102T150405") + ext
 	start := time.Now()
 	dctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
 	err = q.Execute(dctx, "dump-guest-memory", map[string]any{
-		"paging": false, "protocol": "file:" + runInGuest + "/dumps/" + name, "format": "win-dmp",
+		"paging": false, "protocol": "file:" + runInGuest + "/dumps/" + name, "format": format,
 	}, nil)
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		msg := err.Error()
-		if strings.Contains(msg, "vmcoreinfo") || strings.Contains(msg, "header") {
+		if format == "win-dmp" && (strings.Contains(msg, "vmcoreinfo") || strings.Contains(msg, "header")) {
 			return "", 0, 0, fmt.Errorf("%w (needs the VM's vmcoreinfo device, added to VMs created by this qfa version, and the guest's fwcfg driver from the virtio-win guest tools)", err)
 		}
 		return "", 0, 0, err

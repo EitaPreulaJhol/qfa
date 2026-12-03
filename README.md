@@ -225,6 +225,32 @@ bin/qfa call dbg_backtrace '{"vm_id":"<id>"}'
 bin/qfa call dbg_command '{"vm_id":"<id>","command":"next"}'
 ```
 
+### Linux crash dumps
+
+`linux_dump` has QEMU write the VM's memory as an ELF dump (a few seconds for
+4 GB, from outside the guest: no kdump, works on a panicked or wedged VM) and
+analyzes it inside qfa-server with [crash](https://github.com/crash-utility/crash)
+9 and [drgn](https://github.com/osandov/drgn), against the kernel build's
+`vmlinux` and the `.ko` files of `module_builds`. The dump is kept in the VM's
+run dir, so follow-up calls take ~6 s and the VM may be restored meanwhile
+(`new: true` takes another).
+
+```sh
+# in the guest first, so the faulting task stays frozen in the dump:
+#   echo 1 > /proc/sys/kernel/panic_on_oops
+bin/qfa call linux_dump '{"vm_id":"<id>","module_builds":["<module_build>"]}'
+#  -> fault: {rip: "qfa_hello_init+0x76/0xff0 [qfa_hello]", line: "Line 15 of qfa_hello.c", source: ...}
+#     outputs: sys, bt (insmod -> load_module -> do_one_initcall -> exception RIP), log | tail
+bin/qfa call linux_dump '{"vm_id":"<id>","commands":["bt -a","kmem -i","ps -m"]}'
+bin/qfa call linux_dump '{"vm_id":"<id>","drgn":"for t in for_each_task(prog): print(t.pid.value_(), t.comm.string_())"}'
+```
+
+Kernel builds from this qfa version set `CONFIG_FW_CFG_SYSFS`, and Linux VMs get
+a `vmcoreinfo` device, so the dump carries VMCOREINFO. Without
+`panic_on_oops` an oops kills only the task, which is gone from the dump; the
+log (and `fault`) still has the trace. Dumps are as large as the VM's RAM:
+on a slow disk, a snapshot restore right after one competes with it for I/O.
+
 Tip: `dbg_break oops_begin` stops the guest at any oops; `dbg_backtrace`
 continues past the exception entry using the saved `pt_regs` and reports the
 faulting line. `mem_read` reads virtual/physical memory without gdb.

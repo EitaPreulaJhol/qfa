@@ -51,6 +51,11 @@ Kernel/driver development:
    dbg_continue, dbg_backtrace, dbg_registers, dbg_eval and dbg_command (any gdb command,
    e.g. lx-dmesg, lx-lsmod, 'x/16gx $rsp'). Pass module_builds so breakpoints in your module
    resolve when it loads. mem_read reads memory without a debugger.
+ - linux_dump: post-mortem without a live debugger. QEMU dumps the VM's memory (seconds, works
+   on a panicked or hung VM) and crash/drgn analyze it on the host; the result names the faulting
+   line ("fault"). Follow-up calls reuse the dump, so the VM can be restored meanwhile. For the
+   faulting task's own stack in the dump, make oopses panic first
+   (echo 1 > /proc/sys/kernel/panic_on_oops); otherwise the task is gone and the log has the trace.
  - Windows: images with os "windows" boot with kernel debugging on COM2. kd_attach runs
    kd.exe in a second Windows VM (debugger_vm_id) wired to the target's debug port; then
    kd_command ('!analyze -v', 'k', 'lm', 'bp', 'g'...), kd_break and kd_detach. Copy test-signed
@@ -85,6 +90,7 @@ func New(mgr *vmm.Manager, bld *build.Builder, al *audit.Log) *Server {
 		&mcp.ServerOptions{Instructions: instructions})
 	s.register()
 	s.registerDebug()
+	s.registerLinuxDump()
 	s.registerKD()
 	s.registerWin()
 	return s

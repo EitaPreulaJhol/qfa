@@ -319,6 +319,11 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	}
 	if img.OS == "windows" {
 		windowsEnv(env, id, !o.NoHyperV, o.HvSyndbg)
+	} else {
+		// The kernel's qemu_fw_cfg driver (CONFIG_FW_CFG_SYSFS) hands QEMU
+		// its VMCOREINFO here, which dump-guest-memory embeds in the ELF
+		// dump: crash and drgn find KASLR offsets and the kernel version.
+		env["ARGUMENTS"] += " -device vmcoreinfo"
 	}
 	if img.BootMode != "" {
 		env["BOOT_MODE"] = img.BootMode

@@ -181,3 +181,36 @@ func (s *Server) registerDebug() {
 			return nil, out, nil
 		})
 }
+
+type linuxDumpIn struct {
+	VMID         string   `json:"vm_id" jsonschema:"Linux VM id"`
+	KernelBuild  string   `json:"kernel_build,omitempty" jsonschema:"kernel build whose vmlinux matches the dump (default: the build the VM booted)"`
+	ModuleBuilds []string `json:"module_builds,omitempty" jsonschema:"module build ids whose .ko symbols to load (mod -s in crash, -s in drgn)"`
+	Commands     []string `json:"commands,omitempty" jsonschema:"crash commands, run in order in one session, e.g. 'bt', 'bt -a', 'log | tail -n 100', 'ps', 'kmem -i', 'dis -l qfa_hello_init', 'struct task_struct.comm,pid ffff...', 'sym <addr>'. Default: sys, bt, log | tail -n 60"`
+	Drgn         string   `json:"drgn,omitempty" jsonschema:"a drgn script (Python; prog is the dump, helpers from drgn.helpers.linux are imported), e.g. 'for t in for_each_task(prog): print(t.pid.value_(), t.comm.string_())'"`
+	New          bool     `json:"new,omitempty" jsonschema:"take a new dump even if the VM already has one (default: reuse the VM's last dump, so follow-up commands are fast)"`
+	MaxBytes     int      `json:"max_bytes,omitempty" jsonschema:"cap on output (default 65536, max 524288)"`
+}
+
+func (s *Server) registerLinuxDump() {
+	addTool(s, &mcp.Tool{Name: "linux_dump", Description: "Linux crash dump analysis: QEMU writes an ELF dump of the VM's memory (taken from outside the guest; works on a panicked or hung VM, no kdump needed) and qfa analyzes it on the host with crash and/or drgn against the kernel build's vmlinux. The dump is kept, so follow-up calls reuse it (pass new=true for a fresh one) while the VM is restored or keeps running. Needs a VM booted from a qfa kernel build; builds made by this qfa version carry VMCOREINFO in the dump (CONFIG_FW_CFG_SYSFS)."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in linuxDumpIn) (*mcp.CallToolResult, *vmm.LinuxDumpResult, error) {
+			var dirs, srcs []string
+			for _, id := range in.ModuleBuilds {
+				st, err := s.bld.Get(id)
+				if err != nil {
+					return nil, nil, err
+				}
+				if st.Kind != "module" {
+					return nil, nil, fmt.Errorf("build %s is not a module build", id)
+				}
+				dirs = append(dirs, st.ArtifactDir)
+				srcs = append(srcs, st.Src)
+			}
+			res, err := s.mgr.LinuxDump(ctx, in.VMID, vmm.LinuxDumpOptions{
+				KernelBuild: in.KernelBuild, ModuleDirs: dirs, ModuleSrcs: srcs, Commands: in.Commands, Drgn: in.Drgn,
+				New: in.New, MaxBytes: capInt(in.MaxBytes, 64<<10, 512<<10),
+			})
+			return nil, res, err
+		})
+}
