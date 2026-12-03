@@ -694,7 +694,7 @@ func (m *Manager) KDDrop(ctx context.Context, id string) bool {
 // kdnetPrepareDebugger gives the debugger VM's bridged e1000e the KDNET host
 // address and lets kd's UDP port through the firewall.
 func kdnetPrepareDebugger(ctx context.Context, dvm *VM) error {
-	mac := strings.ToUpper(strings.ReplaceAll(kdnetMAC(dvm.ID), ":", "-"))
+	mac := strings.ToUpper(strings.ReplaceAll(kdnetMAC(dvm.macID()), ":", "-"))
 	script := fmt.Sprintf(`$ErrorActionPreference='Stop'
 $a = Get-NetAdapter | Where-Object { $_.MacAddress -eq '%s' }
 if (-not $a) { throw 'KDNET NIC %s not found' }

@@ -37,6 +37,34 @@ bin/qfa call events_wait '{"vm_id":"<id>","types":["crash"],"timeout_s":60}'
 bin/qfa call snapshot_restore '{"vm_id":"<id>","name":"pre-load"}'
 ```
 
+### Parallel forks
+
+`vm_fork` clones a VM's current state into 1–8 new VMs that continue from the
+same instant (same RAM, devices, CPU state and disk contents), so an agent can
+try hypotheses or parameters side by side instead of restoring one VM in
+series:
+
+```sh
+bin/qfa call snapshot_restore '{"vm_id":"<id>","name":"pre-load"}'   # optional: fork from a snapshot
+bin/qfa call vm_fork '{"vm_id":"<id>","count":3}'                    # -> clones: [...]
+bin/qfa call guest_exec '{"vm_id":"<clone1>","shell":"insmod /root/mydrv.ko mode=1"}'
+bin/qfa call guest_exec '{"vm_id":"<clone2>","shell":"insmod /root/mydrv.ko mode=2"}'
+```
+
+The source is paused while its state is captured, then continues: its top
+disk layer (what the VM wrote over its base image) is frozen into a read-only
+file with `blockdev-backup sync=top`, and its RAM and device state is saved
+once by a migration to a file (`mapped-ram`, so zero pages are skipped). Each
+clone gets a copy-on-write overlay on that layer (shared through hard links,
+freed with the last clone) and loads the state with `-incoming`, which takes
+seconds. Clones keep the source's NIC MACs (QEMU refuses device state whose
+PCI config differs), start without snapshots, and are ordinary VMs
+(`fork_of` in `vm_status`); forks of forks work. The pause is dominated by
+writing the state, about the guest's RAM in use: seconds on an NVMe disk,
+minutes on a slow one (measured: 4 GB Windows guest, 345 s on a SATA SSD
+writing 17 MB/s). VMs with `hv_syndbg` (not migratable) or with kd attached
+cannot be forked.
+
 ## Kernel and driver development
 
 Set `QFA_WORKSPACES` (colon-separated host directories) in `deploy/.env`.

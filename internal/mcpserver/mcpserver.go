@@ -37,6 +37,8 @@ Typical loop:
     On a crash the VM is paused (panic=pause) so its state can be inspected.
  6. snapshot_restore "pre-load" to try the next hypothesis in seconds, without rebooting.
  7. vm_destroy when done.
+ vm_fork clones a VM's current state into up to 8 VMs continuing from the same instant: try
+ several hypotheses in parallel instead of restoring in series.
 
 Kernel/driver development:
  - build_linux_kernel builds a tree from a host workspace (debug baseline: DWARF5 debug info,
@@ -93,6 +95,7 @@ func New(mgr *vmm.Manager, bld *build.Builder, al *audit.Log) *Server {
 	s.register()
 	s.registerDebug()
 	s.registerLinuxDump()
+	s.registerFork()
 	s.registerKD()
 	s.registerWin()
 	return s
@@ -724,4 +727,23 @@ func tail(s string, max int) string {
 		return s
 	}
 	return "…" + s[len(s)-max:]
+}
+
+type vmForkIn struct {
+	VMID  string   `json:"vm_id" jsonschema:"VM to fork"`
+	Count int      `json:"count,omitempty" jsonschema:"number of clones, 1-8 (default 1)"`
+	Names []string `json:"names,omitempty" jsonschema:"optional names, one per clone"`
+	Start *bool    `json:"start,omitempty" jsonschema:"resume the clones (default true); false leaves them paused at the fork point"`
+}
+
+func (s *Server) registerFork() {
+	addTool(s, &mcp.Tool{Name: "vm_fork", Description: "Clone a VM's current state (RAM, devices, CPU, disk) into 1-8 new VMs that continue from the same instant, to try hypotheses or parameters in parallel instead of restoring one VM in series. The source is paused only while its state is captured (seconds) and then continues as before. Clones share the disk copy-on-write, start without snapshots (take one) and are independent VMs (vm_destroy each). To fork from a snapshot, snapshot_restore it on the source first. Not for VMs with hv_syndbg or with kd attached."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in vmForkIn) (*mcp.CallToolResult, *vmm.ForkResult, error) {
+			start := in.Start == nil || *in.Start
+			if in.Count == 0 {
+				in.Count = 1
+			}
+			res, err := s.mgr.Fork(ctx, in.VMID, vmm.ForkOptions{Count: in.Count, Names: in.Names, Start: start})
+			return nil, res, err
+		})
 }

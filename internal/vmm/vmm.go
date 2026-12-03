@@ -71,21 +71,26 @@ type Image struct {
 
 // Meta is the persisted description of a VM.
 type Meta struct {
-	ID            string    `json:"id"`
-	Name          string    `json:"name,omitempty"`
-	Image         string    `json:"image"`
-	OS            string    `json:"os"`
-	ContainerID   string    `json:"container_id"`
-	ContainerName string    `json:"container_name"`
-	RAM           string    `json:"ram"`
-	CPUs          int       `json:"cpus"`
-	Network       string    `json:"network"`
-	DiskGiB       int       `json:"disk_gib"`
-	Kernel        string    `json:"kernel_build,omitempty"`
-	KernelAppend  string    `json:"kernel_append,omitempty"`
-	NoHyperV      bool      `json:"no_hyperv,omitempty"`
-	HvSyndbg      bool      `json:"hv_syndbg,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
+	ID            string `json:"id"`
+	Name          string `json:"name,omitempty"`
+	Image         string `json:"image"`
+	OS            string `json:"os"`
+	ContainerID   string `json:"container_id"`
+	ContainerName string `json:"container_name"`
+	RAM           string `json:"ram"`
+	CPUs          int    `json:"cpus"`
+	Network       string `json:"network"`
+	DiskGiB       int    `json:"disk_gib"`
+	Kernel        string `json:"kernel_build,omitempty"`
+	KernelAppend  string `json:"kernel_append,omitempty"`
+	NoHyperV      bool   `json:"no_hyperv,omitempty"`
+	HvSyndbg      bool   `json:"hv_syndbg,omitempty"`
+	ForkOf        string `json:"fork_of,omitempty"`
+	// MACOf is the VM id the NIC MACs derive from: a clone keeps its
+	// source's, since QEMU refuses to load device state whose PCI config
+	// (e1000e's serial number comes from the MAC) differs.
+	MACOf     string    `json:"mac_of,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // VM is a running (or recovered) VM.
@@ -214,6 +219,9 @@ type CreateOptions struct {
 	// HvSyndbg adds QEMU's Hyper-V synthetic debugger (KDNET transport
 	// "syndbg"). QEMU marks it non-migratable: such a VM cannot snapshot.
 	HvSyndbg bool
+
+	kernelCmdline string    // full kernel command line (clones repeat their source's)
+	fork          *forkSpec // set by Fork
 }
 
 var kernelBuildRe = regexp.MustCompile(`^[0-9a-f]{8}$`)
@@ -236,6 +244,9 @@ func (m *Manager) writeKernelConfig(dir string, img *Image, o CreateOptions) (st
 	app := "console=ttyS0,115200 root=" + root + " rw nokaslr"
 	if o.KernelAppend != "" {
 		app += " " + o.KernelAppend
+	}
+	if o.kernelCmdline != "" {
+		app = o.kernelCmdline
 	}
 	if strings.ContainsAny(app, "\"\n\\") {
 		return "", fmt.Errorf("kernel_append must not contain quotes, backslashes or newlines")
@@ -286,8 +297,22 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	cleanup := func() { _ = os.RemoveAll(dir) }
 
 	overlay := filepath.Join(dir, "disk", "data.qcow2")
+	backing := "/base/" + img.File
+	if o.fork != nil {
+		for _, l := range o.fork.layers {
+			if err := os.Link(l, filepath.Join(dir, "disk", filepath.Base(l))); err != nil {
+				cleanup()
+				return nil, fmt.Errorf("link fork layer: %w", err)
+			}
+		}
+		if err := os.Link(o.fork.state, filepath.Join(dir, "run", forkStateFile)); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("link fork state: %w", err)
+		}
+		backing = o.fork.top
+	}
 	if out, err := exec.CommandContext(ctx, "qemu-img", "create", "-q", "-u", "-f", "qcow2", "-F", "qcow2",
-		"-b", "/base/"+img.File, overlay, fmt.Sprintf("%dG", o.DiskGiB)).CombinedOutput(); err != nil {
+		"-b", backing, overlay, fmt.Sprintf("%dG", o.DiskGiB)).CombinedOutput(); err != nil {
 		cleanup()
 		return nil, fmt.Errorf("qemu-img create: %v: %s", err, out)
 	}
@@ -317,13 +342,20 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		}
 		env["ARGUMENTS"] += " -readconfig " + runInGuest + "/kernel.cfg"
 	}
+	macOf := ""
+	if o.fork != nil {
+		macOf = o.fork.macOf
+	}
 	if img.OS == "windows" {
-		windowsEnv(env, id, !o.NoHyperV, o.HvSyndbg)
+		windowsEnv(env, firstNonEmpty(macOf, id), !o.NoHyperV, o.HvSyndbg)
 	} else {
 		// The kernel's qemu_fw_cfg driver (CONFIG_FW_CFG_SYSFS) hands QEMU
 		// its VMCOREINFO here, which dump-guest-memory embeds in the ELF
 		// dump: crash and drgn find KASLR offsets and the kernel version.
 		env["ARGUMENTS"] += " -device vmcoreinfo"
+	}
+	if o.fork != nil {
+		env["ARGUMENTS"] += " -incoming defer"
 	}
 	if img.BootMode != "" {
 		env["BOOT_MODE"] = img.BootMode
@@ -395,6 +427,17 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	if err := m.attach(ctx, vm, 5*time.Minute); err != nil {
 		logs, _ := m.cfg.Docker.Logs(context.WithoutCancel(ctx), cid, 30)
 		return fail(fmt.Errorf("%w\ncontainer log tail:\n%s", err, serial.Clean(logs)))
+	}
+	if o.fork != nil {
+		vm.ForkOf, vm.MACOf = o.fork.of, macOf
+		_ = vm.saveMeta()
+		lctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		err := loadForkState(lctx, vm)
+		cancel()
+		if err != nil {
+			logs, _ := m.cfg.Docker.Logs(context.WithoutCancel(ctx), cid, 30)
+			return fail(fmt.Errorf("load fork state: %w\ncontainer log tail:\n%s", err, serial.Clean(logs)))
+		}
 	}
 	m.mu.Lock()
 	m.vms[id] = vm
@@ -730,4 +773,14 @@ func windowsEnv(env map[string]string, id string, hyperV, syndbg bool) {
 func kdnetMAC(id string) string {
 	h := sha256.Sum256([]byte(id))
 	return fmt.Sprintf("52:54:00:%02x:%02x:%02x", h[0], h[1], h[2])
+}
+
+// macID is the id this VM's NIC MACs derive from.
+func (vm *VM) macID() string { return firstNonEmpty(vm.MACOf, vm.ID) }
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
