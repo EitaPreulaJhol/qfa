@@ -5,7 +5,7 @@ DOCKER_GO = docker run --rm -u $$(id -u):$$(id -g) -e HOME=/tmp \
 	-v $(CURDIR):/w -w /w $(GO_IMAGE)
 COMPOSE = docker compose -f deploy/docker-compose.yml --env-file deploy/.env
 
-.PHONY: build winhelper test vet fmt tidy image build-images up down logs
+.PHONY: build winhelper test vet fmt tidy image build-images up down logs e2e
 
 WINHELPER = internal/winhelper/qfa-winhelper.exe
 
@@ -20,11 +20,15 @@ test: winhelper
 	$(DOCKER_GO) go test -race ./...
 
 vet: winhelper
-	$(DOCKER_GO) sh -c 'go vet ./... && GOOS=windows go vet ./cmd/qfa-winhelper'
+	$(DOCKER_GO) sh -c 'go vet ./... && go vet -tags e2e ./e2e && GOOS=windows go vet ./cmd/qfa-winhelper'
 
+# End-to-end scenarios against the running stack (real VMs; tens of minutes).
+# RUN=TestLinux to pick one; QFA_E2E_KERNEL=<build id> reuses a kernel build.
+e2e:
+	./scripts/e2e.sh "$(RUN)"
 
 fmt:
-	$(DOCKER_GO) gofmt -w cmd internal
+	$(DOCKER_GO) gofmt -w cmd internal e2e
 
 tidy:
 	$(DOCKER_GO) go mod tidy

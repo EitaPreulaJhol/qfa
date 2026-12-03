@@ -1,0 +1,333 @@
+//go:build e2e
+
+// Package e2e replays qfa's end-to-end scenarios against a running
+// qfa-server (make e2e): real VMs, real builds, real crashes. Every scenario
+// checks what an agent would rely on, e.g. that a dump analysis names the
+// faulting source line. They take minutes each.
+//
+// Environment:
+//
+//	QFA_URL           MCP endpoint (default http://127.0.0.1:7700/mcp)
+//	QFA_E2E_WS        workspace dir holding copies of examples/ (set by scripts/e2e.sh)
+//	QFA_E2E_KERNEL    reuse this kernel build instead of building QFA_E2E_LINUX_SRC
+//	QFA_E2E_LINUX_SRC Linux source tree inside a workspace (built with preset kasan)
+package e2e
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+var (
+	sessOnce sync.Once
+	sess     *mcp.ClientSession
+	sessErr  error
+)
+
+type obj = map[string]any
+
+func session(t *testing.T) *mcp.ClientSession {
+	t.Helper()
+	sessOnce.Do(func() {
+		url := os.Getenv("QFA_URL")
+		if url == "" {
+			url = "http://127.0.0.1:7700/mcp"
+		}
+		c := mcp.NewClient(&mcp.Implementation{Name: "qfa-e2e", Version: "0.1.0"}, nil)
+		sess, sessErr = c.Connect(context.Background(), &mcp.StreamableClientTransport{Endpoint: url}, nil)
+	})
+	if sessErr != nil {
+		t.Fatalf("connect to qfa-server: %v", sessErr)
+	}
+	return sess
+}
+
+// call runs a tool and returns its structured result; a tool error fails
+// the test unless allowErr.
+func callE(t *testing.T, tool string, args obj, allowErr bool) (obj, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Minute)
+	defer cancel()
+	start := time.Now()
+	res, err := session(t).CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
+	if err != nil {
+		t.Fatalf("%s: %v", tool, err)
+	}
+	out := obj{}
+	if res.StructuredContent != nil {
+		b, _ := json.Marshal(res.StructuredContent)
+		_ = json.Unmarshal(b, &out)
+	}
+	t.Logf("%s (%.1fs)", tool, time.Since(start).Seconds())
+	if res.IsError {
+		var msg strings.Builder
+		for _, c := range res.Content {
+			if tc, ok := c.(*mcp.TextContent); ok {
+				msg.WriteString(tc.Text)
+			}
+		}
+		if !allowErr {
+			t.Fatalf("%s %v: %s", tool, args, msg.String())
+		}
+		return out, fmt.Errorf("%s", msg.String())
+	}
+	return out, nil
+}
+
+// fire starts a call in the background and ignores its result: for guest
+// commands that hang on a breakpoint or take the guest down.
+func fire(t *testing.T, tool string, args obj) {
+	s := session(t)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		_, _ = s.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
+	}()
+}
+
+func call(t *testing.T, tool string, args obj) obj {
+	t.Helper()
+	out, _ := callE(t, tool, args, false)
+	return out
+}
+
+func str(v any, path ...string) string {
+	for _, p := range path {
+		m, _ := v.(map[string]any)
+		v = m[p]
+	}
+	switch x := v.(type) {
+	case string:
+		return x
+	case nil:
+		return ""
+	default:
+		b, _ := json.Marshal(x)
+		return string(b)
+	}
+}
+
+func ws(t *testing.T, name string) string {
+	t.Helper()
+	dir := os.Getenv("QFA_E2E_WS")
+	if dir == "" {
+		t.Skip("QFA_E2E_WS not set (run through make e2e)")
+	}
+	return filepath.Join(dir, name)
+}
+
+func hasImage(t *testing.T, name string) bool {
+	out := call(t, "vm_list_images", obj{})
+	return strings.Contains(str(out), `"name":"`+name+`"`)
+}
+
+func build(t *testing.T, tool string, args obj) string {
+	t.Helper()
+	args["wait_s"] = 1800
+	out := call(t, tool, args)
+	if str(out, "state") != "succeeded" {
+		t.Fatalf("%s: %s\n%s", tool, str(out, "state"), str(out, "log_tail"))
+	}
+	return str(out, "build_id")
+}
+
+func createVM(t *testing.T, args obj) string {
+	t.Helper()
+	id := str(call(t, "vm_create", args), "vm", "id")
+	t.Cleanup(func() { callE(t, "vm_destroy", obj{"vm_id": id}, true) })
+	return id
+}
+
+// lastSeq is the VM's latest event, so that waitCrash only sees new ones.
+func lastSeq(t *testing.T, vm string) float64 {
+	t.Helper()
+	n, _ := call(t, "events_wait", obj{"vm_id": vm})["last_seq"].(float64)
+	return n
+}
+
+func waitCrash(t *testing.T, vm string, after float64, timeout int, types ...string) string {
+	t.Helper()
+	if len(types) == 0 {
+		types = []string{"crash"}
+	}
+	out := call(t, "events_wait", obj{"vm_id": vm, "types": types, "after_seq": after, "timeout_s": timeout})
+	t.Logf("events after %v: %s", after, str(out, "events"))
+	s := str(out, "events")
+	if s == "" || s == "null" || s == "[]" {
+		t.Fatalf("no crash event within %ds", timeout)
+	}
+	return s
+}
+
+func shell(t *testing.T, vm, cmd string) string {
+	t.Helper()
+	return str(call(t, "guest_exec", obj{"vm_id": vm, "shell": cmd, "timeout_s": 60}), "stdout")
+}
+
+func winCmd(t *testing.T, vm, cmd string) (string, error) {
+	t.Helper()
+	out, err := callE(t, "guest_exec", obj{"vm_id": vm, "path": `C:\Windows\System32\cmd.exe`, "args": []string{"/c", cmd}, "timeout_s": 60}, true)
+	return str(out, "stdout"), err
+}
+
+// waitWinAgent waits for a Windows guest agent (boot, reboot).
+func waitWinAgent(t *testing.T, vm string) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Minute)
+	for time.Now().Before(deadline) {
+		if out, err := winCmd(t, vm, "echo ready"); err == nil && strings.Contains(out, "ready") {
+			return
+		}
+		time.Sleep(5 * time.Second)
+	}
+	t.Fatalf("guest agent of %s did not answer within 15 minutes", vm)
+}
+
+// resetWin reboots a bugchecked Windows VM.
+func resetWin(t *testing.T, vm string) {
+	t.Helper()
+	call(t, "qmp_command", obj{"vm_id": vm, "command": "system_reset"})
+	call(t, "qmp_command", obj{"vm_id": vm, "command": "cont"})
+	time.Sleep(20 * time.Second)
+	waitWinAgent(t, vm)
+	time.Sleep(10 * time.Second) // services after the agent
+}
+
+func must(t *testing.T, what, s string, re string) {
+	t.Helper()
+	if !regexp.MustCompile(re).MatchString(s) {
+		t.Fatalf("%s: %q not found in:\n%s", what, re, s)
+	}
+}
+
+// TestLinux: kernel and module builds, gdb with a pending breakpoint in
+// module_init, an oops with panic_on_oops, dump analysis naming the source
+// line, and a fork that continues from the same instant.
+func TestLinux(t *testing.T) {
+	if !hasImage(t, "debian12-dbg") {
+		t.Skip("no debian12-dbg image")
+	}
+	kernel := os.Getenv("QFA_E2E_KERNEL")
+	if kernel == "" {
+		src := os.Getenv("QFA_E2E_LINUX_SRC")
+		if src == "" {
+			t.Skip("set QFA_E2E_KERNEL or QFA_E2E_LINUX_SRC")
+		}
+		kernel = build(t, "build_linux_kernel", obj{"src": src, "preset": "kasan"})
+	}
+	mod := build(t, "build_linux_module", obj{"src": ws(t, "linux/qfa_hello"), "kernel_build": kernel})
+	vm := createVM(t, obj{"image": "debian12-dbg", "kernel": kernel, "name": "e2e-linux", "wait_for_serial": ":~# $"})
+	call(t, "guest_file_push", obj{"vm_id": vm, "build_id": mod, "file": "qfa_hello.ko", "dest": "/root/qfa_hello.ko"})
+	shell(t, vm, "echo before-fork > /root/marker; sync")
+
+	t.Run("fork", func(t *testing.T) {
+		out := call(t, "vm_fork", obj{"vm_id": vm, "count": 1})
+		var clones []string
+		_ = json.Unmarshal([]byte(str(out, "clones")), &clones)
+		if len(clones) != 1 {
+			t.Fatalf("clones: %v", out)
+		}
+		t.Cleanup(func() { callE(t, "vm_destroy", obj{"vm_id": clones[0]}, true) })
+		must(t, "clone marker", shell(t, clones[0], "cat /root/marker"), "before-fork")
+		shell(t, clones[0], "echo clone > /root/marker")
+		must(t, "source unaffected", shell(t, vm, "cat /root/marker"), "before-fork")
+	})
+
+	call(t, "snapshot_create", obj{"vm_id": vm, "name": "clean"})
+
+	t.Run("gdb", func(t *testing.T) {
+		call(t, "dbg_attach", obj{"vm_id": vm, "module_builds": []string{mod}})
+		defer callE(t, "dbg_detach", obj{"vm_id": vm}, true)
+		call(t, "dbg_break", obj{"vm_id": vm, "location": "qfa_hello_init"})
+		call(t, "dbg_continue", obj{"vm_id": vm, "wait_s": 1})
+		fire(t, "guest_exec", obj{"vm_id": vm, "shell": "insmod /root/qfa_hello.ko boom=1", "timeout_s": 120})
+		out := call(t, "dbg_continue", obj{"vm_id": vm, "wait_s": 60})
+		must(t, "breakpoint", str(out, "stop", "reason"), "breakpoint-hit")
+		must(t, "boom", str(call(t, "dbg_command", obj{"vm_id": vm, "command": "print boom"}), "output"), `= 1`)
+		call(t, "dbg_break", obj{"vm_id": vm, "location": "oops_begin"})
+		call(t, "dbg_continue", obj{"vm_id": vm, "wait_s": 60})
+		bt := str(call(t, "dbg_backtrace", obj{"vm_id": vm}))
+		must(t, "unwound to the faulting line", bt, `qfa_hello_init[^}]*"line":"15"`)
+	})
+
+	call(t, "snapshot_restore", obj{"vm_id": vm, "name": "clean"})
+
+	t.Run("dump", func(t *testing.T) {
+		seq := lastSeq(t, vm)
+		fire(t, "guest_exec", obj{"vm_id": vm, "shell": "echo 1 > /proc/sys/kernel/panic_on_oops; insmod /root/qfa_hello.ko boom=1", "timeout_s": 30})
+		must(t, "crash event", waitCrash(t, vm, seq, 120, "kernel_panic"), "kernel_panic")
+		out := call(t, "linux_dump", obj{"vm_id": vm, "module_builds": []string{mod}, "new": true})
+		must(t, "fault rip", str(out, "fault", "rip"), `^qfa_hello_init\+`)
+		must(t, "fault line", str(out, "fault", "line"), `Line 15 of .*qfa_hello\.c`)
+		must(t, "bt of the faulting task", str(out, "outputs"), `COMMAND: \\"insmod\\"[\s\S]*do_init_module`)
+		out = call(t, "linux_dump", obj{"vm_id": vm, "module_builds": []string{mod}, "drgn": "print(prog['boom'].value_())"})
+		if str(out, "taken") != "false" {
+			t.Errorf("the second call should reuse the dump")
+		}
+		must(t, "drgn", str(out, "drgn_output"), `^1\s*$`)
+	})
+}
+
+// TestWindows: a WDM driver crash analyzed from a dump, Driver Verifier
+// catching a pool overrun, and a PnP KMDF driver crashing in its power-up
+// callback.
+func TestWindows(t *testing.T) {
+	if !hasImage(t, "windows-11-dbg") {
+		t.Skip("no windows-11-dbg image")
+	}
+	wdm := build(t, "build_windows_driver", obj{"src": ws(t, "windows/qfa_hello_win")})
+	kmdf := build(t, "build_windows_driver", obj{"src": ws(t, "windows/qfa_kmdf_pnp"), "kmdf": "1.33"})
+	target := createVM(t, obj{"image": "windows-11-dbg", "name": "e2e-target", "ram": "4G", "cpus": 4})
+	dbg := createVM(t, obj{"image": "windows-11-dbg", "name": "e2e-dbg", "ram": "4G", "cpus": 4})
+	waitWinAgent(t, target)
+	waitWinAgent(t, dbg)
+
+	dump := func(t *testing.T) obj {
+		t.Helper()
+		out := call(t, "kd_dump", obj{"vm_id": target, "debugger_vm_id": dbg, "command": "!analyze -v"})
+		t.Cleanup(func() { callE(t, "kd_detach", obj{"vm_id": target}, true) })
+		if str(out, "state") != "broken" {
+			t.Fatalf("kd did not open the dump: %v", out)
+		}
+		return out
+	}
+
+	t.Run("wdm_crash", func(t *testing.T) {
+		seq := lastSeq(t, target)
+		callE(t, "win_driver_load", obj{"vm_id": target, "build_id": wdm, "params": obj{"Boom": 1}}, true)
+		waitCrash(t, target, seq, 120)
+		out := dump(t)
+		must(t, "bucket", str(out, "command_output"), `Failure\.Bucket\s*\n\s*Value: \S*qfa_hello_win!DriverEntry`)
+		resetWin(t, target)
+	})
+
+	t.Run("verifier", func(t *testing.T) {
+		seq := lastSeq(t, target)
+		callE(t, "win_driver_load", obj{"vm_id": target, "build_id": wdm, "params": obj{"Boom": 2}, "verifier": "standard"}, true)
+		waitCrash(t, target, seq, 120)
+		out := dump(t)
+		must(t, "bugcheck", str(out, "command_output"), `BUGCHECK_CODE:\s*c1`)
+		must(t, "stack", str(out, "bugcheck_stack"), `DifExFreePoolWithTagWrapper[\s\S]*qfa_hello_win!DriverEntry`)
+		resetWin(t, target)
+		out = call(t, "win_driver_load", obj{"vm_id": target, "build_id": wdm, "verifier": "off", "no_start": true})
+		must(t, "verifier off", str(out, "verifier"), "turned off")
+	})
+
+	t.Run("kmdf_pnp", func(t *testing.T) {
+		seq := lastSeq(t, target)
+		callE(t, "win_driver_load", obj{"vm_id": target, "build_id": kmdf, "pnp": true, "params": obj{"Boom": 2}}, true)
+		waitCrash(t, target, seq, 120)
+		out := dump(t)
+		must(t, "bucket", str(out, "command_output"), `Failure\.Bucket\s*\n\s*Value: \S*qfa_kmdf_pnp!qfaEvtD0Entry`)
+	})
+}
