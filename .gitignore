@@ -1,0 +1,5 @@
+.cache/
+bin/
+data/
+deploy/.env
+internal/winhelper/qfa-winhelper.exe

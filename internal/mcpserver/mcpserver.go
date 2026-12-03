@@ -1,0 +1,719 @@
+// Package mcpserver exposes qfa to agents as MCP tools.
+package mcpserver
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"qfa/internal/audit"
+	"qfa/internal/build"
+	"qfa/internal/events"
+	"qfa/internal/serial"
+	"qfa/internal/vmm"
+)
+
+// Version is reported to MCP clients.
+var Version = "0.1.0-dev"
+
+const instructions = `qfa (QEMU for Agents) runs disposable QEMU/KVM virtual machines for low-level
+Linux and Windows kernel and driver work.
+
+Typical loop:
+ 1. vm_list_images, then vm_create (network "none" by default; the VM is isolated).
+ 2. Wait for boot with serial_send (expect a login prompt) or events_wait.
+ 3. snapshot_create "clean" once the guest is ready, and again right before loading
+    untrusted/experimental code ("pre-load").
+ 4. Load and exercise the driver/module (guest_exec if the guest agent is up, otherwise serial_send).
+ 5. events_wait with types ["crash"] to catch panics, oopses, KASAN reports and bugchecks.
+    On a crash the VM is paused (panic=pause) so its state can be inspected.
+ 6. snapshot_restore "pre-load" to try the next hypothesis in seconds, without rebooting.
+ 7. vm_destroy when done.
+
+Kernel/driver development:
+ - build_linux_kernel builds a tree from a host workspace (debug baseline: DWARF5 debug info,
+   gdb scripts, no KASLR, pvpanic; presets add KASAN/lockdep). Builds are asynchronous:
+   poll build_status with wait_s.
+ - vm_create with kernel=<build_id> boots that kernel directly on the image's root disk.
+ - build_linux_module builds an out-of-tree module against a kernel build; guest_file_push
+   copies the .ko into the VM (then insmod via guest_exec).
+ - For the image's own distro kernel, modules can also be built inside the guest if the
+   image has headers (see the image description).
+ - dbg_attach attaches gdb (vmlinux + Linux gdb scripts) to the VM's gdbstub; use dbg_break,
+   dbg_continue, dbg_backtrace, dbg_registers, dbg_eval and dbg_command (any gdb command,
+   e.g. lx-dmesg, lx-lsmod, 'x/16gx $rsp'). Pass module_builds so breakpoints in your module
+   resolve when it loads. mem_read reads memory without a debugger.
+ - Windows: images with os "windows" boot with kernel debugging on COM2. kd_attach runs
+   kd.exe in a second Windows VM (debugger_vm_id) wired to the target's debug port; then
+   kd_command ('!analyze -v', 'k', 'lm', 'bp', 'g'...), kd_break and kd_detach. Copy test-signed
+   drivers: build_windows_driver (C sources -> signed .sys + PDB; kmdf=1.15..1.33 for KMDF), then
+   win_driver_load (copy, register, params, sc start; pnp=true binds a PnP driver to a
+   root-enumerated test device so AddDevice and the PnP/power callbacks run). Every build's PDB is published to qfa's
+   symbol cache, so kd resolves mydrv!... without extra steps.
+   kdcom is slow (~10 KB/s, !analyze -v ~15 min); for KDNET (~13x faster) create the target
+   with no_hyperv=true, run kd_configure transport=net, then kd_attach transport=net (snapshots
+   still work). transport=syndbg (target created with hv_syndbg=true) is as fast and keeps the
+   Hyper-V enlightenments, but such a VM cannot be snapshotted.
+   For a crash (bugcheck, guest_panicked event) or any frozen state, kd_dump is fastest: QEMU
+   dumps the target's memory, qfa hot-plugs it into the debugger VM as a disk and kd opens it
+   (~10 s, no debug link, any transport); then kd_command and kd_detach as usual. Symbols come from qfa's
+   persistent cache (kd_symbols), so debugger VMs need no network.
+ - image_create_from_vm turns a prepared VM (packages installed, configured) into a new base image.
+
+Outputs are capped; use cursors (serial_read) and max_bytes to page through long output.`
+
+// Server wires MCP tools to the VM manager.
+type Server struct {
+	mgr   *vmm.Manager
+	bld   *build.Builder
+	audit *audit.Log
+	srv   *mcp.Server
+}
+
+// New builds the MCP server with all tools registered.
+func New(mgr *vmm.Manager, bld *build.Builder, al *audit.Log) *Server {
+	s := &Server{mgr: mgr, bld: bld, audit: al}
+	s.srv = mcp.NewServer(&mcp.Implementation{Name: "qfa", Title: "QEMU for Agents", Version: Version},
+		&mcp.ServerOptions{Instructions: instructions})
+	s.register()
+	s.registerDebug()
+	s.registerKD()
+	s.registerWin()
+	return s
+}
+
+// MCP returns the underlying MCP server.
+func (s *Server) MCP() *mcp.Server { return s.srv }
+
+func addTool[In, Out any](s *Server, t *mcp.Tool, h mcp.ToolHandlerFor[In, Out]) {
+	mcp.AddTool(s.srv, t, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, Out, error) {
+		start := time.Now()
+		res, out, err := h(ctx, req, in)
+		e := audit.Entry{Time: start.UTC(), Tool: t.Name, Args: redact(in), OK: err == nil, DurationMS: time.Since(start).Milliseconds()}
+		if req != nil && req.Session != nil {
+			e.Session = req.Session.ID()
+		}
+		if err != nil {
+			e.Error = err.Error()
+		}
+		if s.audit != nil {
+			s.audit.Write(e)
+		}
+		return res, out, err
+	})
+}
+
+// redact keeps audit lines small: large string fields (file contents) are
+// replaced by their size.
+func redact(in any) any {
+	b, err := json.Marshal(in)
+	if err != nil {
+		return nil
+	}
+	var m map[string]any
+	if json.Unmarshal(b, &m) != nil {
+		return in
+	}
+	for k, v := range m {
+		if str, ok := v.(string); ok && len(str) > 512 {
+			m[k] = fmt.Sprintf("<%d bytes>", len(str))
+		}
+	}
+	return m
+}
+
+func capInt(v, def, max int) int {
+	if v <= 0 {
+		return def
+	}
+	if v > max {
+		return max
+	}
+	return v
+}
+
+// ---------------------------------------------------------------- types
+
+type vmRef struct {
+	VMID string `json:"vm_id" jsonschema:"VM id returned by vm_create"`
+}
+
+type empty struct{}
+
+type imagesOut struct {
+	Images []vmm.Image `json:"images"`
+	Hint   string      `json:"hint,omitempty"`
+}
+
+type createIn struct {
+	Image    string `json:"image" jsonschema:"base image name from vm_list_images"`
+	Name     string `json:"name,omitempty" jsonschema:"free-form label for humans"`
+	RAM      string `json:"ram,omitempty" jsonschema:"guest RAM, e.g. 4G (default 4G)"`
+	CPUs     int    `json:"cpus,omitempty" jsonschema:"vCPUs (default 2)"`
+	Network  string `json:"network,omitempty" jsonschema:"none (default, fully isolated) or nat (outbound internet)"`
+	DiskGiB  int    `json:"disk_gib,omitempty" jsonschema:"disk size in GiB (default: base image size)"`
+	Kernel   string `json:"kernel,omitempty" jsonschema:"optional kernel build id (from build_linux_kernel) to boot directly instead of the image's own kernel"`
+	Append   string `json:"kernel_append,omitempty" jsonschema:"extra kernel command line for kernel boots (console=ttyS0, root= and nokaslr are already set)"`
+	NoHyperV bool   `json:"no_hyperv,omitempty" jsonschema:"Windows only: disable the Hyper-V enlightenments (slower guest). Required for a KDNET target (kd_configure transport=net), since with them Windows routes KDNET to a hypervisor channel QEMU does not provide"`
+	HvSyndbg bool   `json:"hv_syndbg,omitempty" jsonschema:"Windows only: add QEMU's Hyper-V synthetic debugger for kd transport syndbg (KDNET while keeping the enlightenments). QEMU cannot snapshot such a VM, so snapshot_create/restore will fail"`
+	WaitFor  string `json:"wait_for_serial,omitempty" jsonschema:"optional regex; return only after it appears on the serial console (e.g. 'login:')"`
+	WaitSecs int    `json:"wait_timeout_s,omitempty" jsonschema:"timeout for wait_for_serial (default 180)"`
+}
+
+type createOut struct {
+	VM          vmm.Meta `json:"vm"`
+	SerialSeen  string   `json:"serial_output,omitempty"`
+	WaitTimeout bool     `json:"wait_timed_out,omitempty"`
+}
+
+type vmListOut struct {
+	VMs []vmm.Meta `json:"vms"`
+}
+
+type okOut struct {
+	OK      bool   `json:"ok"`
+	Message string `json:"message,omitempty"`
+}
+
+type snapIn struct {
+	VMID      string `json:"vm_id" jsonschema:"VM id"`
+	Name      string `json:"name" jsonschema:"snapshot name ([A-Za-z0-9._-], max 64)"`
+	Overwrite bool   `json:"overwrite,omitempty" jsonschema:"replace an existing snapshot with the same name"`
+}
+
+type snapOut struct {
+	OK         bool   `json:"ok"`
+	DurationMS int64  `json:"duration_ms"`
+	Note       string `json:"note,omitempty"`
+}
+
+type snapListOut struct {
+	Snapshots []vmm.Snapshot `json:"snapshots"`
+}
+
+type serialReadIn struct {
+	VMID     string `json:"vm_id" jsonschema:"VM id"`
+	Cursor   *int64 `json:"cursor,omitempty" jsonschema:"absolute offset to read from (from a previous next_cursor or an event); omit to read the tail"`
+	MaxBytes int    `json:"max_bytes,omitempty" jsonschema:"default 16384, max 262144"`
+	Grep     string `json:"grep,omitempty" jsonschema:"optional regex; only matching lines are returned"`
+}
+
+type serialReadOut struct {
+	Output     string `json:"output"`
+	Cursor     int64  `json:"cursor"`
+	NextCursor int64  `json:"next_cursor"`
+	More       bool   `json:"more,omitempty"`
+	Dropped    bool   `json:"older_output_dropped,omitempty"`
+}
+
+type serialSendIn struct {
+	VMID     string `json:"vm_id" jsonschema:"VM id"`
+	Text     string `json:"text,omitempty" jsonschema:"text to type on the serial console"`
+	Newline  *bool  `json:"newline,omitempty" jsonschema:"append a newline (default true)"`
+	Expect   string `json:"expect,omitempty" jsonschema:"optional regex to wait for in the output that follows (e.g. a shell prompt '# $')"`
+	Timeout  int    `json:"timeout_s,omitempty" jsonschema:"timeout for expect (default 30, max 600)"`
+	MaxBytes int    `json:"max_bytes,omitempty" jsonschema:"cap on returned output (default 16384)"`
+}
+
+type serialSendOut struct {
+	Output     string `json:"output,omitempty"`
+	Matched    bool   `json:"matched"`
+	TimedOut   bool   `json:"timed_out,omitempty"`
+	NextCursor int64  `json:"next_cursor"`
+}
+
+type execIn struct {
+	VMID     string   `json:"vm_id" jsonschema:"VM id"`
+	Shell    string   `json:"shell,omitempty" jsonschema:"command line run through /bin/sh -c (Linux) or cmd.exe /c (Windows)"`
+	Path     string   `json:"path,omitempty" jsonschema:"executable to run directly (instead of shell)"`
+	Args     []string `json:"args,omitempty" jsonschema:"arguments for path"`
+	Stdin    string   `json:"stdin,omitempty" jsonschema:"data sent to stdin"`
+	Timeout  int      `json:"timeout_s,omitempty" jsonschema:"default 60, max 1800"`
+	MaxBytes int      `json:"max_bytes,omitempty" jsonschema:"cap per stream (default 32768); the tail is kept"`
+}
+
+type fileReadIn struct {
+	VMID     string `json:"vm_id" jsonschema:"VM id"`
+	Path     string `json:"path" jsonschema:"absolute guest path"`
+	MaxBytes int    `json:"max_bytes,omitempty" jsonschema:"default 65536, max 1048576"`
+}
+
+type fileReadOut struct {
+	Content  string `json:"content"`
+	Encoding string `json:"encoding" jsonschema:"utf8 or base64"`
+	Bytes    int    `json:"bytes"`
+	EOF      bool   `json:"eof"`
+}
+
+type fileWriteIn struct {
+	VMID     string `json:"vm_id" jsonschema:"VM id"`
+	Path     string `json:"path" jsonschema:"absolute guest path (created or truncated)"`
+	Content  string `json:"content" jsonschema:"file content"`
+	Encoding string `json:"encoding,omitempty" jsonschema:"utf8 (default) or base64"`
+}
+
+type eventsIn struct {
+	VMID    string   `json:"vm_id" jsonschema:"VM id"`
+	After   int64    `json:"after_seq,omitempty" jsonschema:"only events with seq greater than this (use the last seq you saw)"`
+	Types   []string `json:"types,omitempty" jsonschema:"filter by class (crash, lifecycle, snapshot) or type (kernel_panic, oops, kasan, guest_panicked, ...)"`
+	Timeout int      `json:"timeout_s,omitempty" jsonschema:"how long to wait for a matching event (default 0 = don't wait, max 1800)"`
+}
+
+type eventsOut struct {
+	Events  []events.Event `json:"events"`
+	LastSeq int64          `json:"last_seq"`
+}
+
+type commitIn struct {
+	VMID        string `json:"vm_id" jsonschema:"VM to turn into an image; it is powered off (ACPI) first"`
+	Name        string `json:"name" jsonschema:"new image name ([A-Za-z0-9._-])"`
+	Description string `json:"description,omitempty" jsonschema:"what the image contains, shown in vm_list_images"`
+}
+
+type commitOut struct {
+	Image vmm.Image `json:"image"`
+	Note  string    `json:"note"`
+}
+
+type kernelBuildIn struct {
+	Src         string   `json:"src" jsonschema:"absolute host path of the kernel source tree (must be inside QFA_WORKSPACES)"`
+	Preset      string   `json:"preset,omitempty" jsonschema:"default, kasan, lockdep or full"`
+	Config      []string `json:"config,omitempty" jsonschema:"extra Kconfig lines, e.g. CONFIG_DEBUG_LIST=y"`
+	Reconfigure bool     `json:"reconfigure,omitempty" jsonschema:"regenerate .config from defconfig + kvm_guest.config (otherwise the previous config of this tree is reused)"`
+	Jobs        int      `json:"jobs,omitempty" jsonschema:"parallel make jobs (default 8)"`
+	WaitSecs    int      `json:"wait_s,omitempty" jsonschema:"wait up to this long for the build to finish before returning (default 0, max 1800)"`
+}
+
+type moduleBuildIn struct {
+	Src      string `json:"src" jsonschema:"absolute host path of the module source (a kbuild Makefile with obj-m), inside QFA_WORKSPACES"`
+	Kernel   string `json:"kernel_build" jsonschema:"kernel build id to build against"`
+	WaitSecs int    `json:"wait_s,omitempty" jsonschema:"wait up to this long (default 120, max 1800)"`
+}
+
+type buildStatusIn struct {
+	BuildID  string `json:"build_id" jsonschema:"build id"`
+	WaitSecs int    `json:"wait_s,omitempty" jsonschema:"wait up to this long for the build to finish (default 0, max 1800)"`
+	LogLines int    `json:"log_lines,omitempty" jsonschema:"lines of build log to include (default 40, max 400)"`
+}
+
+type buildListOut struct {
+	Builds []build.Status `json:"builds"`
+}
+
+type pushIn struct {
+	VMID    string `json:"vm_id" jsonschema:"VM id"`
+	BuildID string `json:"build_id" jsonschema:"build whose artifact to copy"`
+	File    string `json:"file" jsonschema:"artifact file name, e.g. hello.ko"`
+	Dest    string `json:"dest" jsonschema:"absolute destination path in the guest"`
+}
+
+type qmpIn struct {
+	VMID      string         `json:"vm_id" jsonschema:"VM id"`
+	Command   string         `json:"command" jsonschema:"QMP command, e.g. query-status, stop, cont, system_reset, dump-guest-memory, human-monitor-command"`
+	Arguments map[string]any `json:"arguments,omitempty" jsonschema:"QMP arguments object"`
+}
+
+type qmpOut struct {
+	Return any `json:"return"`
+}
+
+// ---------------------------------------------------------------- tools
+
+func (s *Server) register() {
+	ro := &mcp.ToolAnnotations{ReadOnlyHint: true}
+
+	addTool(s, &mcp.Tool{Name: "vm_list_images", Description: "List base disk images VMs can be created from.", Annotations: ro},
+		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, imagesOut, error) {
+			imgs, err := s.mgr.Images(ctx)
+			out := imagesOut{Images: imgs}
+			if len(imgs) == 0 {
+				out.Hint = "no images: an operator must place <name>.qcow2 (and optional <name>.json) in the qfa images directory"
+			}
+			return nil, out, err
+		})
+
+	addTool(s, &mcp.Tool{Name: "vm_create", Description: "Create and boot a disposable VM from a base image (copy-on-write; the image is never modified). Returns once QEMU is up, or once wait_for_serial matches."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in createIn) (*mcp.CallToolResult, createOut, error) {
+			var re *regexp.Regexp
+			if in.WaitFor != "" {
+				var err error
+				if re, err = regexp.Compile(in.WaitFor); err != nil {
+					return nil, createOut{}, fmt.Errorf("wait_for_serial: %w", err)
+				}
+			}
+			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg})
+			if err != nil {
+				return nil, createOut{}, err
+			}
+			out := createOut{VM: vm.Meta}
+			if re != nil {
+				con, err := vm.Console()
+				if err != nil {
+					return nil, out, err
+				}
+				wctx, cancel := context.WithTimeout(ctx, time.Duration(capInt(in.WaitSecs, 180, 1800))*time.Second)
+				defer cancel()
+				text, _, err := con.WaitFor(wctx, 0, re)
+				out.SerialSeen = tail(text, 4096)
+				out.WaitTimeout = err != nil
+			}
+			return nil, out, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "vm_list", Description: "List VMs managed by qfa.", Annotations: ro},
+		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, vmListOut, error) {
+			out := vmListOut{VMs: []vmm.Meta{}}
+			for _, vm := range s.mgr.List() {
+				out.VMs = append(out.VMs, vm.Meta)
+			}
+			return nil, out, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "vm_status", Description: "Container state, QEMU run state (running, paused, guest-panicked, ...), guest agent availability, last event seq and serial cursor.", Annotations: ro},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in vmRef) (*mcp.CallToolResult, *vmm.Status, error) {
+			st, err := s.mgr.Status(ctx, in.VMID)
+			return nil, st, err
+		})
+
+	addTool(s, &mcp.Tool{Name: "vm_destroy", Description: "Kill the VM and delete its disk overlay and snapshots.", Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)}},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in vmRef) (*mcp.CallToolResult, okOut, error) {
+			if err := s.mgr.Destroy(ctx, in.VMID); err != nil {
+				return nil, okOut{}, err
+			}
+			return nil, okOut{OK: true}, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "snapshot_create", Description: "Save the full VM state (RAM, CPU, devices, disk) under a name. Takes a few seconds; the guest pauses meanwhile."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in snapIn) (*mcp.CallToolResult, snapOut, error) {
+			note := s.detachForSnapshot(ctx, in.VMID, false)
+			d, err := s.mgr.SaveSnapshot(ctx, in.VMID, in.Name, in.Overwrite)
+			if err != nil {
+				return nil, snapOut{}, err
+			}
+			return nil, snapOut{OK: true, DurationMS: d.Milliseconds(), Note: note + "UEFI variable store is not part of snapshots"}, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "snapshot_restore", Description: "Restore a snapshot in place (no reboot): the guest continues exactly from the saved instant. Use after a crash to retry quickly."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in snapIn) (*mcp.CallToolResult, snapOut, error) {
+			note := s.detachForSnapshot(ctx, in.VMID, true)
+			d, err := s.mgr.LoadSnapshot(ctx, in.VMID, in.Name)
+			if err != nil {
+				return nil, snapOut{}, err
+			}
+			return nil, snapOut{OK: true, DurationMS: d.Milliseconds(), Note: note}, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "snapshot_list", Description: "List snapshots of a VM.", Annotations: ro},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in vmRef) (*mcp.CallToolResult, snapListOut, error) {
+			l, err := s.mgr.Snapshots(ctx, in.VMID)
+			return nil, snapListOut{Snapshots: l}, err
+		})
+
+	addTool(s, &mcp.Tool{Name: "snapshot_delete", Description: "Delete a snapshot.", Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)}},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in snapIn) (*mcp.CallToolResult, okOut, error) {
+			if err := s.mgr.DeleteSnapshot(ctx, in.VMID, in.Name); err != nil {
+				return nil, okOut{}, err
+			}
+			return nil, okOut{OK: true}, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "serial_read", Description: "Read the guest serial console (kernel log on Linux images booted with console=ttyS0). Page with cursor/next_cursor.", Annotations: ro},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in serialReadIn) (*mcp.CallToolResult, serialReadOut, error) {
+			vm, err := s.mgr.Get(in.VMID)
+			if err != nil {
+				return nil, serialReadOut{}, err
+			}
+			con, err := vm.Console()
+			if err != nil {
+				return nil, serialReadOut{}, err
+			}
+			max := capInt(in.MaxBytes, 16<<10, 256<<10)
+			cur := int64(-1)
+			if in.Cursor != nil {
+				cur = *in.Cursor
+			}
+			data, next, dropped, more := con.Read(cur, max)
+			text := serial.Clean(string(data))
+			if in.Grep != "" {
+				re, err := regexp.Compile(in.Grep)
+				if err != nil {
+					return nil, serialReadOut{}, fmt.Errorf("grep: %w", err)
+				}
+				var keep []string
+				for _, l := range strings.Split(text, "\n") {
+					if re.MatchString(l) {
+						keep = append(keep, l)
+					}
+				}
+				text = strings.Join(keep, "\n")
+			}
+			start := next - int64(len(data))
+			return nil, serialReadOut{Output: text, Cursor: start, NextCursor: next, More: more, Dropped: dropped}, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "serial_send", Description: "Type text on the serial console and optionally wait for a regex in the output that follows. Works without network or guest agent (e.g. log in, run commands, interact with a debugger prompt)."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in serialSendIn) (*mcp.CallToolResult, serialSendOut, error) {
+			vm, err := s.mgr.Get(in.VMID)
+			if err != nil {
+				return nil, serialSendOut{}, err
+			}
+			con, err := vm.Console()
+			if err != nil {
+				return nil, serialSendOut{}, err
+			}
+			var re *regexp.Regexp
+			if in.Expect != "" {
+				if re, err = regexp.Compile(in.Expect); err != nil {
+					return nil, serialSendOut{}, fmt.Errorf("expect: %w", err)
+				}
+			}
+			cur := con.End()
+			text := in.Text
+			if in.Newline == nil || *in.Newline {
+				text += "\n"
+			}
+			if text != "" {
+				if err := con.Write([]byte(text)); err != nil {
+					return nil, serialSendOut{}, err
+				}
+			}
+			if re == nil {
+				return nil, serialSendOut{NextCursor: con.End()}, nil
+			}
+			wctx, cancel := context.WithTimeout(ctx, time.Duration(capInt(in.Timeout, 30, 600))*time.Second)
+			defer cancel()
+			got, next, werr := con.WaitFor(wctx, cur, re)
+			out := serialSendOut{Output: tail(got, capInt(in.MaxBytes, 16<<10, 256<<10)), Matched: werr == nil, TimedOut: werr != nil, NextCursor: next}
+			return nil, out, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "guest_exec", Description: "Run a command in the guest through the QEMU guest agent (no network needed) and return exit code, stdout and stderr. Requires qemu-guest-agent in the image."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in execIn) (*mcp.CallToolResult, any, error) {
+			vm, err := s.mgr.Get(in.VMID)
+			if err != nil {
+				return nil, nil, err
+			}
+			path, args := in.Path, in.Args
+			if in.Shell != "" {
+				if vm.OS == "windows" {
+					path, args = "cmd.exe", []string{"/c", in.Shell}
+				} else {
+					path, args = "/bin/sh", []string{"-c", in.Shell}
+				}
+			}
+			if path == "" {
+				return nil, nil, fmt.Errorf("give shell or path")
+			}
+			ectx, cancel := context.WithTimeout(ctx, time.Duration(capInt(in.Timeout, 60, 1800))*time.Second)
+			defer cancel()
+			res, err := vm.QGA().Exec(ectx, path, args, []byte(in.Stdin), capInt(in.MaxBytes, 32<<10, 1<<20))
+			if err != nil {
+				return nil, nil, fmt.Errorf("guest agent: %w (is qemu-guest-agent installed and running in the guest?)", err)
+			}
+			return nil, res, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "guest_file_read", Description: "Read a file from the guest via the guest agent.", Annotations: ro},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in fileReadIn) (*mcp.CallToolResult, fileReadOut, error) {
+			vm, err := s.mgr.Get(in.VMID)
+			if err != nil {
+				return nil, fileReadOut{}, err
+			}
+			data, eof, err := vm.QGA().ReadFile(ctx, in.Path, capInt(in.MaxBytes, 64<<10, 1<<20))
+			if err != nil {
+				return nil, fileReadOut{}, err
+			}
+			out := fileReadOut{Bytes: len(data), EOF: eof, Encoding: "utf8", Content: string(data)}
+			if !utf8.Valid(data) {
+				out.Encoding, out.Content = "base64", base64.StdEncoding.EncodeToString(data)
+			}
+			return nil, out, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "guest_file_write", Description: "Write a file in the guest via the guest agent (creates or truncates)."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in fileWriteIn) (*mcp.CallToolResult, okOut, error) {
+			vm, err := s.mgr.Get(in.VMID)
+			if err != nil {
+				return nil, okOut{}, err
+			}
+			data := []byte(in.Content)
+			if in.Encoding == "base64" {
+				if data, err = base64.StdEncoding.DecodeString(in.Content); err != nil {
+					return nil, okOut{}, err
+				}
+			}
+			if err := vm.QGA().WriteFile(ctx, in.Path, data); err != nil {
+				return nil, okOut{}, err
+			}
+			return nil, okOut{OK: true, Message: fmt.Sprintf("%d bytes written", len(data))}, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "screen_capture", Description: "Screenshot of the VM display as PNG (useful for BSODs, firmware screens and GUI-only states).", Annotations: ro},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in vmRef) (*mcp.CallToolResult, any, error) {
+			png, err := s.mgr.Screenshot(ctx, in.VMID)
+			if err != nil {
+				return nil, nil, err
+			}
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.ImageContent{Data: png, MIMEType: "image/png"}}}, nil, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "events_wait", Description: "Return VM events (crashes detected on the serial console or via pvpanic, lifecycle changes, snapshots) newer than after_seq, optionally waiting up to timeout_s for one to arrive. Crash events carry serial_cursor for serial_read.", Annotations: ro},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in eventsIn) (*mcp.CallToolResult, eventsOut, error) {
+			vm, err := s.mgr.Get(in.VMID)
+			if err != nil {
+				return nil, eventsOut{}, err
+			}
+			var evs []events.Event
+			if in.Timeout > 0 {
+				wctx, cancel := context.WithTimeout(ctx, time.Duration(capInt(in.Timeout, 0, 1800))*time.Second)
+				evs = vm.Events.Wait(wctx, in.After, in.Types)
+				cancel()
+			} else {
+				evs = vm.Events.Since(in.After, in.Types)
+			}
+			if evs == nil {
+				evs = []events.Event{}
+			}
+			return nil, eventsOut{Events: evs, LastSeq: vm.Events.Last()}, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "image_create_from_vm", Description: "Power off a prepared VM and save its disk (base image + changes) as a new standalone base image. Snapshots are not carried over. The VM stays stopped; destroy it afterwards."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in commitIn) (*mcp.CallToolResult, commitOut, error) {
+			img, err := s.mgr.CommitImage(ctx, in.VMID, vmm.CommitOptions{Name: in.Name, Description: in.Description})
+			if err != nil {
+				return nil, commitOut{}, err
+			}
+			return nil, commitOut{Image: *img, Note: "VM " + in.VMID + " is powered off; call vm_destroy when done"}, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "build_linux_kernel", Description: "Build a Linux kernel from a host source tree in a container (incremental across builds of the same tree). Returns a build_id; boot it with vm_create kernel=<build_id>."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in kernelBuildIn) (*mcp.CallToolResult, *build.Status, error) {
+			st, err := s.bld.StartKernel(ctx, build.KernelOptions{Src: in.Src, Preset: in.Preset, Config: in.Config, Reconfigure: in.Reconfigure, Jobs: in.Jobs})
+			if err != nil {
+				return nil, nil, err
+			}
+			return s.waitBuild(ctx, st.ID, in.WaitSecs, 0, 40)
+		})
+
+	addTool(s, &mcp.Tool{Name: "build_linux_module", Description: "Build an out-of-tree kernel module against a kernel build. Artifacts (*.ko) can be copied into a VM with guest_file_push."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in moduleBuildIn) (*mcp.CallToolResult, *build.Status, error) {
+			st, err := s.bld.StartModule(ctx, build.ModuleOptions{Src: in.Src, Kernel: in.Kernel})
+			if err != nil {
+				return nil, nil, err
+			}
+			return s.waitBuild(ctx, st.ID, in.WaitSecs, 120, 40)
+		})
+
+	addTool(s, &mcp.Tool{Name: "build_status", Description: "Status of a build, optionally waiting for it to finish. Includes the tail of the build log (and earlier error lines when it failed).", Annotations: ro},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in buildStatusIn) (*mcp.CallToolResult, *build.Status, error) {
+			return s.waitBuild(ctx, in.BuildID, in.WaitSecs, 0, capInt(in.LogLines, 40, 400))
+		})
+
+	addTool(s, &mcp.Tool{Name: "build_list", Description: "List kernel and module builds, newest first.", Annotations: ro},
+		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, buildListOut, error) {
+			return nil, buildListOut{Builds: s.bld.List()}, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "guest_file_push", Description: "Copy a build artifact (e.g. a .ko) into the guest via the guest agent."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in pushIn) (*mcp.CallToolResult, okOut, error) {
+			vm, err := s.mgr.Get(in.VMID)
+			if err != nil {
+				return nil, okOut{}, err
+			}
+			st, err := s.bld.Get(in.BuildID)
+			if err != nil {
+				return nil, okOut{}, err
+			}
+			path, ok := st.Artifacts[in.File]
+			if !ok {
+				return nil, okOut{}, fmt.Errorf("build %s has no artifact %q", in.BuildID, in.File)
+			}
+			fi, err := os.Stat(path)
+			if err != nil {
+				return nil, okOut{}, err
+			}
+			if fi.Size() > 64<<20 {
+				return nil, okOut{}, fmt.Errorf("artifact is %d bytes; guest_file_push is limited to 64 MiB", fi.Size())
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return nil, okOut{}, err
+			}
+			if err := vm.QGA().WriteFile(ctx, in.Dest, data); err != nil {
+				return nil, okOut{}, err
+			}
+			return nil, okOut{OK: true, Message: fmt.Sprintf("%d bytes written to %s", len(data), in.Dest)}, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "qmp_command", Description: "Escape hatch: run a raw QMP command against the VM's QEMU (e.g. stop, cont, system_reset, dump-guest-memory, human-monitor-command with {\"command-line\":\"info registers\"})."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in qmpIn) (*mcp.CallToolResult, qmpOut, error) {
+			vm, err := s.mgr.Get(in.VMID)
+			if err != nil {
+				return nil, qmpOut{}, err
+			}
+			q, err := vm.QMP()
+			if err != nil {
+				return nil, qmpOut{}, err
+			}
+			var args any
+			if len(in.Arguments) > 0 {
+				args = in.Arguments
+			}
+			raw, err := q.ExecuteRaw(ctx, in.Command, args)
+			if err != nil {
+				return nil, qmpOut{}, err
+			}
+			if len(raw) > 256<<10 {
+				return nil, qmpOut{}, fmt.Errorf("QMP reply too large (%d bytes)", len(raw))
+			}
+			var ret any
+			if err := json.Unmarshal(raw, &ret); err != nil {
+				return nil, qmpOut{}, err
+			}
+			return nil, qmpOut{Return: ret}, nil
+		})
+}
+
+// detachForSnapshot detaches a debugger before snapshot operations: gdb's
+// view of the guest would be stale after a restore.
+func (s *Server) detachForSnapshot(ctx context.Context, id string, restore bool) string {
+	vm, err := s.mgr.Get(id)
+	if err != nil {
+		return ""
+	}
+	note := ""
+	if vm.Debugging() {
+		_ = s.mgr.DebugDetach(ctx, id)
+		note = "debugger was detached (call dbg_attach again; breakpoints must be set again); "
+	}
+	// A restore replaces the target's half of the kdcom session; kd would be
+	// out of sync. Saving a snapshot with kd attached is fine.
+	if restore && s.mgr.KDDrop(ctx, id) {
+		note += "kd was detached (call kd_attach again; breakpoints must be set again); "
+	}
+	return note
+}
+
+func (s *Server) waitBuild(ctx context.Context, id string, waitSecs, def, logLines int) (*mcp.CallToolResult, *build.Status, error) {
+	wctx, cancel := context.WithTimeout(ctx, time.Duration(capInt(waitSecs, def, 1800))*time.Second)
+	defer cancel()
+	st, err := s.bld.Wait(wctx, id, logLines)
+	return nil, st, err
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func tail(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return "…" + s[len(s)-max:]
+}

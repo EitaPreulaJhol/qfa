@@ -1,0 +1,877 @@
+package vmm
+
+// Windows kernel debugging over kdcom.
+//
+// The target VM's COM2 (run/kd.sock) is its kernel debug port. A second
+// Windows VM (the "debugger VM", any VM of an image with the Debugging Tools)
+// runs kd.exe on its COM3 (run/kdhost.sock). qfa-server bridges the two
+// sockets, so the VMs never see each other. kd.exe's console is relayed by
+// qfa-winhelper.exe over a virtio-serial port (run/ctl.sock).
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"qfa/internal/dockerapi"
+	"qfa/internal/events"
+	"qfa/internal/serial"
+	"qfa/internal/syndbg"
+	"qfa/internal/unixsock"
+	"qfa/internal/winfiles"
+	"qfa/internal/winhelper"
+)
+
+const (
+	kdExe        = `C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\kd.exe`
+	kdHelperPath = `C:\qfa\qfa-winhelper.exe`
+	// @SYMSRV@ is qfa-winhelper's local proxy to qfa-server's persistent
+	// symbol cache (or Microsoft's server directly on VMs without the file
+	// port); C:\qfa\sym is the debugger VM's own downstream cache.
+	kdSymDefault = `srv*C:\qfa\sym*@SYMSRV@`
+	kdDumpDir    = `C:\qfa\dumps`
+
+	// kdcom polls the debug port for this byte to break in.
+	kdBreakinByte = 'b'
+
+	// KDNET over the bridged e1000e link: link-local addresses, no DHCP.
+	kdnetHostIP = "169.254.10.1"
+	kdnetPort   = 50000
+	kdnetKey    = "1.2.3.4" // the link is private to the two VMs
+)
+
+var (
+	kdPromptRe   = regexp.MustCompile(`(?:^|\n)(?:\d+: )?kd> $`)
+	kdOpenedRe   = regexp.MustCompile(`Waiting to reconnect|Kernel Debugger connection established`)
+	kdLinkedRe   = regexp.MustCompile(`Kernel Debugger connection established|Connected to target \S+ on port`)
+	kdnetBusRe   = regexp.MustCompile(`busparams=(\d+\.\d+\.\d+), Intel\(R\) 82574L`)
+	kdBugcheckRe = regexp.MustCompile(`Fatal System Error: (0x[0-9A-Fa-f]+)`)
+	kdExitRe     = regexp.MustCompile(`\[qfa-winhelper\] debugger exited`)
+)
+
+// KD is a kernel debugging session attached to a target VM.
+type KD struct {
+	DebuggerVM string    `json:"debugger_vm"`
+	Transport  string    `json:"transport"` // com | net | syndbg | dump
+	AttachedAt time.Time `json:"attached_at"`
+	DumpFile   string    `json:"dump_file,omitempty"` // host path (dump sessions)
+
+	target, host net.Conn
+	twmu         sync.Mutex // writes to target
+	con          *serial.Console
+	cmdmu        sync.Mutex // one command at a time
+	cursor       int64      // console output consumed so far
+	broken       atomic.Bool
+	toTarget     atomic.Int64
+	toHost       atomic.Int64
+	closeOnce    sync.Once
+	bridge       *syndbg.Bridge // syndbg transport only
+	cleanup      func()         // e.g. remove the relay sidecar
+	files        net.Conn       // debugger VM's file port (symbols, dumps)
+}
+
+func (k *KD) close() {
+	k.closeOnce.Do(func() {
+		for _, c := range []io.Closer{k.target, k.host, k.files} {
+			if c != nil {
+				c.Close()
+			}
+		}
+		if k.con != nil {
+			k.con.Close()
+		}
+		if k.cleanup != nil {
+			go k.cleanup()
+		}
+	})
+}
+
+// netLike reports whether kd talks KDNET (break-in by Ctrl+C, the target
+// connects by itself).
+func (k *KD) netLike() bool { return k.Transport == "net" || k.Transport == "syndbg" }
+
+func (k *KD) linkBytes() (toTarget, toHost int64) {
+	if k.bridge != nil {
+		return k.bridge.ToTarget.Load(), k.bridge.ToHost.Load()
+	}
+	return k.toTarget.Load(), k.toHost.Load()
+}
+
+// writeTarget sends bytes to the target's debug port.
+func (k *KD) writeTarget(p []byte) error {
+	k.twmu.Lock()
+	defer k.twmu.Unlock()
+	_, err := k.target.Write(p)
+	return err
+}
+
+type kdTargetWriter struct{ k *KD }
+
+func (w kdTargetWriter) Write(p []byte) (int, error) {
+	if err := w.k.writeTarget(p); err != nil {
+		return 0, err
+	}
+	w.k.toTarget.Add(int64(len(p)))
+	return len(p), nil
+}
+
+type countWriter struct {
+	w io.Writer
+	n *atomic.Int64
+}
+
+func (c countWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+// KDResult is the outcome of a kd interaction.
+type KDResult struct {
+	Output  string `json:"output"`
+	State   string `json:"state"` // broken (prompt shown) | running
+	Message string `json:"message,omitempty"`
+}
+
+func (vm *VM) kdSession() *KD {
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+	return vm.kd
+}
+
+func (vm *VM) killKD() {
+	vm.mu.Lock()
+	k := vm.kd
+	vm.kd = nil
+	vm.mu.Unlock()
+	if k != nil {
+		k.close()
+	}
+}
+
+// KDAttachOptions configures KDAttach.
+type KDAttachOptions struct {
+	DebuggerVM string
+	Transport  string // com (default), net or syndbg; must match the target's kd_configure
+	SymbolPath string // default: Microsoft symbol server, cached in C:\qfa\sym
+	// SymbolFiles are host paths of PDBs to copy to C:\qfa\drv in the
+	// debugger VM, which is then prepended to the symbol path.
+	SymbolFiles []string
+	BreakIn     bool // break into the target as soon as kd connects
+	Wait        time.Duration
+}
+
+// KDAttach starts kd.exe in the debugger VM and connects it to the target's
+// debug port. The target must have been booted with kernel debugging on COM2
+// (the windows-11-dbg image does this).
+func (m *Manager) KDAttach(ctx context.Context, targetID string, o KDAttachOptions) (*KDResult, error) {
+	tvm, dvm, err := m.kdVMs(targetID, o.DebuggerVM)
+	if err != nil {
+		return nil, err
+	}
+	if o.Wait <= 0 {
+		o.Wait = 60 * time.Second
+	}
+	if o.Transport == "" {
+		o.Transport = "com"
+	}
+	switch o.Transport {
+	case "com", "net":
+	case "syndbg":
+		if !tvm.HvSyndbg {
+			return nil, errors.New("syndbg needs a target created with hv_syndbg=true")
+		}
+	default:
+		return nil, errors.New(`transport must be "com", "net" or "syndbg"`)
+	}
+	symPath, err := m.kdPrepare(ctx, dvm, o.SymbolPath, o.SymbolFiles)
+	if err != nil {
+		return nil, err
+	}
+
+	kdArgs := []string{"-k", "com:port=com3,baud=115200"}
+	tsock, hsock := "kd.sock", "kdhost.sock"
+	k := &KD{DebuggerVM: dvm.ID, Transport: o.Transport, AttachedAt: time.Now().UTC()}
+	if o.Transport != "com" {
+		if err := kdnetPrepareDebugger(ctx, dvm); err != nil {
+			return nil, err
+		}
+		kdArgs = []string{"-k", fmt.Sprintf("net:port=%d,key=%s", kdnetPort, kdnetKey)}
+		tsock, hsock = "kdnet.sock", "kdnet.sock"
+	}
+	if o.Transport == "syndbg" {
+		cleanup, err := m.startSyndbgRelay(ctx, tvm)
+		if err != nil {
+			return nil, err
+		}
+		k.cleanup = cleanup
+		tsock = "syndbg.sock"
+		k.bridge = &syndbg.Bridge{TargetIP: net.ParseIP(syndbgTargetIP), TargetMAC: syndbgTargetMAC,
+			HostIP: net.ParseIP(kdnetHostIP), Port: kdnetPort}
+	}
+	// The relay's socket appears a moment after its container starts.
+	for i := 0; ; i++ {
+		if k.target, err = unixsock.Dial(ctx, filepath.Join(tvm.RunDir(), tsock)); err == nil || i == 50 || o.Transport != "syndbg" {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if err != nil {
+		k.close()
+		return nil, fmt.Errorf("target debug port: %w", err)
+	}
+	if k.host, err = unixsock.Dial(ctx, filepath.Join(dvm.RunDir(), hsock)); err != nil {
+		k.close()
+		return nil, fmt.Errorf("debugger VM %s: %w", hsock, err)
+	}
+	// Bridge the link: serial bytes, or length-prefixed ethernet frames of
+	// QEMU's stream netdev (plain byte streams to copy), or, for syndbg,
+	// relayed datagrams translated to ethernet frames.
+	if k.bridge != nil {
+		go func() {
+			_ = k.bridge.Run(k.target, k.host)
+			k.close()
+		}()
+	} else {
+		k.bridgeCopy()
+	}
+	if err := m.kdStart(ctx, tvm, dvm, k, append(kdArgs, "-y", symPath), nil); err != nil {
+		return nil, err
+	}
+
+	wctx, cancel := context.WithTimeout(ctx, o.Wait)
+	defer cancel()
+	if k.netLike() {
+		// A KDNET target connects to kd by itself.
+		res := m.kdWait(wctx, k, kdLinkedRe)
+		if !kdLinkedRe.MatchString(res.Output) {
+			res.Message = "kd is waiting but the target has not connected; was it configured with kd_configure transport=net (and rebooted)?"
+			return res, nil
+		}
+		if o.BreakIn {
+			k.cmdmu.Lock()
+			br := m.kdBreakLocked(wctx, k)
+			k.cmdmu.Unlock()
+			br.Output = res.Output + br.Output
+			return br, nil
+		}
+		return res, nil
+	}
+	// A running kdcom target only talks after a break-in (kd's own "-b"
+	// sends resync packets, which kdcom ignores while the target runs).
+	// Break in once to establish the session, then resume unless asked not to.
+	ready := m.kdWait(wctx, k, kdOpenedRe)
+	if !kdOpenedRe.MatchString(ready.Output) {
+		ready.Message = "kd did not open its port; see output"
+		return ready, nil
+	}
+	k.cmdmu.Lock()
+	res := m.kdBreakLocked(wctx, k)
+	k.cmdmu.Unlock()
+	res.Output = ready.Output + res.Output
+	if res.State != "broken" {
+		res.Message = "kd is running but the target did not answer a break-in; is it booted with debugging on COM2?"
+		return res, nil
+	}
+	if !o.BreakIn {
+		return m.KDCommand(ctx, targetID, "g", 2*time.Second)
+	}
+	return res, nil
+}
+
+// kdVMs checks a target/debugger VM pair for a new kd session.
+func (m *Manager) kdVMs(targetID, debuggerID string) (tvm, dvm *VM, err error) {
+	if tvm, err = m.Get(targetID); err != nil {
+		return nil, nil, err
+	}
+	if dvm, err = m.Get(debuggerID); err != nil {
+		return nil, nil, fmt.Errorf("debugger VM: %w", err)
+	}
+	if tvm == dvm {
+		return nil, nil, errors.New("the debugger VM must be a different VM than the target")
+	}
+	for _, v := range []*VM{tvm, dvm} {
+		if v.OS != "windows" {
+			return nil, nil, fmt.Errorf("VM %s is not a Windows VM", v.ID)
+		}
+	}
+	if tvm.kdSession() != nil {
+		return nil, nil, errors.New("kd is already attached to this VM; use kd_detach first")
+	}
+	for _, v := range m.List() {
+		if k := v.kdSession(); k != nil && k.DebuggerVM == dvm.ID {
+			return nil, nil, fmt.Errorf("VM %s is already the debugger of VM %s", dvm.ID, v.ID)
+		}
+	}
+	return tvm, dvm, nil
+}
+
+// kdPrepare readies the debugger VM: stops a leftover kd, installs
+// qfa-winhelper.exe and copies driver PDBs. It returns the symbol path.
+func (m *Manager) kdPrepare(ctx context.Context, dvm *VM, symPath string, pdbs []string) (string, error) {
+	if symPath == "" {
+		symPath = kdSymDefault
+	}
+	g := dvm.QGA()
+	if err := g.Ping(ctx); err != nil {
+		return "", fmt.Errorf("debugger VM guest agent: %w (is it booted?)", err)
+	}
+	// A kd left over from an earlier session (e.g. before a qfa-server
+	// restart) would hold COM3 and the helper binary.
+	_, _ = g.Exec(ctx, `C:\Windows\System32\taskkill.exe`, []string{"/f", "/im", "kd.exe", "/im", "qfa-winhelper.exe"}, nil, 4096)
+	var werr error
+	helper := kdHelperPath
+	for i := 0; i < 6; i++ {
+		if werr = g.WriteFile(ctx, helper, winhelper.Exe); werr == nil {
+			break
+		}
+		time.Sleep(500 * time.Millisecond) // the killed process may still hold the file
+	}
+	if werr != nil {
+		// Windows can keep an image file locked for a long time after its
+		// process died; use a fresh directory (same file name, so taskkill
+		// /im still finds it).
+		dir := fmt.Sprintf(`C:\qfa\helper\%x`, time.Now().UnixNano())
+		helper = dir + `\qfa-winhelper.exe`
+		_, _ = g.Exec(ctx, `C:\Windows\System32\cmd.exe`, []string{"/c", "mkdir " + dir}, nil, 4096)
+		if err := g.WriteFile(ctx, helper, winhelper.Exe); err != nil {
+			return "", fmt.Errorf("push qfa-winhelper.exe: %w (and %v)", werr, err)
+		}
+	}
+	dvm.mu.Lock()
+	dvm.kdHelper = helper
+	dvm.mu.Unlock()
+	if len(pdbs) > 0 {
+		_, _ = g.Exec(ctx, `C:\Windows\System32\cmd.exe`, []string{"/c", `if not exist C:\qfa\drv mkdir C:\qfa\drv`}, nil, 4096)
+		for _, f := range pdbs {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				return "", err
+			}
+			if err := g.WriteFile(ctx, `C:\qfa\drv\`+filepath.Base(f), data); err != nil {
+				return "", fmt.Errorf("copy %s to the debugger VM: %w", filepath.Base(f), err)
+			}
+		}
+		symPath = `C:\qfa\drv;` + symPath
+	}
+	return symPath, nil
+}
+
+// kdStart connects to the debugger VM's console and file ports and starts
+// kd.exe (kdArgs) under qfa-winhelper, which first fetches the given files
+// (HOSTPATH=LOCALPATH). The link, if any, is already bridged. On success the
+// session is the target's; on failure k is closed.
+func (m *Manager) kdStart(ctx context.Context, tvm, dvm *VM, k *KD, kdArgs, fetch []string) error {
+	onLine := func(line string, _ int64) {
+		if mm := kdBugcheckRe.FindStringSubmatch(line); mm != nil && k.Transport != "dump" {
+			tvm.Events.Publish(events.Event{Class: events.ClassCrash, Type: "bugcheck", Source: "kd",
+				Detail: strings.TrimSpace(serial.Clean(line)), Data: map[string]any{"code": mm[1]}})
+		}
+	}
+	var err error
+	if k.con, err = serial.Dial(ctx, filepath.Join(dvm.RunDir(), "ctl.sock"), 4<<20, onLine); err != nil {
+		k.close()
+		return fmt.Errorf("debugger VM console port: %w", err)
+	}
+	k.cursor = k.con.End()
+
+	args := []string{"-port", "org.qfa.kd.0"}
+	if fc, err := unixsock.Dial(ctx, filepath.Join(dvm.RunDir(), "files.sock")); err == nil {
+		k.files = fc
+		go func() { _ = winfiles.Serve(fc, m.filesHandler(k)) }()
+		args = append(args, "-files", "org.qfa.files.0")
+		for _, f := range fetch {
+			args = append(args, "-fetch", f)
+		}
+	} else if len(fetch) > 0 {
+		k.close()
+		return fmt.Errorf("debugger VM %s has no file port (created by an older qfa); create a new debugger VM", dvm.ID)
+	}
+	args = append(append(args, "--", kdExe), kdArgs...)
+	var started struct {
+		PID int `json:"pid"`
+	}
+	dvm.mu.Lock()
+	helper := dvm.kdHelper
+	dvm.mu.Unlock()
+	if helper == "" {
+		helper = kdHelperPath
+	}
+	if err := dvm.QGA().Call(ctx, "guest-exec", map[string]any{"path": helper, "arg": args, "capture-output": false}, &started); err != nil {
+		k.close()
+		return fmt.Errorf("start kd: %w", err)
+	}
+	tvm.mu.Lock()
+	tvm.kd = k
+	tvm.mu.Unlock()
+	detail := "kd running in VM " + dvm.ID
+	if k.Transport == "dump" {
+		detail = "kd opened a dump of this VM in VM " + dvm.ID
+	}
+	tvm.Events.Publish(events.Event{Class: ClassDebug, Type: "kd_attached", Source: "qfa", Detail: detail})
+	return nil
+}
+
+// filesHandler answers the debugger VM's file requests for session k.
+func (m *Manager) filesHandler(k *KD) winfiles.Handler {
+	return func(p string) (int, int64, io.ReadCloser) {
+		if rest, ok := strings.CutPrefix(p, "sym/"); ok && m.cfg.SymCache != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer cancel()
+			return m.cfg.SymCache.Get(ctx, rest)
+		}
+		if rest, ok := strings.CutPrefix(p, "dump/"); ok && k.DumpFile != "" && rest == filepath.Base(k.DumpFile) {
+			f, err := os.Open(k.DumpFile)
+			if err != nil {
+				return 404, 0, nil
+			}
+			st, err := f.Stat()
+			if err != nil {
+				f.Close()
+				return 404, 0, nil
+			}
+			return 200, st.Size(), f
+		}
+		return 404, 0, nil
+	}
+}
+
+// kdWait reads kd's console until re matches or ctx ends.
+func (m *Manager) kdWait(ctx context.Context, k *KD, re *regexp.Regexp) *KDResult {
+	text, next, err := k.con.WaitFor(ctx, k.cursor, re)
+	k.cursor = next
+	if err != nil {
+		// Timed out (or link closed): text is everything that arrived.
+		k.cursor = k.con.End()
+	}
+	if kdPromptRe.MatchString(text) {
+		k.broken.Store(true)
+	}
+	res := &KDResult{Output: strings.TrimRight(text, " "), State: "running"}
+	if k.broken.Load() {
+		res.State = "broken"
+	}
+	if kdExitRe.MatchString(text) {
+		res.Message = "kd exited; use kd_detach and kd_attach again"
+	}
+	return res
+}
+
+// KDCommand runs a kd command and waits for the next prompt. An empty command
+// just reads output (e.g. after "g", to wait for a breakpoint).
+func (m *Manager) KDCommand(ctx context.Context, id, cmd string, wait time.Duration) (*KDResult, error) {
+	vm, err := m.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	k := vm.kdSession()
+	if k == nil {
+		return nil, errors.New("kd is not attached to this VM; use kd_attach")
+	}
+	if strings.ContainsAny(cmd, "\r\n") {
+		return nil, errors.New("one command per call (use ';' to chain kd commands)")
+	}
+	k.cmdmu.Lock()
+	defer k.cmdmu.Unlock()
+	if wait <= 0 {
+		wait = 30 * time.Second
+	}
+	cmd = strings.TrimSpace(cmd)
+	if cmd != "" {
+		if !k.broken.Load() {
+			return nil, errors.New("target is running; use kd_break first (or an empty command to wait for it to stop)")
+		}
+		// Discard anything that arrived since the last call.
+		k.cursor = k.con.End()
+		if err := k.con.Write([]byte(cmd + "\r\n")); err != nil {
+			return nil, err
+		}
+		if isResume(cmd) && k.Transport != "dump" {
+			k.broken.Store(false)
+		}
+	}
+	wctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	res := m.kdWait(wctx, k, kdPromptRe)
+	if res.State == "running" && cmd != "" && (!isResume(cmd) || k.Transport == "dump") {
+		res.Message = "no prompt yet; the command may still be running (call again with an empty command)"
+	}
+	if res.State == "broken" {
+		vm.Events.Publish(events.Event{Class: ClassDebug, Type: "kd_prompt", Source: "kd", Detail: lastLine(res.Output)})
+	}
+	return res, nil
+}
+
+func isResume(cmd string) bool {
+	f := strings.Fields(cmd)
+	if len(f) == 0 {
+		return false
+	}
+	switch strings.ToLower(f[0]) {
+	case "g", "gh", "gn", "gu":
+		return true
+	}
+	return false
+}
+
+func lastLine(s string) string {
+	s = strings.TrimRight(s, "\n ")
+	if i := strings.LastIndexByte(s, '\n'); i >= 0 {
+		s = s[i+1:]
+	}
+	return s
+}
+
+// KDBreak breaks into a running target by sending the kdcom break-in byte.
+func (m *Manager) KDBreak(ctx context.Context, id string, wait time.Duration) (*KDResult, error) {
+	vm, err := m.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	k := vm.kdSession()
+	if k == nil {
+		return nil, errors.New("kd is not attached to this VM; use kd_attach")
+	}
+	if k.Transport == "dump" {
+		return nil, errors.New("this kd session is a crash dump; there is nothing to break into")
+	}
+	k.cmdmu.Lock()
+	defer k.cmdmu.Unlock()
+	if k.broken.Load() {
+		return &KDResult{State: "broken", Message: "target already broken in"}, nil
+	}
+	if wait <= 0 {
+		wait = 15 * time.Second
+	}
+	wctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	return m.kdBreakLocked(wctx, k), nil
+}
+
+// kdBreakLocked sends the break-in byte and waits for kd's prompt. The byte
+// is resent only while the target stays silent: extra bytes would sit in
+// kdcom's buffer and break the target again right after the next "g".
+// Callers hold k.cmdmu.
+func (m *Manager) kdBreakLocked(ctx context.Context, k *KD) *KDResult {
+	k.cursor = k.con.End()
+	done := make(chan struct{})
+	if k.netLike() {
+		// Over KDNET kd itself sends the break request, on Ctrl+C, which
+		// qfa-winhelper raises when it reads 0x03.
+		go func() {
+			t := time.NewTicker(5 * time.Second)
+			defer t.Stop()
+			for {
+				_ = k.con.Write([]byte{0x03})
+				select {
+				case <-done:
+					return
+				case <-ctx.Done():
+					return
+				case <-t.C:
+				}
+			}
+		}()
+		res := m.kdWait(ctx, k, kdPromptRe)
+		close(done)
+		if res.State != "broken" {
+			res.Message = "target did not break in; is kd connected?"
+		}
+		return res
+	}
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for {
+			before := k.toHost.Load()
+			_ = k.writeTarget([]byte{kdBreakinByte})
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			if k.toHost.Load() != before {
+				return // the target answered; kd takes it from here
+			}
+		}
+	}()
+	res := m.kdWait(ctx, k, kdPromptRe)
+	close(done)
+	if res.State != "broken" {
+		res.Message = "target did not break in; is kd connected?"
+	}
+	return res
+}
+
+// KDDetach resumes the target if it is broken in, stops kd in the debugger
+// VM and drops the link. The target keeps running with debugging enabled and
+// no debugger (a later breakpoint or bugcheck waits for one).
+func (m *Manager) KDDetach(ctx context.Context, id string) (string, error) {
+	vm, err := m.Get(id)
+	if err != nil {
+		return "", err
+	}
+	k := vm.kdSession()
+	if k == nil {
+		return "kd was not attached", nil
+	}
+	k.cmdmu.Lock()
+	msg := "detached; target running"
+	if k.Transport == "dump" {
+		_ = k.con.Write([]byte("q\r\n"))
+		msg = "dump closed"
+	} else if k.broken.Load() {
+		_ = k.con.Write([]byte("g\r\n"))
+		time.Sleep(time.Second) // let the resume packet reach the target
+		k.broken.Store(false)
+		msg = "target resumed; detached"
+	}
+	k.cmdmu.Unlock()
+	if dvm, err := m.Get(k.DebuggerVM); err == nil {
+		_, _ = dvm.QGA().Exec(ctx, `C:\Windows\System32\taskkill.exe`, []string{"/f", "/im", "kd.exe"}, nil, 4096)
+		if k.Transport == "dump" && k.cleanup == nil {
+			// A copied dump: free the debugger VM's disk (the dump is as
+			// large as the target's RAM); kd may take a moment to let go.
+			go func() {
+				for i := 0; i < 5; i++ {
+					time.Sleep(time.Second)
+					res, err := dvm.QGA().Exec(context.Background(), `C:\Windows\System32\cmd.exe`,
+						[]string{"/c", "rmdir /s /q " + kdDumpDir}, nil, 4096)
+					if err == nil && res.ExitCode != nil && *res.ExitCode == 0 {
+						return
+					}
+				}
+			}()
+		}
+	}
+	vm.killKD()
+	vm.Events.Publish(events.Event{Class: ClassDebug, Type: "kd_detached", Source: "qfa"})
+	return msg, nil
+}
+
+// KDStatus describes the kd session of a VM, if any.
+type KDStatus struct {
+	Attached   bool      `json:"attached"`
+	DebuggerVM string    `json:"debugger_vm,omitempty"`
+	Transport  string    `json:"transport,omitempty"`
+	DumpFile   string    `json:"dump_file,omitempty"`
+	State      string    `json:"state,omitempty"`
+	AttachedAt time.Time `json:"attached_at,omitzero"`
+	ToTarget   int64     `json:"bytes_to_target"`
+	ToDebugger int64     `json:"bytes_to_debugger"`
+}
+
+func (vm *VM) KDStatus() KDStatus {
+	k := vm.kdSession()
+	if k == nil {
+		return KDStatus{}
+	}
+	st := KDStatus{Attached: true, DebuggerVM: k.DebuggerVM, Transport: k.Transport, DumpFile: k.DumpFile, State: "running", AttachedAt: k.AttachedAt}
+	st.ToTarget, st.ToDebugger = k.linkBytes()
+	if k.broken.Load() {
+		st.State = "broken"
+	}
+	return st
+}
+
+// KDDrop ends a kd session without touching the target (used before a
+// snapshot restore, which replaces the target's side of the kdcom session).
+// It reports whether a session existed.
+func (m *Manager) KDDrop(ctx context.Context, id string) bool {
+	vm, err := m.Get(id)
+	if err != nil {
+		return false
+	}
+	k := vm.kdSession()
+	if k == nil || k.Transport == "dump" {
+		return false // a dump does not depend on the VM's current state
+	}
+	if dvm, err := m.Get(k.DebuggerVM); err == nil {
+		_, _ = dvm.QGA().Exec(ctx, `C:\Windows\System32\taskkill.exe`, []string{"/f", "/im", "kd.exe"}, nil, 4096)
+	}
+	vm.killKD()
+	vm.Events.Publish(events.Event{Class: ClassDebug, Type: "kd_detached", Source: "qfa", Detail: "dropped for snapshot restore"})
+	return true
+}
+
+// kdnetPrepareDebugger gives the debugger VM's bridged e1000e the KDNET host
+// address and lets kd's UDP port through the firewall.
+func kdnetPrepareDebugger(ctx context.Context, dvm *VM) error {
+	mac := strings.ToUpper(strings.ReplaceAll(kdnetMAC(dvm.ID), ":", "-"))
+	script := fmt.Sprintf(`$ErrorActionPreference='Stop'
+$a = Get-NetAdapter | Where-Object { $_.MacAddress -eq '%s' }
+if (-not $a) { throw 'KDNET NIC %s not found' }
+Set-NetIPInterface -InterfaceIndex $a.ifIndex -Dhcp Disabled
+Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false
+New-NetIPAddress -InterfaceIndex $a.ifIndex -IPAddress %s -PrefixLength 16 | Out-Null
+if (-not (Get-NetFirewallRule -DisplayName qfa-kdnet -ErrorAction SilentlyContinue)) {
+  New-NetFirewallRule -DisplayName qfa-kdnet -Direction Inbound -Protocol UDP -LocalPort %d -Action Allow | Out-Null
+}
+'ok'`, mac, mac, kdnetHostIP, kdnetPort)
+	res, err := dvm.QGA().Exec(ctx, `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
+		[]string{"-NoProfile", "-NonInteractive", "-Command", script}, nil, 8192)
+	if err != nil {
+		return fmt.Errorf("configure KDNET NIC in debugger VM: %w", err)
+	}
+	if res.ExitCode == nil || *res.ExitCode != 0 {
+		return fmt.Errorf("configure KDNET NIC in debugger VM: %s%s", res.Stdout, res.Stderr)
+	}
+	return nil
+}
+
+// KDConfigure switches the target's kernel debug transport (bcdedit) and
+// reboots it so the change takes effect.
+func (m *Manager) KDConfigure(ctx context.Context, id, transport string) (string, error) {
+	vm, err := m.Get(id)
+	if err != nil {
+		return "", err
+	}
+	if vm.OS != "windows" {
+		return "", errors.New("not a Windows VM")
+	}
+	if vm.kdSession() != nil {
+		return "", errors.New("kd is attached; kd_detach first")
+	}
+	g := vm.QGA()
+	run := func(path string, args ...string) (string, error) {
+		res, err := g.Exec(ctx, path, args, nil, 16384)
+		if err != nil {
+			return "", err
+		}
+		out := res.Stdout + res.Stderr
+		if res.ExitCode == nil || *res.ExitCode != 0 {
+			return out, fmt.Errorf("%s %s failed: %s", path, strings.Join(args, " "), out)
+		}
+		return out, nil
+	}
+	const bcd = `C:\Windows\System32\bcdedit.exe`
+	var log strings.Builder
+	switch transport {
+	case "com":
+		if _, err := run(bcd, "/dbgsettings", "serial", "debugport:2", "baudrate:115200"); err != nil {
+			return "", err
+		}
+		log.WriteString("kdcom on COM2 at 115200")
+	case "net":
+		if !vm.NoHyperV {
+			return "", errors.New("KDNET needs a VM created with no_hyperv=true: with Hyper-V enlightenments Windows routes KDNET to the hypervisor's synthetic debugger, which QEMU does not provide (the e1000e stays with the normal driver and kd never connects)")
+		}
+		out, err := run(`C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\kdnet.exe`)
+		if err != nil {
+			return "", err
+		}
+		mm := kdnetBusRe.FindStringSubmatch(out)
+		if mm == nil {
+			return "", fmt.Errorf("kdnet.exe does not list the e1000e NIC:\n%s", out)
+		}
+		if _, err := run(bcd, "/dbgsettings", "net", "hostip:"+kdnetHostIP, fmt.Sprintf("port:%d", kdnetPort), "key:"+kdnetKey); err != nil {
+			return "", err
+		}
+		// Pin the e1000e: under Hyper-V enlightenments KDNET would otherwise
+		// pick the hypervisor's synthetic debugger (busparams=VM), which QEMU
+		// does not provide.
+		if _, err := run(bcd, "/set", "{dbgsettings}", "busparams", mm[1]); err != nil {
+			return "", err
+		}
+		if _, err := run(bcd, "/set", "{dbgsettings}", "dhcp", "no"); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&log, "KDNET on the e1000e at busparams %s, host %s:%d", mm[1], kdnetHostIP, kdnetPort)
+	case "syndbg":
+		if !vm.HvSyndbg {
+			return "", errors.New("syndbg needs a VM created with hv_syndbg=true (QEMU's synthetic debugger device; it blocks snapshots, so it is opt-in)")
+		}
+		out, err := run(`C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\kdnet.exe`)
+		if err != nil {
+			return "", err
+		}
+		if !strings.Contains(out, "busparams=VM") {
+			return "", fmt.Errorf("kdnet.exe does not offer the hypervisor transport (was the VM created by this qfa version?):\n%s", out)
+		}
+		if _, err := run(bcd, "/dbgsettings", "net", "hostip:"+kdnetHostIP, fmt.Sprintf("port:%d", kdnetPort), "key:"+kdnetKey); err != nil {
+			return "", err
+		}
+		// No busparams: KDNET then takes the hypervisor's synthetic
+		// debugger, which hv-syndbg implements.
+		_, _ = run(bcd, "/deletevalue", "{dbgsettings}", "busparams")
+		log.WriteString("KDNET over the Hyper-V synthetic debugger (hv-syndbg)")
+	default:
+		return "", errors.New(`transport must be "com", "net" or "syndbg"`)
+	}
+	if _, err := run(`C:\Windows\System32\shutdown.exe`, "/r", "/t", "0"); err != nil {
+		return "", err
+	}
+	vm.Events.Publish(events.Event{Class: ClassDebug, Type: "kd_configured", Source: "qfa", Detail: log.String()})
+	return log.String() + "; rebooting (wait for the guest agent, e.g. vm_status, before kd_attach)", nil
+}
+
+// bridgeCopy bridges a byte-stream link (serial, or stream-netdev frames).
+func (k *KD) bridgeCopy() {
+	go func() {
+		_, _ = io.Copy(kdTargetWriter{k}, k.host)
+		k.close()
+	}()
+	go func() {
+		_, _ = io.Copy(countWriter{k.host, &k.toHost}, k.target)
+		k.close()
+	}()
+}
+
+const syndbgTargetIP = "169.254.10.2"
+
+var syndbgTargetMAC = net.HardwareAddr{0x52, 0x54, 0x00, 0x5d, 0xdb, 0x60}
+
+// startSyndbgRelay runs "qfa-server syndbg-relay" in a sidecar container that
+// shares the target VM container's network namespace, where QEMU's hv-syndbg
+// sends UDP to 127.0.0.1:50000. The binary is copied into the VM's run dir
+// (qfa-server is static) and the sidecar uses the VM's own image, so no
+// extra image is needed. It returns a function that removes the sidecar.
+func (m *Manager) startSyndbgRelay(ctx context.Context, vm *VM) (func(), error) {
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	bin, err := os.ReadFile(self)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(vm.RunDir(), "qfa-relay"), bin, 0o755); err != nil {
+		return nil, err
+	}
+	_ = os.Remove(filepath.Join(vm.RunDir(), "syndbg.sock"))
+	st, err := m.cfg.Docker.Inspect(ctx, vm.ContainerID)
+	if err != nil {
+		return nil, err
+	}
+	name := "qfa-syndbg-" + vm.ID
+	_ = m.cfg.Docker.Remove(ctx, name) // leftover from an earlier session
+	cid, err := m.cfg.Docker.Create(ctx, name, dockerapi.ContainerSpec{
+		Image:      st.Image,
+		Entrypoint: []string{runInGuest + "/qfa-relay"},
+		Cmd:        []string{"syndbg-relay", fmt.Sprintf("127.0.0.1:%d", kdnetPort), runInGuest + "/syndbg.sock"},
+		Labels:     map[string]string{"qfa.syndbg": vm.ID},
+		HostConfig: dockerapi.HostConfig{
+			Binds:       []string{vm.RunDir() + ":" + runInGuest},
+			NetworkMode: "container:" + vm.ContainerID,
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("syndbg relay: %w", err)
+	}
+	if err := m.cfg.Docker.Start(ctx, cid); err != nil {
+		_ = m.cfg.Docker.Remove(ctx, cid)
+		return nil, fmt.Errorf("syndbg relay: %w", err)
+	}
+	return func() { _ = m.cfg.Docker.Remove(context.Background(), cid) }, nil
+}

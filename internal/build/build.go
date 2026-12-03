@@ -1,0 +1,582 @@
+// Package build runs Linux kernel and out-of-tree module builds in
+// throwaway containers and stores their outputs as artifacts that VMs can
+// boot (kernels) or load (modules).
+package build
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"qfa/internal/dockerapi"
+)
+
+// Config configures a Builder.
+type Config struct {
+	// Root is the qfa data directory (same absolute path on host and server).
+	Root string
+	// Image is the build container image (see images/build-linux).
+	Image string
+	// WinImage builds Windows drivers (see images/build-windows).
+	WinImage string
+	Docker   *dockerapi.Client
+	// Workspaces are the host directories source trees may live under.
+	Workspaces []string
+	Log        *slog.Logger
+	// OnSuccess, if set, runs after a build succeeds (e.g. to publish a
+	// Windows driver's PDB to the symbol cache).
+	OnSuccess func(Status)
+}
+
+// Status describes a build.
+type Status struct {
+	ID          string            `json:"build_id"`
+	Kind        string            `json:"kind"` // kernel | module | windriver
+	Name        string            `json:"name,omitempty"`
+	KMDF        string            `json:"kmdf,omitempty"`
+	Src         string            `json:"src"`
+	Preset      string            `json:"preset,omitempty"`
+	Kernel      string            `json:"kernel_build,omitempty"`
+	State       string            `json:"state"` // running | succeeded | failed
+	ExitCode    int               `json:"exit_code"`
+	Error       string            `json:"error,omitempty"`
+	StartedAt   time.Time         `json:"started_at"`
+	FinishedAt  *time.Time        `json:"finished_at,omitempty"`
+	DurationS   float64           `json:"duration_s"`
+	Artifacts   map[string]string `json:"artifacts,omitempty"`
+	ObjDir      string            `json:"obj_dir,omitempty"`
+	KernelRel   string            `json:"kernel_release,omitempty"`
+	LogTail     string            `json:"log_tail,omitempty"`
+	ArtifactDir string            `json:"artifact_dir"`
+}
+
+type entry struct {
+	mu     sync.Mutex
+	st     Status
+	doneCh chan struct{}
+}
+
+// Builder runs builds.
+type Builder struct {
+	cfg     Config
+	mu      sync.Mutex
+	builds  map[string]*entry
+	objBusy map[string]string // obj dir -> running build id
+}
+
+// New returns a Builder and loads finished builds from disk.
+func New(cfg Config) *Builder {
+	if cfg.Log == nil {
+		cfg.Log = slog.Default()
+	}
+	b := &Builder{cfg: cfg, builds: map[string]*entry{}, objBusy: map[string]string{}}
+	for _, kind := range []string{"kernels", "modules", "windrivers"} {
+		dirs, _ := filepath.Glob(filepath.Join(cfg.Root, "artifacts", kind, "*", "status.json"))
+		for _, f := range dirs {
+			var st Status
+			if raw, err := os.ReadFile(f); err == nil && json.Unmarshal(raw, &st) == nil {
+				if st.State == "running" { // server died mid-build
+					st.State, st.Error = "failed", "qfa-server restarted during the build"
+				}
+				e := &entry{st: st, doneCh: make(chan struct{})}
+				close(e.doneCh)
+				b.builds[st.ID] = e
+			}
+		}
+	}
+	return b
+}
+
+var idRe = regexp.MustCompile(`^[0-9a-f]{8}$`)
+
+func newID() string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// checkSrc makes sure src is an absolute path inside an allowed workspace.
+func (b *Builder) checkSrc(src string) (string, error) {
+	if !filepath.IsAbs(src) {
+		return "", fmt.Errorf("src must be an absolute host path")
+	}
+	src = filepath.Clean(src)
+	for _, w := range b.cfg.Workspaces {
+		w = filepath.Clean(w)
+		if src == w || strings.HasPrefix(src, w+string(filepath.Separator)) {
+			return src, nil
+		}
+	}
+	if len(b.cfg.Workspaces) == 0 {
+		return "", fmt.Errorf("no workspaces configured: set QFA_WORKSPACES to the host directories holding source trees")
+	}
+	return "", fmt.Errorf("src %s is outside the configured workspaces %v", src, b.cfg.Workspaces)
+}
+
+var cfgLineRe = regexp.MustCompile(`^CONFIG_[A-Z0-9_]+=(y|n|m|-?[0-9]+|0x[0-9a-fA-F]+|"[^"\\` + "`" + `$]*")$`)
+
+// KernelOptions describes a kernel build.
+type KernelOptions struct {
+	Src         string
+	Preset      string   // default | kasan | lockdep | full
+	Config      []string // extra CONFIG_X=... lines
+	Reconfigure bool     // start again from defconfig + kvm_guest.config
+	Jobs        int
+}
+
+// Presets maps preset names to Kconfig lines applied on top of the qfa
+// debug baseline (see kernelScript).
+var Presets = map[string][]string{
+	"default": nil,
+	"kasan":   {"CONFIG_KASAN=y", "CONFIG_KASAN_GENERIC=y", "CONFIG_KASAN_INLINE=y"},
+	"lockdep": {"CONFIG_PROVE_LOCKING=y", "CONFIG_DEBUG_ATOMIC_SLEEP=y", "CONFIG_DEBUG_LOCKDEP=y"},
+	"full": {"CONFIG_KASAN=y", "CONFIG_KASAN_GENERIC=y", "CONFIG_KASAN_INLINE=y",
+		"CONFIG_PROVE_LOCKING=y", "CONFIG_DEBUG_ATOMIC_SLEEP=y", "CONFIG_DEBUG_LIST=y",
+		"CONFIG_UBSAN=y", "CONFIG_KFENCE=y", "CONFIG_DEBUG_OBJECTS=y"},
+}
+
+// baseline makes kernels debuggable and bootable on qfa VMs.
+var baseline = []string{
+	"CONFIG_DEBUG_KERNEL=y", "CONFIG_DEBUG_INFO_DWARF5=y", "CONFIG_DEBUG_INFO_NONE=n",
+	"CONFIG_DEBUG_INFO_REDUCED=n", "CONFIG_GDB_SCRIPTS=y", "CONFIG_FRAME_POINTER=y",
+	"CONFIG_RANDOMIZE_BASE=n", "CONFIG_MAGIC_SYSRQ=y", "CONFIG_KALLSYMS_ALL=y",
+	"CONFIG_IKCONFIG=y", "CONFIG_IKCONFIG_PROC=y", "CONFIG_PVPANIC=y", "CONFIG_PVPANIC_MMIO=y",
+	"CONFIG_PVPANIC_PCI=y", "CONFIG_VIRTIO_CONSOLE=y", "CONFIG_SCSI_VIRTIO=y", "CONFIG_EXT4_FS=y",
+	"CONFIG_VFAT_FS=y", "CONFIG_MODULES=y", "CONFIG_MODULE_UNLOAD=y", "CONFIG_DEVTMPFS=y",
+	"CONFIG_DEVTMPFS_MOUNT=y",
+}
+
+// kernelScript runs inside the build container. /obj persists between
+// builds of the same tree (incremental builds); /out is the artifact dir.
+const kernelScript = `set -eo pipefail
+exec > >(tee /out/build.log) 2>&1
+mk() { make -C "$SRC" O=/obj -j"$JOBS" "$@"; }
+if [ ! -f /obj/.config ] || [ "$RECONFIG" = 1 ]; then
+  echo "== qfa: configuring from defconfig + kvm_guest.config"
+  mk defconfig
+  mk kvm_guest.config
+fi
+echo "== qfa: applying config ($PRESET)"
+printf '%s\n' "$KCONFIG" | while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  name="${line%%=*}"; val="${line#*=}"
+  sed -i -e "/^${name}=/d" -e "/^# ${name} is not set/d" /obj/.config
+  if [ "$val" = n ]; then echo "# ${name} is not set" >> /obj/.config; else echo "$line" >> /obj/.config; fi
+done
+mk olddefconfig
+echo "== qfa: building with $JOBS jobs"
+mk bzImage vmlinux modules
+mk scripts_gdb || echo "== qfa: scripts_gdb target not available"
+cp /obj/arch/x86/boot/bzImage /obj/vmlinux /obj/System.map /out/
+cp /obj/.config /out/config
+# gdb helpers (lx-symbols, lx-dmesg, ...): dereference the symlinks into the
+# source tree so the artifact dir is self-contained.
+if [ -e /obj/vmlinux-gdb.py ]; then
+  cp -L /obj/vmlinux-gdb.py /out/
+  mkdir -p /out/scripts && cp -rL /obj/scripts/gdb /out/scripts/
+fi
+[ -f /obj/Module.symvers ] && cp /obj/Module.symvers /out/
+mk -s kernelrelease > /out/kernelrelease
+echo "== qfa: done: $(cat /out/kernelrelease)"
+`
+
+// moduleScript builds an out-of-tree module against a kernel build. The
+// source is copied first because kbuild writes next to the sources.
+const moduleScript = `set -eo pipefail
+exec > >(tee /out/build.log) 2>&1
+mkdir -p /work && cp -a "$MSRC"/. /work/
+make -C /kobj M=/work -j"$JOBS" modules
+find /work -name '*.ko' -exec cp {} /out/ \;
+ls -l /out/*.ko
+`
+
+func objDirFor(root, src string) string {
+	h := sha256.Sum256([]byte(src))
+	return filepath.Join(root, "build", hex.EncodeToString(h[:4]))
+}
+
+// StartKernel starts a kernel build and returns immediately.
+func (b *Builder) StartKernel(ctx context.Context, o KernelOptions) (*Status, error) {
+	src, err := b.checkSrc(o.Src)
+	if err != nil {
+		return nil, err
+	}
+	if o.Preset == "" {
+		o.Preset = "default"
+	}
+	preset, ok := Presets[o.Preset]
+	if !ok {
+		return nil, fmt.Errorf("unknown preset %q (have: default, kasan, lockdep, full)", o.Preset)
+	}
+	lines := append(append(append([]string{}, baseline...), preset...), o.Config...)
+	for _, l := range o.Config {
+		if !cfgLineRe.MatchString(l) {
+			return nil, fmt.Errorf("invalid config line %q (want CONFIG_NAME=y|n|m|number|\"string\")", l)
+		}
+	}
+	if o.Jobs <= 0 {
+		o.Jobs = 8
+	}
+	reconf := "0"
+	if o.Reconfigure {
+		reconf = "1"
+	}
+	obj := objDirFor(b.cfg.Root, src)
+	st := Status{Kind: "kernel", Src: src, Preset: o.Preset, ObjDir: obj}
+	env := []string{"SRC=" + src, "JOBS=" + fmt.Sprint(o.Jobs), "PRESET=" + o.Preset,
+		"RECONFIG=" + reconf, "KCONFIG=" + strings.Join(lines, "\n")}
+	mounts := []dockerapi.Mount{dockerapi.Bind(src, src, true), dockerapi.Bind(obj, "/obj", false)}
+	return b.start(ctx, "kernels", b.cfg.Image, st, kernelScript, env, mounts, obj)
+}
+
+// ModuleOptions describes an out-of-tree module build.
+type ModuleOptions struct {
+	Src    string
+	Kernel string // kernel build id
+	Jobs   int
+}
+
+// StartModule starts a module build against a finished kernel build.
+func (b *Builder) StartModule(ctx context.Context, o ModuleOptions) (*Status, error) {
+	src, err := b.checkSrc(o.Src)
+	if err != nil {
+		return nil, err
+	}
+	k, err := b.Get(o.Kernel)
+	if err != nil {
+		return nil, err
+	}
+	if k.Kind != "kernel" || k.State != "succeeded" {
+		return nil, fmt.Errorf("build %s is not a successful kernel build", o.Kernel)
+	}
+	if o.Jobs <= 0 {
+		o.Jobs = 8
+	}
+	st := Status{Kind: "module", Src: src, Kernel: o.Kernel, KernelRel: k.KernelRel}
+	env := []string{"MSRC=/msrc", "JOBS=" + fmt.Sprint(o.Jobs)}
+	mounts := []dockerapi.Mount{
+		dockerapi.Bind(src, "/msrc", true),
+		dockerapi.Bind(k.ObjDir, "/kobj", true),
+		dockerapi.Bind(k.Src, k.Src, true), // the O= Makefile refers to the source by path
+	}
+	return b.start(ctx, "modules", b.cfg.Image, st, moduleScript, env, mounts, "")
+}
+
+// winDriverScript cross-builds a Windows kernel driver from the .c files at
+// the top of /src with llvm-mingw, with a CodeView PDB for kd, and signs it
+// with a persistent self-signed certificate (enough for test-signing mode).
+const winDriverScript = `set -eo pipefail
+exec > >(tee /out/build.log) 2>&1
+shopt -s nullglob
+srcs=(/src/*.c)
+[ ${#srcs[@]} -gt 0 ] || { echo "error: no .c files at the top of the source directory"; exit 1; }
+mkdir -p /tmp/obj
+DDK=/opt/llvm-mingw/x86_64-w64-mingw32/include/ddk
+CFLAGS="-O1 -gcodeview -Wall -Wno-pragma-pack -fno-stack-protector -mno-stack-arg-probe -D_AMD64_ -DNTDDI_VERSION=0x0A000000"
+ENTRY=DriverEntry
+EXTRA=
+if [ -n "$KMDF" ]; then
+  # KMDF: the framework headers (MSVC-flavoured: forward enum references,
+  # unhandled switch cases) and qfa's loader stub, whose FxDriverEntry
+  # binds to wdfldr.sys and then calls the driver's DriverEntry.
+  [ -d /opt/wdf/kmdf/$KMDF ] || { echo "error: this build image has no KMDF $KMDF headers (make build-images)"; exit 1; }
+  CFLAGS="$CFLAGS -fms-extensions -Wno-microsoft-enum-forward-reference -Wno-nonportable-include-path -Wno-switch -Wno-unknown-pragmas -I/opt/wdf/kmdf/$KMDF -DKMDF_VERSION_MAJOR=1 -DKMDF_VERSION_MINOR=${KMDF#1.}"
+  x86_64-w64-mingw32-clang -c $CFLAGS -I"$DDK" -DQFA_KMDF_MINOR=${KMDF#1.} /opt/wdf/qfa_kmdf_stub.c -o /tmp/obj/__qfa_kmdf_stub.o
+  ENTRY=FxDriverEntry
+  EXTRA=/opt/wdf/libwdfldr.a
+fi
+for f in "${srcs[@]}"; do
+  x86_64-w64-mingw32-clang -c $CFLAGS $DEFINES -I"$DDK" -I/src "$f" -o /tmp/obj/$(basename "$f" .c).o
+done
+# x64 code is RIP-relative, so lld may emit no .reloc at all; the kernel
+# refuses to load a relocatable image without one (ERROR_INVALID_ADDRESS).
+printf '__attribute__((used)) void *const __qfa_reloc_anchor = (void *)&__qfa_reloc_anchor;\n' > /tmp/anchor.c
+x86_64-w64-mingw32-clang -c -O1 /tmp/anchor.c -o /tmp/obj/__qfa_anchor.o
+cd /out
+x86_64-w64-mingw32-clang -shared -nostdlib -nostartfiles -Wl,--subsystem,native -Wl,--entry,$ENTRY \
+  -Wl,--dynamicbase -Wl,--nxcompat -Wl,--exclude-all-symbols -Wl,--pdb="$NAME.pdb" -o "$NAME.unsigned.sys" \
+  /tmp/obj/*.o -lntoskrnl -lhal $LIBS $EXTRA
+if [ ! -f /sign/qfa-test.key ]; then
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout /sign/qfa-test.key -out /sign/qfa-test.crt \
+    -days 3650 -subj "/CN=qfa test signing" 2>/dev/null
+fi
+osslsigncode sign -certs /sign/qfa-test.crt -key /sign/qfa-test.key -h sha256 -in "$NAME.unsigned.sys" -out "$NAME.sys"
+rm "$NAME.unsigned.sys"
+cp /sign/qfa-test.crt .
+ls -l /out
+`
+
+var (
+	winNameRe   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,31}$`)
+	winDefineRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(=[A-Za-z0-9_.]*)?$`)
+	winLibRe    = regexp.MustCompile(`^[a-z0-9_]+$`)
+	// KMDF versions with public headers (Windows-Driver-Frameworks).
+	kmdfRe = regexp.MustCompile(`^1\.(15|17|19|21|23|25|27|31|33)$`)
+)
+
+// WinDriverOptions configures a Windows driver build.
+type WinDriverOptions struct {
+	Src     string
+	Name    string   // driver/service name; default: source directory name
+	Defines []string // NAME or NAME=VALUE
+	Libs    []string // extra import libraries, e.g. "fltmgr", "ndis"
+	// KMDF is the framework version for a KMDF driver ("1.15" ... "1.33");
+	// empty for WDM.
+	KMDF string
+}
+
+// StartWinDriver starts a Windows kernel driver build.
+func (b *Builder) StartWinDriver(ctx context.Context, o WinDriverOptions) (*Status, error) {
+	src, err := b.checkSrc(o.Src)
+	if err != nil {
+		return nil, err
+	}
+	if o.Name == "" {
+		o.Name = filepath.Base(src)
+	}
+	if !winNameRe.MatchString(o.Name) {
+		return nil, fmt.Errorf("invalid driver name %q (letters, digits, _; max 32)", o.Name)
+	}
+	var defs, libs []string
+	for _, d := range o.Defines {
+		if !winDefineRe.MatchString(d) {
+			return nil, fmt.Errorf("invalid define %q", d)
+		}
+		defs = append(defs, "-D"+d)
+	}
+	for _, l := range o.Libs {
+		if !winLibRe.MatchString(l) {
+			return nil, fmt.Errorf("invalid library %q", l)
+		}
+		libs = append(libs, "-l"+l)
+	}
+	sign := filepath.Join(b.cfg.Root, "build", "win-signing")
+	if err := os.MkdirAll(sign, 0o755); err != nil {
+		return nil, err
+	}
+	if o.KMDF != "" && !kmdfRe.MatchString(o.KMDF) {
+		return nil, fmt.Errorf("unsupported KMDF version %q (1.15, 1.17, 1.19, 1.21, 1.23, 1.25, 1.27, 1.31 or 1.33)", o.KMDF)
+	}
+	st := Status{Kind: "windriver", Src: src, Name: o.Name, KMDF: o.KMDF}
+	env := []string{"NAME=" + o.Name, "DEFINES=" + strings.Join(defs, " "), "LIBS=" + strings.Join(libs, " "), "KMDF=" + o.KMDF}
+	mounts := []dockerapi.Mount{
+		dockerapi.Bind(src, "/src", true),
+		dockerapi.Bind(sign, "/sign", false),
+	}
+	return b.start(ctx, "windrivers", b.cfg.WinImage, st, winDriverScript, env, mounts, "")
+}
+
+func (b *Builder) start(ctx context.Context, kind, image string, st Status, script string, env []string, mounts []dockerapi.Mount, lockObj string) (_ *Status, err error) {
+	if lockObj != "" {
+		if err := os.MkdirAll(lockObj, 0o755); err != nil {
+			return nil, err
+		}
+		b.mu.Lock()
+		if other, busy := b.objBusy[lockObj]; busy {
+			b.mu.Unlock()
+			return nil, fmt.Errorf("build %s is already running for this source tree", other)
+		}
+		b.objBusy[lockObj] = "(starting)"
+		b.mu.Unlock()
+		defer func() {
+			if err != nil {
+				b.mu.Lock()
+				delete(b.objBusy, lockObj)
+				b.mu.Unlock()
+			}
+		}()
+	}
+	if err := b.cfg.Docker.PullIfMissing(ctx, image); err != nil {
+		return nil, fmt.Errorf("build image %s: %w (build it with `make build-images`)", image, err)
+	}
+	st.ID = newID()
+	st.State = "running"
+	st.StartedAt = time.Now().UTC()
+	st.ArtifactDir = filepath.Join(b.cfg.Root, "artifacts", kind, st.ID)
+	if err := os.MkdirAll(st.ArtifactDir, 0o755); err != nil {
+		return nil, err
+	}
+	mounts = append(mounts, dockerapi.Bind(st.ArtifactDir, "/out", false))
+	spec := dockerapi.ContainerSpec{
+		Image:  image,
+		Cmd:    []string{"/bin/bash", "-c", script},
+		Env:    env,
+		Labels: map[string]string{"qfa.build": st.ID},
+		HostConfig: dockerapi.HostConfig{
+			Mounts:      mounts,
+			NetworkMode: "none",
+		},
+	}
+	cid, err := b.cfg.Docker.Create(ctx, "qfa-build-"+st.ID, spec)
+	if err != nil {
+		_ = os.RemoveAll(st.ArtifactDir)
+		return nil, err
+	}
+	if err := b.cfg.Docker.Start(ctx, cid); err != nil {
+		_ = b.cfg.Docker.Remove(context.WithoutCancel(ctx), cid)
+		_ = os.RemoveAll(st.ArtifactDir)
+		return nil, err
+	}
+	e := &entry{st: st, doneCh: make(chan struct{})}
+	b.mu.Lock()
+	b.builds[st.ID] = e
+	if lockObj != "" {
+		b.objBusy[lockObj] = st.ID
+	}
+	b.mu.Unlock()
+	b.save(e)
+	go b.finish(e, cid, lockObj)
+	cp := e.st
+	return &cp, nil
+}
+
+func (b *Builder) finish(e *entry, cid, lockObj string) {
+	ctx := context.Background()
+	code, err := b.cfg.Docker.Wait(ctx, cid)
+	now := time.Now().UTC()
+
+	e.mu.Lock()
+	e.st.FinishedAt = &now
+	e.st.DurationS = now.Sub(e.st.StartedAt).Round(time.Second).Seconds()
+	e.st.ExitCode = code
+	switch {
+	case err != nil:
+		e.st.State, e.st.Error = "failed", err.Error()
+	case code != 0:
+		e.st.State, e.st.Error = "failed", fmt.Sprintf("build exited with status %d", code)
+	default:
+		e.st.State = "succeeded"
+	}
+	e.st.Artifacts = map[string]string{}
+	files, _ := os.ReadDir(e.st.ArtifactDir)
+	for _, f := range files {
+		if f.Name() == "status.json" {
+			continue
+		}
+		e.st.Artifacts[f.Name()] = filepath.Join(e.st.ArtifactDir, f.Name())
+	}
+	if rel, err := os.ReadFile(filepath.Join(e.st.ArtifactDir, "kernelrelease")); err == nil {
+		e.st.KernelRel = strings.TrimSpace(string(rel))
+	}
+	e.mu.Unlock()
+	b.save(e)
+	_ = b.cfg.Docker.Remove(ctx, cid)
+
+	b.mu.Lock()
+	if lockObj != "" {
+		delete(b.objBusy, lockObj)
+	}
+	b.mu.Unlock()
+	if b.cfg.OnSuccess != nil {
+		e.mu.Lock()
+		st := e.st
+		e.mu.Unlock()
+		if st.State == "succeeded" {
+			b.cfg.OnSuccess(st)
+		}
+	}
+	close(e.doneCh)
+	b.cfg.Log.Info("build finished", "build", e.st.ID, "state", e.st.State, "duration_s", e.st.DurationS)
+}
+
+func (b *Builder) save(e *entry) {
+	e.mu.Lock()
+	raw, _ := json.MarshalIndent(e.st, "", "  ")
+	dir := e.st.ArtifactDir
+	e.mu.Unlock()
+	_ = os.WriteFile(filepath.Join(dir, "status.json"), raw, 0o644)
+}
+
+// Get returns the status of a build (without log tail).
+func (b *Builder) Get(id string) (*Status, error) {
+	if !idRe.MatchString(id) {
+		return nil, fmt.Errorf("invalid build id %q", id)
+	}
+	b.mu.Lock()
+	e, ok := b.builds[id]
+	b.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("no build %q", id)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st := e.st
+	return &st, nil
+}
+
+// Wait waits up to ctx for the build to finish and returns its status with
+// the last logLines lines of the build log (errors are usually there).
+func (b *Builder) Wait(ctx context.Context, id string, logLines int) (*Status, error) {
+	if _, err := b.Get(id); err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	e := b.builds[id]
+	b.mu.Unlock()
+	select {
+	case <-e.doneCh:
+	case <-ctx.Done():
+	}
+	st, err := b.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	if logLines > 0 {
+		st.LogTail = tailFile(filepath.Join(st.ArtifactDir, "build.log"), logLines, st.State == "failed")
+	}
+	return st, nil
+}
+
+// List returns all known builds, newest first.
+func (b *Builder) List() []Status {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]Status, 0, len(b.builds))
+	for _, e := range b.builds {
+		e.mu.Lock()
+		out = append(out, e.st)
+		e.mu.Unlock()
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt.After(out[j].StartedAt) })
+	return out
+}
+
+var errLineRe = regexp.MustCompile(`(?i)\berror\b|\*\*\*|undefined reference|warning: .* \[-Werror`)
+
+// tailFile returns the last n lines; for failed builds it also prepends
+// up to 20 error-looking lines from earlier in the log.
+func tailFile(path string, n int, failed bool) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	start := len(lines) - n
+	if start < 0 {
+		start = 0
+	}
+	var errs []string
+	if failed {
+		for _, l := range lines[:start] {
+			if errLineRe.MatchString(l) && len(errs) < 20 {
+				errs = append(errs, l)
+			}
+		}
+	}
+	out := strings.Join(lines[start:], "\n")
+	if len(errs) > 0 {
+		out = "[earlier error lines]\n" + strings.Join(errs, "\n") + "\n[last lines]\n" + out
+	}
+	return out
+}

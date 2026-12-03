@@ -1,0 +1,239 @@
+# qfa: QEMU for Agents
+
+Disposable QEMU/KVM VMs for low-level Linux and Windows kernel and driver
+work, controlled by agents over MCP. VMs run in
+[qemus/qemu](https://github.com/qemus/qemu) containers; qfa adds the agent
+control plane: copy-on-write disks, sub-5-second snapshot restore, crash
+detection, serial/guest-agent access and an audit log.
+
+See [docs/PLAN.md](docs/PLAN.md) for the design and roadmap.
+
+## Quick start
+
+Requirements: Linux host with KVM (`/dev/kvm`) and Docker. Everything,
+including Go builds, runs in containers.
+
+```sh
+cp deploy/.env.example deploy/.env       # set QFA_ROOT (absolute path)
+mkdir -p "$QFA_ROOT/images"
+# a base image: any qcow2 with console=ttyS0 works, e.g. Debian's nocloud image
+curl -Lo "$QFA_ROOT/images/debian12.qcow2" \
+  https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-amd64.qcow2
+echo '{"os":"linux","description":"Debian 12 nocloud (root, no password)"}' \
+  > "$QFA_ROOT/images/debian12.json"
+
+make up                                   # builds images; starts qfa-server + docker-socket-proxy
+claude mcp add --transport http qfa http://127.0.0.1:7700/mcp
+```
+
+CLI (built with `make build`):
+
+```sh
+bin/qfa tools
+bin/qfa call vm_create '{"image":"debian12","wait_for_serial":"login: ?$"}'
+bin/qfa call serial_send '{"vm_id":"<id>","text":"root","expect":"# $"}'
+bin/qfa call snapshot_create '{"vm_id":"<id>","name":"pre-load"}'
+bin/qfa call events_wait '{"vm_id":"<id>","types":["crash"],"timeout_s":60}'
+bin/qfa call snapshot_restore '{"vm_id":"<id>","name":"pre-load"}'
+```
+
+## Kernel and driver development
+
+Set `QFA_WORKSPACES` (colon-separated host directories) in `deploy/.env`.
+Build containers mount source trees from there read-only; outputs go to
+`$QFA_ROOT/artifacts`, incremental object dirs to `$QFA_ROOT/build`.
+
+```sh
+bin/qfa call build_linux_kernel '{"src":"/srv/src/linux","preset":"kasan","wait_s":900}'
+bin/qfa call vm_create '{"image":"debian12-dbg","kernel":"<build_id>","wait_for_serial":":~# $"}'
+bin/qfa call build_linux_module '{"src":"/srv/src/mydrv","kernel_build":"<build_id>"}'
+bin/qfa call guest_file_push '{"vm_id":"<id>","build_id":"<module_build>","file":"mydrv.ko","dest":"/root/mydrv.ko"}'
+bin/qfa call guest_exec '{"vm_id":"<id>","shell":"insmod /root/mydrv.ko"}'
+```
+
+Kernel builds start from `defconfig + kvm_guest.config` plus a debug
+baseline (DWARF5 debug info, gdb scripts, `nokaslr`-friendly, pvpanic,
+virtio/ext4 built in). Presets: `default`, `kasan`, `lockdep`, `full`;
+extra lines via `config: ["CONFIG_X=y"]`.
+
+### Windows kernel debugging (kd over kdcom)
+
+Build the `windows-11-dbg` image once (unattended install, ~20 min, ~14 GB):
+
+```sh
+images/windows-11-dbg/build.sh "$QFA_ROOT"
+```
+
+Then debug a target VM from a second VM of the same image (kd.exe runs there;
+qfa bridges the serial debug link, so the VMs share nothing):
+
+```sh
+bin/qfa call vm_create '{"image":"windows-11-dbg","name":"target","ram":"6G","cpus":4}'
+bin/qfa call vm_create '{"image":"windows-11-dbg","name":"dbg","ram":"4G"}'   # no network needed
+bin/qfa call kd_attach '{"vm_id":"<target>","debugger_vm_id":"<dbg>"}'
+bin/qfa call kd_break  '{"vm_id":"<target>"}'
+bin/qfa call kd_command '{"vm_id":"<target>","command":"bp nt!NtCreateUserProcess"}'
+bin/qfa call kd_command '{"vm_id":"<target>","command":"g"}'
+bin/qfa call kd_command '{"vm_id":"<target>","command":"","wait_s":60}'   # wait for the hit
+bin/qfa call events_wait '{"vm_id":"<target>","types":["crash"],"timeout_s":600}'  # bugchecks
+bin/qfa call kd_command '{"vm_id":"<target>","command":"!analyze -v","wait_s":1800}'
+```
+
+kdcom runs at 115200 baud (~10 KB/s): breakpoints, stacks and `lm` are
+instant, but `!analyze -v` reads ~9 MB of target memory and takes ~15 min.
+For memory-heavy work use **KDNET** (`!analyze -v` in ~66 s):
+
+```sh
+bin/qfa call vm_create '{"image":"windows-11-dbg","name":"target","ram":"6G","no_hyperv":true}'
+bin/qfa call kd_configure '{"vm_id":"<target>","transport":"net"}'   # bcdedit + reboot
+bin/qfa call kd_attach '{"vm_id":"<target>","debugger_vm_id":"<dbg>","transport":"net"}'
+```
+
+Every Windows VM has an e1000e on a unix-socket netdev; qfa bridges the two
+VMs' NICs into a private link (169.254.10.1 on the debugger, no DHCP).
+`no_hyperv` is required: with Hyper-V enlightenments Windows routes KDNET to
+the hypervisor's synthetic debugger (`kdnet.exe` lists `busparams=VM`), which
+QEMU does not provide, and the e1000e is never claimed.
+
+Alternatively keep the enlightenments with QEMU's Hyper-V synthetic debugger
+(`vm_create hv_syndbg:true`, then `kd_configure`/`kd_attach` with
+`transport:"syndbg"`): same speed (`!analyze -v` ~60 s), but QEMU cannot
+snapshot such a VM. qfa runs a small relay sidecar in the VM container's
+network namespace for it.
+
+| transport | target needs | `!analyze -v` | snapshots |
+|-----------|--------------|---------------|-----------|
+| `com` (default) | nothing | ~15 min | yes |
+| `net` (KDNET, e1000e) | `no_hyperv` | ~66 s | yes |
+| `syndbg` (KDNET, hv-syndbg) | `hv_syndbg` | ~60 s | **no** |
+
+### Crash dumps (fastest post-mortem)
+
+`kd_dump` has QEMU write a Windows crash dump of the target from outside the
+guest (`dump-guest-memory -w`, ~1 s), wraps it in a one-file exFAT disk image
+that qfa writes itself (metadata plus one in-kernel copy), hot-plugs that into
+the debugger VM as a read-only SCSI disk and opens it with `kd -z`; kd reads
+only the pages it needs. No debug link, any transport,
+Hyper-V enlightenments kept; the target is not modified (it may stay on its
+blue screen, keep running, or be restored from a snapshot meanwhile):
+
+```sh
+bin/qfa call events_wait '{"vm_id":"<target>","types":["crash"],"timeout_s":600}'  # guest_panicked
+bin/qfa call kd_dump '{"vm_id":"<target>","debugger_vm_id":"<dbg>","command":"!analyze -v"}'
+bin/qfa call kd_command '{"vm_id":"<target>","command":"!process 0 0"}'
+bin/qfa call kd_detach '{"vm_id":"<target>"}'
+```
+
+Measured on a 4 GB target (NotMyFault, bugcheck 0xD1): dump written in 1.1 s,
+disk image built in 2–6 s, mounted in ~2.5 s, kd at its prompt in 10–15 s in
+all; `!analyze -v` in 7–17 s with a warm symbol cache (32 s cold). If the
+hot-plug fails, the dump is copied over the file port instead (~70 s per
+4 GB). It needs VMs created by this qfa version (vmcoreinfo device, file
+port, `qfascsi` controller) and the guest's fwcfg driver, which the virtio-win
+guest tools install. The image (`run/dump.img` of the debugger VM, as large as
+the target's RAM) is removed on `kd_detach`.
+
+### Symbols
+
+kd's default symbol path is `srv*C:\qfa\sym*@SYMSRV@`: `@SYMSRV@` is an HTTP
+symbol server that qfa-winhelper runs on 127.0.0.1 in the debugger VM,
+forwarding over the file port to qfa-server, which keeps everything in
+`$QFA_ROOT/symcache` and fetches misses from `QFA_SYM_UPSTREAM` (Microsoft's
+server by default; `off` for offline use). Symbols therefore survive debugger
+VMs, and those VMs need no network. `kd_symbols` shows the cache.
+
+### Building and loading Windows drivers
+
+`build_windows_driver` cross-compiles the `.c` files at the top of a source
+directory into a test-signed x64 `.sys` with a PDB (clang/lld from llvm-mingw,
+mingw-w64 DDK headers; `make build-images` builds `qfa/build-windows:dev`):
+
+```sh
+bin/qfa call build_windows_driver '{"src":"/path/to/ws/mydrv"}'
+bin/qfa call win_driver_load '{"vm_id":"<target>","build_id":"<id>","params":{"Boom":1}}'
+bin/qfa call kd_attach '{"vm_id":"<target>","debugger_vm_id":"<dbg>"}'
+bin/qfa call kd_command '{"vm_id":"<target>","command":"bu mydrv!DriverEntry"}'
+```
+
+Every successful build is published to the symbol cache (`<name>.pdb/<GUID><age>/`
+from the image's CodeView record, plus the `.sys` itself), so kd resolves
+`mydrv!...` and source lines with the default symbol path; `driver_builds` is
+no longer needed.
+
+**KMDF:** pass `"kmdf":"1.15"` (Windows 10 1507+) up to `"1.33"` (Windows 11).
+The build image carries Microsoft's public KMDF headers (MIT,
+[Windows-Driver-Frameworks](https://github.com/microsoft/Windows-Driver-Frameworks),
+patched for clang and a case-sensitive filesystem) and qfa's own loader stub
+in place of the WDK's `WdfDriverEntry.lib`: its `FxDriverEntry` binds to the
+in-box framework through `wdfldr.sys` (`WdfVersionBind`, bind info v2 for
+1.25+), calls your `DriverEntry` and unbinds on unload. For KMDF builds
+`win_driver_load` writes `params` to the `Parameters` subkey, where
+`WdfDriverOpenParametersRegistryKey` looks. See `examples/windows/qfa_kmdf`
+(non-PnP driver; `!wdfkd.wdfldr` lists it as a 1.33 client).
+
+**PnP drivers** (`win_driver_load` with `"pnp":true`): qfa creates a
+root-enumerated test device (hardware id `Root\<name>`) whose `Service` is
+your driver, so PnP loads it as the function driver and runs `AddDevice` /
+`EvtDriverDeviceAdd` and the PnP/power callbacks, without an INF or a signed
+catalog. Reloading removes the device first, which unloads the driver. See
+`examples/windows/qfa_kmdf_pnp` (`Boom` 1 crashes in `EvtDriverDeviceAdd`,
+2 in `EvtDeviceD0Entry`).
+
+Not supported: KMDF class extensions (SpbCx, UcmCx, ...: their headers ship
+only with the WDK) and UMDF (the client-side loader stub is not public, and
+UMDF drivers install only through an INF).
+
+`params` become REG_DWORD values in the service key (the `RegistryPath`
+DriverEntry receives). See `examples/windows/qfa_hello_win`. The mingw-w64
+headers lack a few newer WDK definitions; define them in your source.
+
+Large uploads: `qfa call guest_file_write - < args.json`.
+
+### Debugging with gdb
+
+`dbg_attach` runs gdb inside qfa-server against the VM's gdbstub, with the
+kernel build's `vmlinux` and the Linux gdb scripts (`lx-dmesg`, `lx-ps`,
+`lx-lsmod`, `$lx_current()`...). With `module_builds`, module symbols are
+loaded when a module loads, so breakpoints in `module_init` functions work:
+
+```sh
+bin/qfa call dbg_attach '{"vm_id":"<id>","module_builds":["<module_build>"]}'
+bin/qfa call dbg_break '{"vm_id":"<id>","location":"mydrv_init"}'      # pending until load
+bin/qfa call dbg_continue '{"vm_id":"<id>","wait_s":1}'
+bin/qfa call guest_exec '{"vm_id":"<id>","shell":"insmod /root/mydrv.ko"}'  # from another shell
+bin/qfa call dbg_continue '{"vm_id":"<id>","wait_s":30}'               # -> breakpoint-hit
+bin/qfa call dbg_backtrace '{"vm_id":"<id>"}'
+bin/qfa call dbg_command '{"vm_id":"<id>","command":"next"}'
+```
+
+Tip: `dbg_break oops_begin` stops the guest at any oops; `dbg_backtrace`
+continues past the exception entry using the saved `pt_regs` and reports the
+faulting line. `mem_read` reads virtual/physical memory without gdb.
+
+The `debian12-dbg` image is produced by qfa itself from `debian12` with
+[images/linux-debian-dbg/prepare.sh](images/linux-debian-dbg/prepare.sh)
+and `image_create_from_vm`.
+
+## Base images
+
+`$QFA_ROOT/images/<name>.qcow2`, plus optional `<name>.json`:
+
+| field | meaning |
+|---|---|
+| `os` | `linux` (default) or `windows`; picks the shell for `guest_exec` |
+| `description` | shown to agents |
+| `container_image` | VM container image (default `qemux/qemu`; e.g. `dockurr/windows`) |
+| `boot_mode` | qemus `BOOT_MODE` (`uefi`, `legacy`, `windows_secure`, ...) |
+| `env` | extra qemus env vars |
+| `kernel_root` | `root=` for direct kernel boots (default `/dev/sda1`) |
+
+For full functionality, bake into the image: `console=ttyS0` on the kernel
+command line, `qemu-guest-agent`, and the `pvpanic` driver.
+
+## Development
+
+```sh
+make test     # go test -race in golang:1.25
+make vet
+make build    # bin/qfa-server, bin/qfa
+```

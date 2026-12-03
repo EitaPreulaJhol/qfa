@@ -1,0 +1,728 @@
+// Package vmm manages the lifecycle of qfa VMs: each VM is a qemus
+// container whose QMP, serial, guest-agent and gdb sockets live in a
+// per-VM directory that qfa-server reads directly.
+package vmm
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"qfa/internal/dockerapi"
+	"qfa/internal/events"
+	"qfa/internal/qga"
+	"qfa/internal/qmp"
+	"qfa/internal/serial"
+	"qfa/internal/symcache"
+)
+
+const (
+	labelVM       = "qfa.vm"
+	labelImage    = "qfa.image"
+	runInGuest    = "/run/qfa" // where the sockets live inside the VM container
+	serialBufSize = 4 << 20
+)
+
+// Config configures a Manager.
+type Config struct {
+	// Root is the data directory. It must be the same absolute path on the
+	// Docker host and inside the qfa-server container, because VM
+	// containers bind-mount subdirectories of it.
+	Root string
+	// QemuImage is the default container image for VMs.
+	QemuImage string
+	Docker    *dockerapi.Client
+	Log       *slog.Logger
+	// SymCache serves symbols to kd in debugger VMs (nil: kd uses
+	// Microsoft's symbol server directly).
+	SymCache *symcache.Cache
+}
+
+// Image is a base disk VMs boot from (Root/images/<name>.qcow2 plus an
+// optional <name>.json with metadata).
+type Image struct {
+	Name           string            `json:"name"`
+	OS             string            `json:"os"`
+	Description    string            `json:"description,omitempty"`
+	ContainerImage string            `json:"container_image,omitempty"`
+	BootMode       string            `json:"boot_mode,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+	// KernelRoot is the root= used when booting a custom kernel directly
+	// (default /dev/sda1).
+	KernelRoot  string `json:"kernel_root,omitempty"`
+	Parent      string `json:"parent,omitempty"`
+	File        string `json:"file"`
+	VirtualSize int64  `json:"virtual_size_bytes"`
+}
+
+// Meta is the persisted description of a VM.
+type Meta struct {
+	ID            string    `json:"id"`
+	Name          string    `json:"name,omitempty"`
+	Image         string    `json:"image"`
+	OS            string    `json:"os"`
+	ContainerID   string    `json:"container_id"`
+	ContainerName string    `json:"container_name"`
+	RAM           string    `json:"ram"`
+	CPUs          int       `json:"cpus"`
+	Network       string    `json:"network"`
+	DiskGiB       int       `json:"disk_gib"`
+	Kernel        string    `json:"kernel_build,omitempty"`
+	KernelAppend  string    `json:"kernel_append,omitempty"`
+	NoHyperV      bool      `json:"no_hyperv,omitempty"`
+	HvSyndbg      bool      `json:"hv_syndbg,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// VM is a running (or recovered) VM.
+type VM struct {
+	Meta
+	Events *events.Log
+
+	dir     string
+	mu      sync.Mutex
+	qmp     *qmp.Client
+	console *serial.Console
+	qga     *qga.Client
+	dbg     *Debugger
+	kd      *KD
+	// kdHelper is where qfa-winhelper.exe was last installed, when this VM
+	// serves as a debugger VM.
+	kdHelper string
+	log      *slog.Logger
+}
+
+// Manager owns all VMs.
+type Manager struct {
+	cfg Config
+	mu  sync.Mutex
+	vms map[string]*VM
+}
+
+// New returns a Manager. Call Recover to reattach to VMs that survived a
+// server restart.
+func New(cfg Config) (*Manager, error) {
+	if !filepath.IsAbs(cfg.Root) {
+		return nil, fmt.Errorf("vmm: root %q must be absolute", cfg.Root)
+	}
+	for _, d := range []string{"images", "vms", "artifacts/kernels", "build"} {
+		if err := os.MkdirAll(filepath.Join(cfg.Root, d), 0o755); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.Log == nil {
+		cfg.Log = slog.Default()
+	}
+	if err := ensureBaseLink(cfg.Root); err != nil {
+		cfg.Log.Warn("cannot link /base to the images dir; image_create_from_vm will not work", "err", err)
+	}
+	return &Manager{cfg: cfg, vms: map[string]*VM{}}, nil
+}
+
+var idRe = regexp.MustCompile(`^[0-9a-f]{8}$`)
+
+func newID() string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// ---------------------------------------------------------------- images
+
+var imageNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// Images lists the base images available.
+func (m *Manager) Images(ctx context.Context) ([]Image, error) {
+	files, err := filepath.Glob(filepath.Join(m.cfg.Root, "images", "*.qcow2"))
+	if err != nil {
+		return nil, err
+	}
+	var out []Image
+	for _, f := range files {
+		name := strings.TrimSuffix(filepath.Base(f), ".qcow2")
+		img, err := m.image(ctx, name)
+		if err != nil {
+			m.cfg.Log.Warn("skipping image", "file", f, "err", err)
+			continue
+		}
+		out = append(out, *img)
+	}
+	return out, nil
+}
+
+func (m *Manager) image(ctx context.Context, name string) (*Image, error) {
+	if !imageNameRe.MatchString(name) {
+		return nil, fmt.Errorf("invalid image name %q", name)
+	}
+	file := filepath.Join(m.cfg.Root, "images", name+".qcow2")
+	if _, err := os.Stat(file); err != nil {
+		return nil, fmt.Errorf("image %q not found (expected %s)", name, file)
+	}
+	img := &Image{Name: name, OS: "linux", File: name + ".qcow2"}
+	if b, err := os.ReadFile(filepath.Join(m.cfg.Root, "images", name+".json")); err == nil {
+		if err := json.Unmarshal(b, img); err != nil {
+			return nil, fmt.Errorf("image %q metadata: %w", name, err)
+		}
+		img.Name, img.File = name, name+".qcow2"
+	}
+	out, err := exec.CommandContext(ctx, "qemu-img", "info", "-U", "--output=json", file).Output()
+	if err != nil {
+		return nil, fmt.Errorf("qemu-img info %s: %w", file, err)
+	}
+	var info struct {
+		VirtualSize int64 `json:"virtual-size"`
+	}
+	if err := json.Unmarshal(out, &info); err != nil {
+		return nil, err
+	}
+	img.VirtualSize = info.VirtualSize
+	return img, nil
+}
+
+// ---------------------------------------------------------------- lifecycle
+
+// CreateOptions describes a new VM.
+type CreateOptions struct {
+	Image   string
+	Name    string
+	RAM     string // e.g. "4G"
+	CPUs    int
+	Network string // "none" (default) or "nat"
+	DiskGiB int    // 0 = size of the base image
+	// Kernel boots a kernel built by build_linux_kernel directly (QEMU
+	// -kernel), using the image's disk as root filesystem.
+	Kernel       string
+	KernelAppend string // extra kernel command line
+	// NoHyperV disables the Hyper-V enlightenments of Windows guests.
+	// Needed for KDNET: with them Windows picks the hypervisor's synthetic
+	// debug transport, which QEMU does not provide.
+	NoHyperV bool
+	// HvSyndbg adds QEMU's Hyper-V synthetic debugger (KDNET transport
+	// "syndbg"). QEMU marks it non-migratable: such a VM cannot snapshot.
+	HvSyndbg bool
+}
+
+var kernelBuildRe = regexp.MustCompile(`^[0-9a-f]{8}$`)
+
+// writeKernelConfig writes a QEMU -readconfig file selecting a direct
+// kernel boot. qemus word-splits ARGUMENTS, so a spaced -append cannot be
+// passed there; a [machine] section in a config file can.
+func (m *Manager) writeKernelConfig(dir string, img *Image, o CreateOptions) (string, error) {
+	if !kernelBuildRe.MatchString(o.Kernel) {
+		return "", fmt.Errorf("invalid kernel build id %q", o.Kernel)
+	}
+	kdir := filepath.Join(m.cfg.Root, "artifacts", "kernels", o.Kernel)
+	if _, err := os.Stat(filepath.Join(kdir, "bzImage")); err != nil {
+		return "", fmt.Errorf("kernel build %s has no bzImage (did the build succeed?)", o.Kernel)
+	}
+	root := img.KernelRoot
+	if root == "" {
+		root = "/dev/sda1"
+	}
+	app := "console=ttyS0,115200 root=" + root + " rw nokaslr"
+	if o.KernelAppend != "" {
+		app += " " + o.KernelAppend
+	}
+	if strings.ContainsAny(app, "\"\n\\") {
+		return "", fmt.Errorf("kernel_append must not contain quotes, backslashes or newlines")
+	}
+	cfg := fmt.Sprintf("[machine]\n  kernel = \"/artifacts/kernels/%s/bzImage\"\n  append = \"%s\"\n", o.Kernel, app)
+	if err := os.WriteFile(filepath.Join(dir, "run", "kernel.cfg"), []byte(cfg), 0o644); err != nil {
+		return "", err
+	}
+	return app, nil
+}
+
+// Create provisions a copy-on-write overlay of the image, starts the VM
+// container and waits until QMP answers.
+func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
+	img, err := m.image(ctx, o.Image)
+	if err != nil {
+		return nil, err
+	}
+	if o.RAM == "" {
+		o.RAM = "4G"
+	}
+	if o.CPUs <= 0 {
+		o.CPUs = 2
+	}
+	switch o.Network {
+	case "":
+		o.Network = "none"
+	case "none", "nat":
+	default:
+		return nil, fmt.Errorf("network must be \"none\" or \"nat\"")
+	}
+	if o.HvSyndbg && (img.OS != "windows" || o.NoHyperV) {
+		return nil, fmt.Errorf("hv_syndbg needs a Windows image and the Hyper-V enlightenments (not no_hyperv)")
+	}
+	baseGiB := int((img.VirtualSize + (1<<30 - 1)) >> 30)
+	if o.DiskGiB < baseGiB {
+		o.DiskGiB = baseGiB
+	}
+
+	id := newID()
+	dir := filepath.Join(m.cfg.Root, "vms", id)
+	for _, d := range []string{"disk", "run"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o777); err != nil {
+			return nil, err
+		}
+	}
+	_ = os.Chmod(filepath.Join(dir, "run"), 0o777)
+	cleanup := func() { _ = os.RemoveAll(dir) }
+
+	overlay := filepath.Join(dir, "disk", "data.qcow2")
+	if out, err := exec.CommandContext(ctx, "qemu-img", "create", "-q", "-u", "-f", "qcow2", "-F", "qcow2",
+		"-b", "/base/"+img.File, overlay, fmt.Sprintf("%dG", o.DiskGiB)).CombinedOutput(); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("qemu-img create: %v: %s", err, out)
+	}
+	_ = os.Chmod(overlay, 0o666)
+
+	env := map[string]string{
+		"BOOT":      "none",
+		"DISK_FMT":  "qcow2",
+		"DISK_SIZE": fmt.Sprintf("%dG", o.DiskGiB),
+		"RAM_SIZE":  o.RAM,
+		"CPU_CORES": fmt.Sprint(o.CPUs),
+		"CPU_MODEL": "host", // without migratable=no, so snapshots work
+		"CPU_FLAGS": "-invtsc",
+		"QMP":       runInGuest + "/qmp.sock",
+		"QGA":       runInGuest + "/qga.sock",
+		"SERIAL":    "unix:" + runInGuest + "/serial.sock,server=on,wait=off",
+		"ARGUMENTS": "-gdb unix:" + runInGuest + "/gdb.sock,server=on,wait=off -device pvpanic -action panic=pause",
+	}
+	if o.Network == "none" {
+		env["NETWORK"] = "N"
+	}
+	var appendLine string
+	if o.Kernel != "" {
+		if appendLine, err = m.writeKernelConfig(dir, img, o); err != nil {
+			cleanup()
+			return nil, err
+		}
+		env["ARGUMENTS"] += " -readconfig " + runInGuest + "/kernel.cfg"
+	}
+	if img.OS == "windows" {
+		windowsEnv(env, id, !o.NoHyperV, o.HvSyndbg)
+	}
+	if img.BootMode != "" {
+		env["BOOT_MODE"] = img.BootMode
+	}
+	for k, v := range img.Env {
+		env[k] = v
+	}
+	var envList []string
+	for k, v := range env {
+		envList = append(envList, k+"="+v)
+	}
+	sort.Strings(envList)
+
+	cimg := img.ContainerImage
+	if cimg == "" {
+		cimg = m.cfg.QemuImage
+	}
+	if err := m.cfg.Docker.PullIfMissing(ctx, cimg); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("pull %s: %w", cimg, err)
+	}
+	stop := 5
+	spec := dockerapi.ContainerSpec{
+		Image:       cimg,
+		Env:         envList,
+		Labels:      map[string]string{labelVM: id, labelImage: img.Name},
+		StopTimeout: &stop,
+		HostConfig: dockerapi.HostConfig{
+			Binds: []string{
+				filepath.Join(m.cfg.Root, "images") + ":/base:ro",
+				filepath.Join(dir, "disk") + ":/storage",
+				filepath.Join(dir, "run") + ":" + runInGuest,
+				filepath.Join(m.cfg.Root, "artifacts") + ":/artifacts:ro",
+			},
+			Devices: []dockerapi.Device{
+				{PathOnHost: "/dev/kvm", PathInContainer: "/dev/kvm", CgroupPermissions: "rwm"},
+				{PathOnHost: "/dev/net/tun", PathInContainer: "/dev/net/tun", CgroupPermissions: "rwm"},
+			},
+			CapAdd: []string{"NET_ADMIN"},
+		},
+	}
+	cname := "qfa-vm-" + id
+	cid, err := m.cfg.Docker.Create(ctx, cname, spec)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	vm := &VM{
+		Meta: Meta{
+			ID: id, Name: o.Name, Image: img.Name, OS: img.OS, ContainerID: cid, ContainerName: cname,
+			RAM: o.RAM, CPUs: o.CPUs, Network: o.Network, DiskGiB: o.DiskGiB, CreatedAt: time.Now().UTC(),
+			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg,
+		},
+		Events: events.NewLog(1000),
+		dir:    dir,
+		log:    m.cfg.Log.With("vm", id),
+	}
+	fail := func(err error) (*VM, error) {
+		_ = m.cfg.Docker.Remove(context.WithoutCancel(ctx), cid)
+		cleanup()
+		return nil, err
+	}
+	if err := vm.saveMeta(); err != nil {
+		return fail(err)
+	}
+	if err := m.cfg.Docker.Start(ctx, cid); err != nil {
+		return fail(err)
+	}
+	if err := m.attach(ctx, vm, 5*time.Minute); err != nil {
+		logs, _ := m.cfg.Docker.Logs(context.WithoutCancel(ctx), cid, 30)
+		return fail(fmt.Errorf("%w\ncontainer log tail:\n%s", err, serial.Clean(logs)))
+	}
+	m.mu.Lock()
+	m.vms[id] = vm
+	m.mu.Unlock()
+	vm.Events.Publish(events.Event{Class: events.ClassLifecycle, Type: "created", Source: "qfa"})
+	return vm, nil
+}
+
+func (vm *VM) saveMeta() error {
+	b, _ := json.MarshalIndent(vm.Meta, "", "  ")
+	return os.WriteFile(filepath.Join(vm.dir, "vm.json"), b, 0o644)
+}
+
+// attach waits for the QMP socket and connects QMP and the serial console.
+func (m *Manager) attach(ctx context.Context, vm *VM, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	run := filepath.Join(vm.dir, "run")
+	var q *qmp.Client
+	for {
+		var err error
+		q, err = qmp.Dial(ctx, filepath.Join(run, "qmp.sock"), vm.onQMPEvent)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EACCES) {
+			return fmt.Errorf("cannot connect to QMP socket: %w", err)
+		}
+		st, ierr := m.cfg.Docker.Inspect(ctx, vm.ContainerID)
+		if ierr == nil && !st.Running && st.Status != "created" {
+			return fmt.Errorf("VM container stopped (status %s, exit %d) before QMP came up", st.Status, st.ExitCode)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("timed out waiting for QMP: %v", err)
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	con, err := serial.Dial(ctx, filepath.Join(run, "serial.sock"), serialBufSize, vm.onSerialLine)
+	if err != nil {
+		q.Close()
+		return fmt.Errorf("serial: %w", err)
+	}
+	vm.mu.Lock()
+	vm.qmp, vm.console, vm.qga = q, con, qga.New(filepath.Join(run, "qga.sock"))
+	vm.mu.Unlock()
+	go func() {
+		<-q.Done()
+		vm.Events.Publish(events.Event{Class: events.ClassLifecycle, Type: "qmp_disconnected", Source: "qfa",
+			Detail: "QEMU closed the control connection (VM exited or container stopped)"})
+	}()
+	return nil
+}
+
+// Recover reattaches to VM containers left running by a previous server.
+func (m *Manager) Recover(ctx context.Context) {
+	list, err := m.cfg.Docker.ListByLabel(ctx, labelVM)
+	if err != nil {
+		m.cfg.Log.Warn("recover: list containers", "err", err)
+		return
+	}
+	for _, s := range list {
+		id := s.Labels[labelVM]
+		if !idRe.MatchString(id) {
+			continue
+		}
+		dir := filepath.Join(m.cfg.Root, "vms", id)
+		b, err := os.ReadFile(filepath.Join(dir, "vm.json"))
+		if err != nil {
+			m.cfg.Log.Warn("recover: no metadata, skipping", "vm", id, "err", err)
+			continue
+		}
+		vm := &VM{Events: events.NewLog(1000), dir: dir, log: m.cfg.Log.With("vm", id)}
+		if err := json.Unmarshal(b, &vm.Meta); err != nil {
+			continue
+		}
+		if s.State == "running" {
+			if err := m.attach(ctx, vm, 15*time.Second); err != nil {
+				m.cfg.Log.Warn("recover: attach failed", "vm", id, "err", err)
+			}
+		}
+		m.mu.Lock()
+		m.vms[id] = vm
+		m.mu.Unlock()
+		vm.Events.Publish(events.Event{Class: events.ClassLifecycle, Type: "recovered", Source: "qfa", Detail: "container state: " + s.State})
+		m.cfg.Log.Info("recovered VM", "vm", id, "state", s.State)
+	}
+}
+
+// Get returns a VM by ID.
+func (m *Manager) Get(id string) (*VM, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	vm, ok := m.vms[id]
+	if !ok {
+		return nil, fmt.Errorf("no VM with id %q", id)
+	}
+	return vm, nil
+}
+
+// List returns all VMs, oldest first.
+func (m *Manager) List() []*VM {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*VM, 0, len(m.vms))
+	for _, vm := range m.vms {
+		out = append(out, vm)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out
+}
+
+// Destroy kills the VM container and deletes its disk and state.
+func (m *Manager) Destroy(ctx context.Context, id string) error {
+	if !idRe.MatchString(id) {
+		return fmt.Errorf("invalid VM id %q", id)
+	}
+	vm, err := m.Get(id)
+	if err != nil {
+		return err
+	}
+	vm.closeConns()
+	if err := m.cfg.Docker.Remove(ctx, vm.ContainerID); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	delete(m.vms, id)
+	m.mu.Unlock()
+	return os.RemoveAll(filepath.Join(m.cfg.Root, "vms", id))
+}
+
+func (vm *VM) closeConns() {
+	vm.killDebugger()
+	vm.killKD()
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+	if vm.qmp != nil {
+		vm.qmp.Close()
+	}
+	if vm.console != nil {
+		vm.console.Close()
+	}
+	if vm.qga != nil {
+		vm.qga.Close()
+	}
+}
+
+// Status is a point-in-time view of a VM.
+type Status struct {
+	Meta
+	Container  string    `json:"container_state"`
+	QEMU       string    `json:"qemu_state,omitempty"`
+	GuestAgent bool      `json:"guest_agent"`
+	LastEvent  int64     `json:"last_event_seq"`
+	SerialEnd  int64     `json:"serial_cursor"`
+	KD         *KDStatus `json:"kd,omitempty"`
+}
+
+// Status inspects the container, QEMU and the guest agent.
+func (m *Manager) Status(ctx context.Context, id string) (*Status, error) {
+	vm, err := m.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	st := &Status{Meta: vm.Meta, LastEvent: vm.Events.Last()}
+	if kd := vm.KDStatus(); kd.Attached {
+		st.KD = &kd
+	}
+	if cs, err := m.cfg.Docker.Inspect(ctx, vm.ContainerID); err == nil {
+		st.Container = cs.Status
+	} else {
+		st.Container = "unknown: " + err.Error()
+	}
+	if q, err := vm.QMP(); err == nil {
+		var s struct {
+			Status string `json:"status"`
+		}
+		if q.Execute(ctx, "query-status", nil, &s) == nil {
+			st.QEMU = s.Status
+		}
+	}
+	if c, err := vm.Console(); err == nil {
+		st.SerialEnd = c.End()
+	}
+	if st.QEMU == "running" {
+		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		st.GuestAgent = vm.QGA().Ping(pctx) == nil
+		cancel()
+	}
+	return st, nil
+}
+
+// ---------------------------------------------------------------- accessors
+
+// ErrNotAttached means the VM has no live QEMU connection.
+var ErrNotAttached = errors.New("VM is not running or qfa lost its connection to QEMU")
+
+// QMP returns the live QMP client.
+func (vm *VM) QMP() (*qmp.Client, error) {
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+	if vm.qmp == nil {
+		return nil, ErrNotAttached
+	}
+	select {
+	case <-vm.qmp.Done():
+		return nil, ErrNotAttached
+	default:
+	}
+	return vm.qmp, nil
+}
+
+// Console returns the serial console.
+func (vm *VM) Console() (*serial.Console, error) {
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+	if vm.console == nil {
+		return nil, ErrNotAttached
+	}
+	return vm.console, nil
+}
+
+// QGA returns the guest agent client.
+func (vm *VM) QGA() *qga.Client {
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+	if vm.qga == nil {
+		vm.qga = qga.New(filepath.Join(vm.dir, "run", "qga.sock"))
+	}
+	return vm.qga
+}
+
+// RunDir is the server-side path of the VM's socket directory.
+func (vm *VM) RunDir() string { return filepath.Join(vm.dir, "run") }
+
+// ---------------------------------------------------------------- events
+
+func (vm *VM) onQMPEvent(e qmp.Event) {
+	ev := events.Event{Time: e.Time(), Source: "qmp", Type: strings.ToLower(e.Event)}
+	if len(e.Data) > 0 {
+		_ = json.Unmarshal(e.Data, &ev.Data)
+	}
+	switch e.Event {
+	case "GUEST_PANICKED", "GUEST_CRASHLOADED":
+		ev.Class, ev.Type = events.ClassCrash, "guest_panicked"
+		ev.Detail = "guest reported a panic via pvpanic/hv-crash; VM is paused (panic=pause) for inspection"
+	case "WATCHDOG":
+		ev.Class = events.ClassCrash
+	case "SHUTDOWN", "RESET", "STOP", "RESUME", "POWERDOWN", "SUSPEND", "WAKEUP":
+		ev.Class = events.ClassLifecycle
+	default:
+		return // JOB_STATUS_CHANGE, NIC_RX_FILTER_CHANGED, ... are noise for agents
+	}
+	vm.Events.Publish(ev)
+}
+
+var crashPatterns = []struct {
+	typ string
+	re  *regexp.Regexp
+}{
+	{"kernel_panic", regexp.MustCompile(`Kernel panic - not syncing`)},
+	{"kasan", regexp.MustCompile(`KASAN: |KFENCE: |UBSAN: `)},
+	{"oops", regexp.MustCompile(`\bOops\b|general protection fault|BUG: unable to handle|BUG: kernel NULL pointer`)},
+	{"bug", regexp.MustCompile(`\bBUG: `)},
+	{"lockdep", regexp.MustCompile(`possible (circular|recursive) locking dependency|inconsistent lock state`)},
+	{"hung_task", regexp.MustCompile(`blocked for more than \d+ seconds`)},
+	{"soft_lockup", regexp.MustCompile(`soft lockup - CPU#|rcu_sched self-detected stall|rcu: INFO: rcu_.* detected stalls`)},
+	{"warning", regexp.MustCompile(`WARNING: CPU: \d+ PID: \d+`)},
+}
+
+func (vm *VM) onSerialLine(line string, end int64) {
+	for _, p := range crashPatterns {
+		if p.re.MatchString(line) {
+			cur := end - int64(len(line)) - 1
+			if cur < 0 {
+				cur = 0
+			}
+			vm.Events.Publish(events.Event{Class: events.ClassCrash, Type: p.typ, Source: "serial",
+				Detail: strings.TrimSpace(line), Data: map[string]any{"serial_cursor": cur}})
+			return
+		}
+	}
+}
+
+// Migratable Hyper-V enlightenments. qemux/qemu would use hv_passthrough for
+// Windows, which QEMU refuses to snapshot, so they are listed explicitly.
+const hvFlags = "hv-relaxed,hv-vapic,hv-spinlocks=0x1fff,hv-vpindex,hv-runtime,hv-synic,hv-stimer,hv-time,hv-reset"
+
+// windowsEnv adds the Windows-specific devices:
+//   - COM2 (kd.sock): the target's kernel debug link (bcdedit debugport:2);
+//   - COM3 (kdhost.sock): where kd.exe listens when this VM is a debugger
+//     (its own kernel keeps COM2);
+//   - virtio-serial port org.qfa.kd.0 (ctl.sock): kd.exe's console, relayed
+//     by qfa-winhelper.exe;
+//   - virtio-serial port org.qfa.files.0 (files.sock): files from
+//     qfa-server to qfa-winhelper.exe (symbols, crash dumps);
+//   - an e1000e NIC on a unix stream socket (kdnet.sock), bridged by
+//     qfa-server to another VM for KDNET;
+//   - vmcoreinfo, through which the guest's fwcfg driver hands QEMU the
+//     crash dump header for dump-guest-memory -w (kd_dump);
+//   - an empty virtio-scsi controller (qfascsi) for hot-plugged dump disks.
+func windowsEnv(env map[string]string, id string, hyperV, syndbg bool) {
+	env["HV"] = "N"
+	env["BOOT_MODE"] = "windows"
+	if hyperV {
+		env["CPU_FLAGS"] = "-invtsc," + hvFlags
+	}
+	if hyperV && syndbg {
+		// hv-syndbg: the Hyper-V synthetic debugger (kd_configure
+		// transport=syndbg). QEMU sends the guest's KDNET packets as UDP to
+		// 127.0.0.1:50000 in the container, where a relay sidecar picks them
+		// up (internal/syndbg). Non-migratable: blocks snapshots.
+		env["CPU_FLAGS"] += ",hv-syndbg"
+		env["ARGUMENTS"] += " -device vmbus-bridge,irq=15 -device hv-syndbg,host_ip=127.0.0.1,host_port=50000"
+	}
+	env["ARGUMENTS"] += " -chardev socket,id=qfakd,path=" + runInGuest + "/kd.sock,server=on,wait=off" +
+		" -device isa-serial,chardev=qfakd,index=1" +
+		" -chardev socket,id=qfakdh,path=" + runInGuest + "/kdhost.sock,server=on,wait=off" +
+		" -device isa-serial,chardev=qfakdh,index=2" +
+		" -device virtio-serial-pci,id=qfaser" +
+		" -chardev socket,id=qfactl,path=" + runInGuest + "/ctl.sock,server=on,wait=off" +
+		" -device virtserialport,bus=qfaser.0,chardev=qfactl,name=org.qfa.kd.0" +
+		" -chardev socket,id=qfafiles,path=" + runInGuest + "/files.sock,server=on,wait=off" +
+		" -device virtserialport,bus=qfaser.0,chardev=qfafiles,name=org.qfa.files.0" +
+		" -device vmcoreinfo" +
+		" -device virtio-scsi-pci,id=qfascsi" +
+		" -netdev stream,id=qfakdn,server=on,addr.type=unix,addr.path=" + runInGuest + "/kdnet.sock" +
+		" -device e1000e,netdev=qfakdn,mac=" + kdnetMAC(id)
+}
+
+// kdnetMAC derives the MAC of the KDNET NIC from the VM id, so the two ends
+// of a bridged debug link never collide.
+func kdnetMAC(id string) string {
+	h := sha256.Sum256([]byte(id))
+	return fmt.Sprintf("52:54:00:%02x:%02x:%02x", h[0], h[1], h[2])
+}

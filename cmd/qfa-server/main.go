@@ -1,0 +1,181 @@
+// Command qfa-server is the qfa control plane: it manages QEMU VMs through
+// Docker and serves them to agents over MCP.
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"qfa/internal/syndbg"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"qfa/internal/audit"
+	"qfa/internal/build"
+	"qfa/internal/dockerapi"
+	"qfa/internal/mcpserver"
+	"qfa/internal/symcache"
+	"qfa/internal/unixsock"
+	"qfa/internal/vmm"
+)
+
+func env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	// gdb reaches a VM's gdbstub through `target remote | qfa-server unixpipe <sock>`.
+	if len(os.Args) == 3 && os.Args[1] == "unixpipe" {
+		os.Exit(unixPipe(os.Args[2]))
+	}
+	// Runs in a sidecar container sharing a Windows VM's network namespace
+	// (see internal/syndbg): QEMU hv-syndbg UDP <-> unix socket.
+	if len(os.Args) == 4 && os.Args[1] == "syndbg-relay" {
+		if err := syndbg.Relay(os.Args[2], os.Args[3]); err != nil {
+			fmt.Fprintln(os.Stderr, "syndbg-relay:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	addr := flag.String("addr", env("QFA_ADDR", ":7700"), "HTTP listen address (MCP at /mcp)")
+	root := flag.String("root", env("QFA_ROOT", "/var/lib/qfa"), "data directory; must be the same absolute path on the Docker host")
+	dockerHost := flag.String("docker", env("QFA_DOCKER_HOST", "unix:///var/run/docker.sock"), "Docker Engine API endpoint")
+	qemuImage := flag.String("qemu-image", env("QFA_QEMU_IMAGE", "qemux/qemu:latest"), "default VM container image")
+	buildImage := flag.String("build-image", env("QFA_BUILD_IMAGE", "qfa/build-linux:dev"), "container image for kernel/module builds")
+	winBuildImage := flag.String("win-build-image", env("QFA_WIN_BUILD_IMAGE", "qfa/build-windows:dev"), "container image for Windows driver builds")
+	workspaces := flag.String("workspaces", env("QFA_WORKSPACES", ""), "colon-separated host directories that may hold source trees for builds")
+	symDir := flag.String("sym-cache", env("QFA_SYM_CACHE", ""), "persistent Windows symbol cache (default <root>/symcache)")
+	symUpstream := flag.String("sym-upstream", env("QFA_SYM_UPSTREAM", symcache.DefaultUpstream), `symbol server the cache fetches from ("off": cache only)`)
+	stdio := flag.Bool("stdio", false, "serve MCP over stdin/stdout instead of HTTP")
+	flag.Parse()
+
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(log)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	dc, err := dockerapi.New(*dockerHost)
+	if err != nil {
+		log.Error("docker", "err", err)
+		os.Exit(1)
+	}
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	if err := dc.Ping(pctx); err != nil {
+		log.Error("cannot reach Docker", "host", *dockerHost, "err", err)
+		os.Exit(1)
+	}
+	cancel()
+
+	if *symDir == "" {
+		*symDir = filepath.Join(*root, "symcache")
+	}
+	syms := symcache.New(*symDir, *symUpstream)
+	mgr, err := vmm.New(vmm.Config{Root: *root, QemuImage: *qemuImage, Docker: dc, Log: log, SymCache: syms})
+	if err != nil {
+		log.Error("vmm", "err", err)
+		os.Exit(1)
+	}
+	mgr.Recover(ctx)
+
+	al, err := audit.Open(filepath.Join(*root, "audit.jsonl"))
+	if err != nil {
+		log.Error("audit", "err", err)
+		os.Exit(1)
+	}
+	var ws []string
+	for _, w := range strings.Split(*workspaces, ":") {
+		if w = strings.TrimSpace(w); w != "" {
+			ws = append(ws, w)
+		}
+	}
+	// Driver builds go into the symbol cache, so kd finds their PDBs (and
+	// images) through the default symbol path.
+	publish := func(st build.Status) {
+		if st.Kind != "windriver" || st.State != "succeeded" {
+			return
+		}
+		k, err := syms.AddPE(st.Artifacts[st.Name+".sys"], st.Artifacts[st.Name+".pdb"])
+		if err != nil {
+			log.Warn("publish driver symbols", "build", st.ID, "err", err)
+			return
+		}
+		log.Info("driver symbols published", "build", st.ID, "pdb", k.PDB)
+	}
+	bld := build.New(build.Config{Root: *root, Image: *buildImage, WinImage: *winBuildImage, Docker: dc, Workspaces: ws, Log: log, OnSuccess: publish})
+	for _, st := range bld.List() {
+		publish(st) // builds from before the cache existed
+	}
+	srv := mcpserver.New(mgr, bld, al)
+
+	if *stdio {
+		if err := srv.MCP().Run(ctx, &mcp.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {
+			log.Error("mcp stdio", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", requireToken(os.Getenv("QFA_TOKEN"),
+		mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv.MCP() }, nil)))
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+
+	hs := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		<-ctx.Done()
+		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = hs.Shutdown(sctx)
+	}()
+	log.Info("qfa-server listening", "addr", *addr, "root", *root, "mcp", "/mcp", "auth", os.Getenv("QFA_TOKEN") != "")
+	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Error("http", "err", err)
+		os.Exit(1)
+	}
+}
+
+// unixPipe copies stdin/stdout to a unix socket (paths of any length).
+func unixPipe(path string) int {
+	c, err := unixsock.Dial(context.Background(), path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "unixpipe:", err)
+		return 1
+	}
+	go func() {
+		_, _ = io.Copy(c, os.Stdin)
+		c.Close()
+	}()
+	_, _ = io.Copy(os.Stdout, c)
+	return 0
+}
+
+// requireToken enforces "Authorization: Bearer <token>" when token is set.
+func requireToken(token string, next http.Handler) http.Handler {
+	if token == "" {
+		return next
+	}
+	want := []byte("Bearer " + token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := []byte(strings.TrimSpace(r.Header.Get("Authorization")))
+		if subtle.ConstantTimeCompare(got, want) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}

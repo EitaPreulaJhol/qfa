@@ -1,0 +1,70 @@
+# qfa: QEMU for Agents (self-hosted)
+#
+#   cp deploy/.env.example deploy/.env      # set QFA_ROOT
+#   make up
+#   claude mcp add --transport http qfa http://127.0.0.1:7700/mcp
+#
+# QFA_ROOT is bind-mounted at the SAME absolute path inside qfa-server,
+# because VM containers bind-mount its subdirectories from the host.
+name: qfa
+
+services:
+  qfa-server:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: qfa/server:dev
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${QFA_PORT:-7700}:7700"
+    environment:
+      QFA_ROOT: ${QFA_ROOT:?set QFA_ROOT in deploy/.env}
+      QFA_DOCKER_HOST: tcp://docker-proxy:2375
+      QFA_QEMU_IMAGE: ${QFA_QEMU_IMAGE:-qemux/qemu:latest}
+      QFA_TOKEN: ${QFA_TOKEN:-}
+      # Host directories holding kernel/module sources (colon-separated).
+      # Build containers bind-mount them read-only; qfa-server never reads them.
+      QFA_WORKSPACES: ${QFA_WORKSPACES:-}
+      QFA_BUILD_IMAGE: ${QFA_BUILD_IMAGE:-qfa/build-linux:dev}
+      QFA_WIN_BUILD_IMAGE: ${QFA_WIN_BUILD_IMAGE:-qfa/build-windows:dev}
+      # Windows symbols: kd in debugger VMs fetches through qfa-server, which
+      # keeps them in $QFA_ROOT/symcache. "off" serves only what is cached.
+      QFA_SYM_UPSTREAM: ${QFA_SYM_UPSTREAM:-https://msdl.microsoft.com/download/symbols}
+    volumes:
+      - ${QFA_ROOT}:${QFA_ROOT}
+    depends_on: [docker-proxy]
+    networks: [control, egress]
+
+  # The raw Docker socket is root on the host; the proxy only lets
+  # qfa-server reach the endpoints it uses (containers, images).
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    restart: unless-stopped
+    environment:
+      CONTAINERS: 1
+      IMAGES: 1
+      POST: 1
+      ALLOW_START: 1
+      ALLOW_STOP: 1
+      ALLOW_RESTARTS: 1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [control]
+
+  # Toolchain images for kernel/module/driver builds; built by `make build-images`,
+  # never started by compose.
+  build-linux:
+    build: ../images/build-linux
+    image: qfa/build-linux:dev
+    profiles: ["images"]
+  build-windows:
+    build: ../images/build-windows
+    image: qfa/build-windows:dev
+    profiles: ["images"]
+
+networks:
+  # Only qfa-server can talk to the Docker proxy.
+  control:
+    internal: true
+  # Lets the published MCP port reach qfa-server.
+  egress: {}
