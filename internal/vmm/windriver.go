@@ -35,6 +35,12 @@ type WinDriverLoadOptions struct {
 	// hardware. Reloading removes the device first, which unloads the
 	// driver.
 	PnP bool
+	// Package installs the driver from its package instead (INF, signed
+	// catalog, test certificate: file name -> content) on the device
+	// Root\<Name>, through Windows setup as a vendor package installs:
+	// the certificate is trusted (Root, TrustedPublisher), the catalog
+	// verified, the INF's sections run (service, registry, WDF).
+	Package map[string][]byte
 	// Verifier sets up Driver Verifier for the driver before it starts:
 	// "standard", hex flags ("0x209bb"), or "off". Changing it reboots the
 	// VM once; "" leaves Verifier as it is.
@@ -98,7 +104,8 @@ func (m *Manager) WinDriverLoad(ctx context.Context, id string, o WinDriverLoadO
 	var log strings.Builder
 	hwid := `Root\` + o.Name
 	var pnpHelper string
-	if o.PnP {
+	inf := o.Package != nil
+	if o.PnP || inf {
 		pnpHelperPath, err := pushWinHelper(ctx, g)
 		if err != nil {
 			return nil, err
@@ -115,7 +122,26 @@ func (m *Manager) WinDriverLoad(ctx context.Context, id string, o WinDriverLoadO
 	if out, _, err := cmd(fmt.Sprintf(`sc query %s >nul 2>&1 && sc stop %s`, o.Name, o.Name), 30*time.Second); err == nil && strings.Contains(out, "STOP") {
 		log.WriteString("stopped the loaded instance\n")
 	}
-	if err := g.WriteFile(ctx, path, o.Image); err != nil {
+	if inf {
+		names := make([]string, 0, len(o.Package))
+		for n := range o.Package {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		for _, n := range names {
+			if err := g.WriteFile(ctx, dirFor(o.Version)+`\`+n, o.Package[n]); err != nil {
+				return nil, fmt.Errorf("copy %s: %w", n, err)
+			}
+		}
+		// Trust the signing certificate: Root makes the chain valid,
+		// TrustedPublisher installs without the "trust this publisher?" prompt.
+		crt := dirFor(o.Version) + `\qfa-test.crt`
+		out, _, err := cmd(`certutil -addstore -f Root `+crt+` >nul && certutil -addstore -f TrustedPublisher `+crt+` >nul && echo trusted`, 60*time.Second)
+		if err != nil || !strings.Contains(out, "trusted") {
+			return nil, fmt.Errorf("trusting the test certificate: %v %s", err, out)
+		}
+		path = dirFor(o.Version) + `\` + o.Name + ".inf"
+	} else if err := g.WriteFile(ctx, path, o.Image); err != nil {
 		// Still locked (e.g. a driver without DriverUnload cannot be
 		// stopped): use a fresh file name; the old instance stays loaded.
 		v := fmt.Sprintf("%s-%x", o.Version, time.Now().UnixNano())
@@ -132,12 +158,14 @@ func (m *Manager) WinDriverLoad(ctx context.Context, id string, o WinDriverLoadO
 	if o.ParamsSubkey != "" {
 		key += `\` + o.ParamsSubkey
 	}
-	out, _, err := cmd(fmt.Sprintf(`sc query %s >nul 2>&1 && sc config %s binPath= %s || sc create %s type= kernel start= demand binPath= %s`,
-		o.Name, o.Name, path, o.Name, path), 60*time.Second)
-	if err != nil {
-		return nil, err
+	if !inf { // the INF's AddService creates the service
+		out, _, err := cmd(fmt.Sprintf(`sc query %s >nul 2>&1 && sc config %s binPath= %s || sc create %s type= kernel start= demand binPath= %s`,
+			o.Name, o.Name, path, o.Name, path), 60*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		log.WriteString(out + "\n")
 	}
-	log.WriteString(out + "\n")
 	names := make([]string, 0, len(o.Params))
 	for k := range o.Params {
 		names = append(names, k)
@@ -162,14 +190,25 @@ func (m *Manager) WinDriverLoad(ctx context.Context, id string, o WinDriverLoadO
 		}
 		res.Verifier = msg
 	}
-	if o.Start && o.PnP {
+	if inf && !o.Start {
+		out, _, err := cmd(`pnputil /add-driver `+path, 120*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		log.WriteString(out)
+	}
+	if o.Start && (o.PnP || inf) {
 		vm.Events.Publish(events.Event{Class: events.ClassInfo, Type: "driver_start", Source: "qfa", Detail: o.Name + " " + path + " (PnP, " + hwid + ")"})
-		out, timedOut, err := cmd(fmt.Sprintf(`%s devnode create -hwid %s -service %s`, pnpHelper, hwid, o.Name), 30*time.Second)
+		create := fmt.Sprintf(`%s devnode create -hwid %s -service %s`, pnpHelper, hwid, o.Name)
+		if inf {
+			create = fmt.Sprintf(`%s devnode create -hwid %s -inf %s`, pnpHelper, hwid, path)
+		}
+		out, timedOut, err := cmd(create, 120*time.Second)
 		switch {
 		case err != nil:
 			res.Message = "creating the test device failed: " + err.Error() + " (if the guest agent stopped answering, AddDevice/start may have crashed the system: check events_wait crash or kd)"
 		case timedOut:
-			res.Message = "the device did not start within 30s: AddDevice or a PnP/power callback may be hung, or the system bugchecked"
+			res.Message = "the device did not start within 120s: installation, AddDevice or a PnP/power callback may be hung, or the system bugchecked"
 		default:
 			log.WriteString(out)
 			if mm := pnpInstanceRe.FindStringSubmatch(out); mm != nil {
@@ -178,7 +217,7 @@ func (m *Manager) WinDriverLoad(ctx context.Context, id string, o WinDriverLoadO
 			mm := pnpProblemRe.FindStringSubmatch(out)
 			res.Started = mm != nil && mm[1] == "0"
 			if !res.Started {
-				res.Message = "device did not start; see output (problem 10 = start failed, e.g. AddDevice or EvtDevicePrepareHardware returned an error; 31 = driver failed to load; 52 = signature rejected)"
+				res.Message = "device did not start; see output (an INF install failure is detailed in C:\\Windows\\INF\\setupapi.dev.log; problem 10 = start failed, e.g. AddDevice or EvtDevicePrepareHardware returned an error; 31 = driver failed to load; 52 = signature rejected)"
 			}
 		}
 	} else if o.Start {

@@ -37,6 +37,9 @@ type Config struct {
 	// OnSuccess, if set, runs after a build succeeds (e.g. to publish a
 	// Windows driver's PDB to the symbol cache).
 	OnSuccess func(Status)
+	// Tool is a host path of a qfa-server binary, mounted into the Windows
+	// build container for "mkcat" (driver package catalogs).
+	Tool string
 }
 
 // Status describes a build.
@@ -307,13 +310,43 @@ cd /out
 x86_64-w64-mingw32-clang -shared -nostdlib -nostartfiles -Wl,--subsystem,native -Wl,--entry,$ENTRY \
   -Wl,--dynamicbase -Wl,--nxcompat -Wl,--exclude-all-symbols -Wl,--pdb="$NAME.pdb" -o "$NAME.unsigned.sys" \
   /tmp/obj/*.o -lntoskrnl -lhal $LIBS $EXTRA
-if [ ! -f /sign/qfa-test.key ]; then
+# A code signing certificate, not a CA (openssl's default): Authenticode
+# rejects a CA certificate as the signer of a catalog (TRUST_E_BASIC_CONSTRAINTS).
+if [ ! -f /sign/qfa-test.key ] || openssl x509 -in /sign/qfa-test.crt -noout -ext basicConstraints 2>/dev/null | grep -q CA:TRUE; then
+  printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=qfa test signing\n[ext]\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=codeSigning\nsubjectKeyIdentifier=hash\n' > /tmp/sign.cnf
   openssl req -x509 -newkey rsa:2048 -nodes -keyout /sign/qfa-test.key -out /sign/qfa-test.crt \
-    -days 3650 -subj "/CN=qfa test signing" 2>/dev/null
+    -days 3650 -config /tmp/sign.cnf 2>/dev/null
 fi
 osslsigncode sign -certs /sign/qfa-test.crt -key /sign/qfa-test.key -h sha256 -in "$NAME.unsigned.sys" -out "$NAME.sys"
 rm "$NAME.unsigned.sys"
 cp /sign/qfa-test.crt .
+# Driver package: INF (the source's, else a generated one for a
+# root-enumerated device Root\$NAME) and a catalog signed with the same
+# certificate, for win_driver_load inf=true (pnputil-style install).
+if [ -x /qfa/tool ]; then
+  infs=(/src/*.inf)
+  if [ ${#infs[@]} -gt 0 ]; then
+    cp "${infs[0]}" "$NAME.inf"
+  else
+    ver="1.0.$(( $(date +%s) / 86400 )).$(( $(date +%s) % 86400 / 2 ))"
+    {
+      printf '[Version]\r\nSignature="$WINDOWS NT$"\r\nClass=System\r\nClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}\r\n'
+      printf 'Provider=%%Prov%%\r\nDriverVer=%s,%s\r\nCatalogFile=%s.cat\r\nPnpLockdown=1\r\n\r\n' "$(date +%m/%d/%Y)" "$ver" "$NAME"
+      printf '[DestinationDirs]\r\nDefaultDestDir=13\r\n\r\n[SourceDisksNames]\r\n1=%%Disk%%\r\n\r\n[SourceDisksFiles]\r\n%s.sys=1\r\n\r\n' "$NAME"
+      printf '[Manufacturer]\r\n%%Prov%%=QFA,NTamd64\r\n\r\n[QFA.NTamd64]\r\n%%Desc%%=Install,Root\\%s\r\n\r\n' "$NAME"
+      printf '[Install.NT]\r\nCopyFiles=Drivers\r\n\r\n[Drivers]\r\n%s.sys\r\n\r\n' "$NAME"
+      printf '[Install.NT.Services]\r\nAddService=%s,0x00000002,Service\r\n\r\n' "$NAME"
+      printf '[Service]\r\nServiceType=1\r\nStartType=3\r\nErrorControl=1\r\nServiceBinary=%%13%%\\%s.sys\r\n\r\n' "$NAME"
+      if [ -n "$KMDF" ]; then
+        printf '[Install.NT.Wdf]\r\nKmdfService=%s,Wdf\r\n\r\n[Wdf]\r\nKmdfLibraryVersion=%s\r\n\r\n' "$NAME" "$KMDF"
+      fi
+      printf '[Strings]\r\nProv="qfa"\r\nDisk="qfa driver package"\r\nDesc="qfa test device (%s)"\r\n' "$NAME"
+    } > "$NAME.inf"
+  fi
+  /qfa/tool mkcat -out "$NAME.unsigned.cat" "$NAME.inf" "$NAME.sys"
+  osslsigncode sign -certs /sign/qfa-test.crt -key /sign/qfa-test.key -h sha256 -in "$NAME.unsigned.cat" -out "$NAME.cat"
+  rm "$NAME.unsigned.cat"
+fi
 ls -l /out
 `
 
@@ -373,6 +406,9 @@ func (b *Builder) StartWinDriver(ctx context.Context, o WinDriverOptions) (*Stat
 	mounts := []dockerapi.Mount{
 		dockerapi.Bind(src, "/src", true),
 		dockerapi.Bind(sign, "/sign", false),
+	}
+	if b.cfg.Tool != "" {
+		mounts = append(mounts, dockerapi.Bind(b.cfg.Tool, "/qfa/tool", true))
 	}
 	return b.start(ctx, "windrivers", b.cfg.WinImage, st, winDriverScript, env, mounts, "")
 }

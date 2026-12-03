@@ -8,12 +8,18 @@ package main
 //
 //	qfa-winhelper devnode create -hwid Root\mydrv -service mydrv
 //	qfa-winhelper devnode remove -hwid Root\mydrv
+//
+// With -inf, the device gets a driver package installed through the regular
+// setup path instead (catalog signature, driver store, INF sections):
+//
+//	qfa-winhelper devnode create -hwid Root\mydrv -inf C:\pkg\mydrv.inf
 
 import (
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -28,13 +34,14 @@ var classSystem = windows.GUID{Data1: 0x4d36e97d, Data2: 0xe325, Data3: 0x11ce,
 
 func devnodeMain(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: qfa-winhelper devnode create|remove -hwid ID [-service NAME]")
+		fmt.Fprintln(os.Stderr, "usage: qfa-winhelper devnode create|remove -hwid ID [-service NAME | -inf PATH]")
 		return 2
 	}
 	fs := flag.NewFlagSet("devnode", flag.ContinueOnError)
 	hwid := fs.String("hwid", "", `hardware id, e.g. Root\mydrv`)
 	service := fs.String("service", "", "kernel service to bind as the function driver")
 	desc := fs.String("desc", "", "device description")
+	inf := fs.String("inf", "", "install this driver package on the device (as devcon install does) instead of naming a service")
 	if err := fs.Parse(args[1:]); err != nil || *hwid == "" {
 		return 2
 	}
@@ -50,14 +57,21 @@ func devnodeMain(args []string) int {
 	case "remove":
 		return 0
 	case "create":
-		if *service == "" {
-			fmt.Fprintln(os.Stderr, "create needs -service")
+		if (*service == "") == (*inf == "") {
+			fmt.Fprintln(os.Stderr, "create needs -service or -inf")
 			return 2
 		}
 		if *desc == "" {
-			*desc = "qfa test device (" + *service + ")"
+			*desc = "qfa test device (" + *service + filepath.Base(*inf) + ")"
 		}
-		id, prob, err := createDevnode(*hwid, *service, *desc)
+		var id string
+		var prob uint32
+		var err error
+		if *inf != "" {
+			id, prob, err = installDevnode(*hwid, *inf, *desc)
+		} else {
+			id, prob, err = createDevnode(*hwid, *service, *desc)
+		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "create:", err)
 			return 1
@@ -161,6 +175,61 @@ func createDevnode(hwid, service, desc string) (string, uint32, error) {
 	}
 	return id, prob, nil
 }
+
+// installDevnode registers a root-enumerated device and installs a driver
+// package on it through the regular setup path (driver store, catalog
+// signature check, INF sections), like "devcon install".
+func installDevnode(hwid, inf, desc string) (string, uint32, error) {
+	abs, err := filepath.Abs(inf)
+	if err != nil {
+		return "", 0, err
+	}
+	set, err := windows.SetupDiCreateDeviceInfoListEx(&classSystem, 0, "")
+	if err != nil {
+		return "", 0, err
+	}
+	defer set.Close()
+	name := hwid
+	if i := strings.LastIndexByte(name, '\\'); i >= 0 {
+		name = name[i+1:]
+	}
+	data, err := windows.SetupDiCreateDeviceInfo(set, name, &classSystem, desc, 0, windows.DICD_GENERATE_ID)
+	if err != nil {
+		return "", 0, err
+	}
+	if err := set.SetDeviceRegistryProperty(data, windows.SPDRP_HARDWAREID, multiSZ(hwid)); err != nil {
+		return "", 0, fmt.Errorf("hardware id: %w", err)
+	}
+	if err := windows.SetupDiCallClassInstaller(windows.DIF_REGISTERDEVICE, set, data); err != nil {
+		return "", 0, fmt.Errorf("register: %w", err)
+	}
+	id, err := set.DeviceInstanceID(data)
+	if err != nil {
+		return "", 0, err
+	}
+	h, _ := windows.UTF16PtrFromString(hwid)
+	p, _ := windows.UTF16PtrFromString(abs)
+	var reboot int32
+	r, _, e := procUpdateDriver.Call(0, uintptr(unsafe.Pointer(h)), uintptr(unsafe.Pointer(p)), installFlagForce, uintptr(unsafe.Pointer(&reboot)))
+	if r == 0 {
+		return id, 0, fmt.Errorf("UpdateDriverForPlugAndPlayDevices: %w", e)
+	}
+	if reboot != 0 {
+		fmt.Println("reboot required")
+	}
+	var status, prob uint32
+	for i := 0; i < 20; i++ {
+		if windows.CM_Get_DevNode_Status(&status, &prob, data.DevInst, 0) == nil && status&dnStarted != 0 {
+			return id, 0, nil
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return id, prob, nil
+}
+
+const installFlagForce = 0x1 // INSTALLFLAG_FORCE
+
+var procUpdateDriver = windows.NewLazySystemDLL("newdev.dll").NewProc("UpdateDriverForPlugAndPlayDevicesW")
 
 const dnStarted = 0x00000008 // DN_STARTED
 

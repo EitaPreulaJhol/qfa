@@ -323,6 +323,15 @@ func TestWindows(t *testing.T) {
 		must(t, "verifier off", str(out, "verifier"), "turned off")
 	})
 
+	t.Run("kmdf_inf", func(t *testing.T) {
+		out := call(t, "win_driver_load", obj{"vm_id": target, "build_id": kmdf, "inf": true, "params": obj{"Boom": 0}})
+		if str(out, "started") != "true" {
+			t.Fatalf("INF install: %v", out)
+		}
+		path, _ := winCmd(t, target, "sc qc qfa_kmdf_pnp")
+		must(t, "runs from the driver store", path, `DriverStore\\FileRepository\\qfa_kmdf_pnp\.inf_`)
+	})
+
 	t.Run("kmdf_pnp", func(t *testing.T) {
 		seq := lastSeq(t, target)
 		callE(t, "win_driver_load", obj{"vm_id": target, "build_id": kmdf, "pnp": true, "params": obj{"Boom": 2}}, true)

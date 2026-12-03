@@ -65,6 +65,23 @@ minutes on a slow one (measured: 4 GB Windows guest, 345 s on a SATA SSD
 writing 17 MB/s). VMs with `hv_syndbg` (not migratable) or with kd attached
 cannot be forked.
 
+### Driver packages (INF + catalog)
+
+Every Windows driver build also produces a driver package: `<name>.inf` (the
+source directory's own `.inf` if it has one, else a generated INF for a
+root-enumerated device `Root\<name>`, with the WDF sections for KMDF builds)
+and `<name>.cat`, a catalog generated in Go (`internal/wincat`, the version 2
+layout `inf2cat` writes: SHA-256 and SHA-1 members, Authenticode hashes for PE
+files, sorted by hash as Windows' lookup expects) and signed with the test
+certificate by osslsigncode. `win_driver_load` with `inf: true` installs it the
+way a vendor package installs: the certificate is added to the guest's Root and
+TrustedPublisher stores, the device is created and `UpdateDriverForPlugAndPlayDevices`
+stages the package into the driver store (catalog verified) and runs the INF
+(service, registry, WDF co-installer). The service then runs from
+`DriverStore\FileRepository`. With `no_start` the package is only staged
+(`pnputil /add-driver`). Failures are detailed in the guest's
+`C:\Windows\INF\setupapi.dev.log`.
+
 ## Kernel and driver development
 
 Set `QFA_WORKSPACES` (colon-separated host directories) in `deploy/.env`.

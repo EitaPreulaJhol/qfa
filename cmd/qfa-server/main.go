@@ -42,6 +42,13 @@ func main() {
 	if len(os.Args) == 3 && os.Args[1] == "unixpipe" {
 		os.Exit(unixPipe(os.Args[2]))
 	}
+	// Tools for the Windows build container, which mounts this binary.
+	if len(os.Args) > 1 && os.Args[1] == "mkcat" {
+		os.Exit(mkcatMain(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "pehash" {
+		os.Exit(pehashMain(os.Args[2:]))
+	}
 	// Runs in a sidecar container sharing a Windows VM's network namespace
 	// (see internal/syndbg): QEMU hv-syndbg UDP <-> unix socket.
 	if len(os.Args) == 4 && os.Args[1] == "syndbg-relay" {
@@ -116,7 +123,11 @@ func main() {
 		}
 		log.Info("driver symbols published", "build", st.ID, "pdb", k.PDB)
 	}
-	bld := build.New(build.Config{Root: *root, Image: *buildImage, WinImage: *winBuildImage, Docker: dc, Workspaces: ws, Log: log, OnSuccess: publish})
+	tool, err := installTool(*root)
+	if err != nil {
+		log.Warn("no build tool copy; Windows driver packages (INF + catalog) disabled", "err", err)
+	}
+	bld := build.New(build.Config{Root: *root, Image: *buildImage, WinImage: *winBuildImage, Docker: dc, Workspaces: ws, Log: log, OnSuccess: publish, Tool: tool})
 	for _, st := range bld.List() {
 		publish(st) // builds from before the cache existed
 	}
