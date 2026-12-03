@@ -4,6 +4,7 @@
 package build
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -210,8 +211,13 @@ find /work -name '*.ko' -exec cp {} /out/ \;
 ls -l /out/*.ko
 `
 
-func objDirFor(root, src string) string {
-	h := sha256.Sum256([]byte(src))
+// objDirFor is the object directory of a kernel source tree built with a
+// configuration (kconfig: the preset's and the caller's config lines).
+// Builds with the same ones are incremental; a different configuration gets
+// its own directory, so modules built against an earlier build keep
+// matching it.
+func objDirFor(root, src, kconfig string) string {
+	h := sha256.Sum256([]byte(src + "\x00" + kconfig))
 	return filepath.Join(root, "build", hex.EncodeToString(h[:4]))
 }
 
@@ -241,10 +247,11 @@ func (b *Builder) StartKernel(ctx context.Context, o KernelOptions) (*Status, er
 	if o.Reconfigure {
 		reconf = "1"
 	}
-	obj := objDirFor(b.cfg.Root, src)
+	kconfig := strings.Join(lines, "\n")
+	obj := objDirFor(b.cfg.Root, src, kconfig)
 	st := Status{Kind: "kernel", Src: src, Preset: o.Preset, ObjDir: obj}
 	env := []string{"SRC=" + src, "JOBS=" + fmt.Sprint(o.Jobs), "PRESET=" + o.Preset,
-		"RECONFIG=" + reconf, "KCONFIG=" + strings.Join(lines, "\n")}
+		"RECONFIG=" + reconf, "KCONFIG=" + kconfig}
 	mounts := []dockerapi.Mount{dockerapi.Bind(src, src, true), dockerapi.Bind(obj, "/obj", false)}
 	return b.start(ctx, "kernels", b.cfg.Image, st, kernelScript, env, mounts, obj)
 }
@@ -268,6 +275,15 @@ func (b *Builder) StartModule(ctx context.Context, o ModuleOptions) (*Status, er
 	}
 	if k.Kind != "kernel" || k.State != "succeeded" {
 		return nil, fmt.Errorf("build %s is not a successful kernel build", o.Kernel)
+	}
+	// The module builds in the kernel's object directory: refuse if a later
+	// kernel build has reconfigured it since (the module would reference
+	// symbols the booted kernel lacks).
+	built, err1 := os.ReadFile(filepath.Join(k.ArtifactDir, "config"))
+	now, err2 := os.ReadFile(filepath.Join(k.ObjDir, ".config"))
+	if err1 == nil && err2 == nil && !bytes.Equal(built, now) {
+		return nil, fmt.Errorf("the object directory of kernel build %s (%s) has been reconfigured by a later build; "+
+			"build the kernel again (same preset and config) and build the module against that", o.Kernel, k.ObjDir)
 	}
 	if o.Jobs <= 0 {
 		o.Jobs = 8

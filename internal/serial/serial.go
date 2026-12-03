@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Console is a connection to a guest serial port.
@@ -22,6 +23,10 @@ type Console struct {
 	onLine func(line string, end int64)
 	notify chan struct{}
 	done   chan struct{}
+
+	wmu       sync.Mutex // one paced write at a time
+	paceBytes int
+	paceDelay time.Duration
 }
 
 // Dial connects to the serial socket. onLine (may be nil) receives every
@@ -160,11 +165,27 @@ func (c *Console) WaitFor(ctx context.Context, cursor int64, re *regexp.Regexp) 
 	}
 }
 
-// Write sends bytes to the guest serial port.
+// Write sends bytes to the guest serial port (paced, see SetPace).
 func (c *Console) Write(p []byte) error {
-	_, err := c.conn.Write(p)
-	return err
+	if c.paceBytes <= 0 {
+		_, err := c.conn.Write(p)
+		return err
+	}
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	for i := 0; i < len(p); i += c.paceBytes {
+		if _, err := c.conn.Write(p[i:min(i+c.paceBytes, len(p))]); err != nil {
+			return err
+		}
+		time.Sleep(c.paceDelay)
+	}
+	return nil
 }
+
+// SetPace makes Write send at most n bytes at a time, d apart: a guest
+// under QEMU's record mode gets serial input without flow control, and its
+// UART's 16-byte FIFO overruns on bursts.
+func (c *Console) SetPace(n int, d time.Duration) { c.paceBytes, c.paceDelay = n, d }
 
 // Done is closed when the serial connection ends.
 func (c *Console) Done() <-chan struct{} { return c.done }

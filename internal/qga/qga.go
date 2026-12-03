@@ -10,8 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
-	"net"
+	"os"
 	"qfa/internal/unixsock"
 	"strings"
 	"sync"
@@ -32,13 +33,54 @@ var syncTimeout = 5 * time.Second
 // Client talks to qemu-ga. Calls are serialized.
 type Client struct {
 	path string
+	pipe bool
 	mu   sync.Mutex
-	conn net.Conn
+	conn conn
 	rd   *bufio.Reader
+}
+
+type conn interface {
+	io.ReadWriteCloser
+	SetDeadline(time.Time) error
 }
 
 // New returns a client for the guest agent socket at path. It connects lazily.
 func New(path string) *Client { return &Client{path: path} }
+
+// NewPipe returns a client for an agent behind QEMU's "pipe" chardev at
+// base: it writes to the FIFO base.in and reads base.out. Unlike a socket,
+// the chardev stays open whether or not a client is there, so connecting
+// and disconnecting changes nothing the guest sees (which record/replay
+// needs: QEMU does not log a socket's connection events).
+func NewPipe(base string) *Client { return &Client{path: base, pipe: true} }
+
+// pipeConn is the two FIFOs of a pipe chardev.
+type pipeConn struct{ in, out *os.File }
+
+func (p *pipeConn) Read(b []byte) (int, error)  { return p.out.Read(b) }
+func (p *pipeConn) Write(b []byte) (int, error) { return p.in.Write(b) }
+func (p *pipeConn) Close() error {
+	p.in.Close()
+	return p.out.Close()
+}
+func (p *pipeConn) SetDeadline(t time.Time) error {
+	p.in.SetDeadline(t)
+	return p.out.SetDeadline(t)
+}
+
+func dialPipe(base string) (conn, error) {
+	// O_RDWR: opening a FIFO this way never blocks, and reads never see EOF.
+	in, err := os.OpenFile(base+".in", os.O_RDWR, 0)
+	if err != nil {
+		return nil, err
+	}
+	out, err := os.OpenFile(base+".out", os.O_RDWR, 0)
+	if err != nil {
+		in.Close()
+		return nil, err
+	}
+	return &pipeConn{in: in, out: out}, nil
+}
 
 // Close drops the connection.
 func (c *Client) Close() {
@@ -82,7 +124,13 @@ func (c *Client) Call(ctx context.Context, cmd string, args any, out any) error 
 }
 
 func (c *Client) connect(ctx context.Context) error {
-	conn, err := unixsock.Dial(ctx, c.path)
+	var conn conn
+	var err error
+	if c.pipe {
+		conn, err = dialPipe(c.path)
+	} else {
+		conn, err = unixsock.Dial(ctx, c.path)
+	}
 	if err != nil {
 		return err
 	}

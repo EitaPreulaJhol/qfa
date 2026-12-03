@@ -86,7 +86,9 @@ stages the package into the driver store (catalog verified) and runs the INF
 
 Set `QFA_WORKSPACES` (colon-separated host directories) in `deploy/.env`.
 Build containers mount source trees from there read-only; outputs go to
-`$QFA_ROOT/artifacts`, incremental object dirs to `$QFA_ROOT/build`.
+`$QFA_ROOT/artifacts`, incremental object dirs to `$QFA_ROOT/build` (one
+per source tree and configuration, so a `fuzz` build does not invalidate
+modules built against a `kasan` one; a few GB each).
 
 ```sh
 bin/qfa call build_linux_kernel '{"src":"/srv/src/linux","preset":"kasan","wait_s":900}'
@@ -370,17 +372,39 @@ bin/qfa call vm_create '{"image":"debian12-dbg","kernel":"<build>","record":true
 bin/qfa call vm_replay '{"vm_id":"<recording>"}'          # -> replay_vm, paused
 bin/qfa call dbg_attach '{"vm_id":"<replay>","module_builds":["<mod>"]}'
 bin/qfa call dbg_break '{"vm_id":"<replay>","location":"exc_general_protection"}'
-bin/qfa call dbg_continue '{"vm_id":"<replay>","wait_s":1800}'
-bin/qfa call dbg_command '{"vm_id":"<replay>","command":"reverse-stepi"}'
+bin/qfa call dbg_continue '{"vm_id":"<replay>","wait_s":3600}'
+bin/qfa call dbg_command '{"vm_id":"<replay>","command":"reverse-stepi","wait_s":3600}'
+bin/qfa call dbg_break '{"vm_id":"<replay>","location":"qfa_hello_init"}'
+bin/qfa call dbg_command '{"vm_id":"<replay>","command":"reverse-continue","wait_s":3600}'
 ```
+
+Measured with the `qfa_hello boom=1` crash (KASAN kernel, about 26.3 billion
+instructions from boot to the fault, a 14 MB log): the replay reaches the
+fault in about 4 minutes; `reverse-stepi` takes as long and
+`reverse-continue` twice as long, because QEMU runs backwards by replaying
+forward again from the start.
 
 Limits, all from QEMU: Linux guests booting a qfa kernel build only, one vCPU
 (QEMU refuses record/replay with more), no network, no snapshots or forks,
-and TCG is slow (a KASAN kernel takes about 6 minutes to boot; the replay
-takes about as long as the recording). qfa writes these VMs' QEMU command
-line itself: the guest agent runs on a second serial port (`ttyS1`), started
-from the console once the shell is up, because any virtio-serial port makes
-the replay diverge within its first instructions.
+and TCG is slow (a KASAN kernel takes about 6 minutes to boot).
+
+qfa writes these VMs' QEMU command line itself, around what QEMU can record:
+
+- Only character devices declared with `-serial` are recorded. The guest
+  agent's channel is the fifth one (`serial4`, which q35 does not attach to
+  a UART), behind a virtio-serial port, so it is recorded and has flow
+  control. A UART fed from the log overruns its FIFO at about 80 bytes/s,
+  and the console is one, so qfa types into it a few bytes at a time.
+- The agent's backend is a pair of FIFOs (`pipe:`), not a socket. A
+  socket's connections open and close the port for the guest, and QEMU does
+  not log them.
+- A virtio-serial port arms a timer when its state is loaded. A recording
+  that saved the initial snapshot would therefore diverge from a replay that
+  loads it. qfa saves snapshot `init` from a paused QEMU first, and both runs
+  start from it.
+- The replay VM saves snapshot `rrstart` at its instruction 0, because
+  reverse execution only seeks from snapshots stamped with an instruction
+  count.
 
 ### Code coverage and fuzzing support (KCOV)
 
@@ -424,4 +448,18 @@ command line, `qemu-guest-agent`, and the `pvpanic` driver.
 make test     # go test -race in golang:1.25
 make vet
 make build    # bin/qfa-server, bin/qfa
+```
+
+`make e2e` runs end-to-end scenarios (`e2e/`) against the running stack,
+with real VMs, taking tens of minutes. `RUN=` selects scenarios:
+
+| Scenario | Needs | Covers |
+|---|---|---|
+| `TestLinux` | `QFA_E2E_KERNEL` (or `QFA_E2E_LINUX_SRC`, built with preset `kasan`) | fork, gdb, `linux_dump` + drgn, `mem_analyze` |
+| `TestWindows` | the `windows-11-dbg` image | WDM crash + kd, Driver Verifier, INF install, KMDF PnP, `mem_analyze` |
+| `TestCoverage` | `QFA_E2E_FUZZ_KERNEL` (a build with preset `fuzz`) | `cov_run` on a module's init |
+| `TestReplay` | `QFA_E2E_RR=1` and `QFA_E2E_KERNEL` (about 30 minutes) | record, replay to the fault, `reverse-stepi`, `reverse-continue` |
+
+```sh
+QFA_E2E_KERNEL=<build> make e2e RUN=TestLinux
 ```

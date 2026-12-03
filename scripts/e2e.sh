@@ -22,5 +22,7 @@ exec docker run --rm --network host -u "$(id -u):$(id -g)" -e HOME=/tmp \
 	-e QFA_E2E_WS="$dest" \
 	-e QFA_E2E_KERNEL="${QFA_E2E_KERNEL:-}" \
 	-e QFA_E2E_LINUX_SRC="${QFA_E2E_LINUX_SRC:-}" \
+	-e QFA_E2E_FUZZ_KERNEL="${QFA_E2E_FUZZ_KERNEL:-}" \
+	-e QFA_E2E_RR="${QFA_E2E_RR:-}" \
 	-v "$PWD:/w" -w /w "${GO_IMAGE:-golang:1.25}" \
 	go test -tags e2e -count=1 -timeout 4h -v -run "${1:-.}" ./e2e

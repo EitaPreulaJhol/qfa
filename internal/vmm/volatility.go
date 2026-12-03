@@ -84,8 +84,10 @@ func (m *Manager) Volatility(ctx context.Context, id string, o VolOptions) (*Vol
 		o.Timeout = 20 * time.Minute
 	}
 	volDir := filepath.Join(m.cfg.Root, "volatility")
-	if err := os.MkdirAll(filepath.Join(volDir, "symbols"), 0o755); err != nil {
-		return nil, err
+	for _, d := range []string{"symbols", "cache"} {
+		if err := os.MkdirAll(filepath.Join(volDir, d), 0o755); err != nil {
+			return nil, err
+		}
 	}
 	args := []string{"-q", "--cache-path", filepath.Join(volDir, "cache"), "-r", o.Renderer}
 	res := &VolResult{}

@@ -25,7 +25,7 @@ type dbgRef struct {
 type dbgCommandIn struct {
 	VMID     string `json:"vm_id" jsonschema:"VM id"`
 	Command  string `json:"command" jsonschema:"gdb CLI command, e.g. 'bt full', 'info registers rip', 'x/16gx $rsp', 'p *current', 'lx-dmesg', 'lx-ps', 'lx-lsmod', 'next', 'finish'"`
-	WaitSecs int    `json:"wait_s,omitempty" jsonschema:"if the command resumes the guest (next, step, finish, continue...), wait this long for it to stop (default 10, max 600)"`
+	WaitSecs int    `json:"wait_s,omitempty" jsonschema:"if the command resumes the guest (next, step, finish, continue...), wait this long for it to stop (default 10, max 3600)"`
 	MaxBytes int    `json:"max_bytes,omitempty" jsonschema:"cap on output (default 16384, max 262144)"`
 }
 
@@ -39,7 +39,7 @@ type dbgBreakIn struct {
 
 type dbgContinueIn struct {
 	VMID     string `json:"vm_id" jsonschema:"VM id"`
-	WaitSecs int    `json:"wait_s,omitempty" jsonschema:"how long to wait for a stop (breakpoint, fault...) before returning with state=running (default 30, max 1800)"`
+	WaitSecs int    `json:"wait_s,omitempty" jsonschema:"how long to wait for a stop (breakpoint, fault...) before returning with state=running (default 30, max 3600)"`
 }
 
 type dbgBtIn struct {
@@ -116,7 +116,7 @@ func (s *Server) registerDebug() {
 
 	addTool(s, &mcp.Tool{Name: "dbg_command", Description: "Run any gdb CLI command in the attached debugger and return its output. Execution commands (next, step, stepi, finish, until, continue) wait up to wait_s for the guest to stop."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in dbgCommandIn) (*mcp.CallToolResult, *vmm.DebugResult, error) {
-			res, err := s.mgr.DebugCommand(ctx, in.VMID, in.Command, time.Duration(capInt(in.WaitSecs, 10, 600))*time.Second, capInt(in.MaxBytes, 16<<10, 256<<10))
+			res, err := s.mgr.DebugCommand(ctx, in.VMID, in.Command, time.Duration(capInt(in.WaitSecs, 10, 3600))*time.Second, capInt(in.MaxBytes, 16<<10, 256<<10))
 			return nil, res, err
 		})
 
@@ -128,7 +128,7 @@ func (s *Server) registerDebug() {
 
 	addTool(s, &mcp.Tool{Name: "dbg_continue", Description: "Resume the guest and wait up to wait_s for it to stop (breakpoint hit, fault, interrupt). Meanwhile you can drive the guest with guest_exec/serial_send from another call; stops are also published as events of class 'debug'."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in dbgContinueIn) (*mcp.CallToolResult, *vmm.DebugResult, error) {
-			res, err := s.mgr.DebugContinue(ctx, in.VMID, time.Duration(capInt(in.WaitSecs, 30, 1800))*time.Second)
+			res, err := s.mgr.DebugContinue(ctx, in.VMID, time.Duration(capInt(in.WaitSecs, 30, 3600))*time.Second)
 			return nil, res, err
 		})
 

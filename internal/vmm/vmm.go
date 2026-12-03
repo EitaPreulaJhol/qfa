@@ -479,9 +479,6 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 			return fail(fmt.Errorf("load fork state: %w\ncontainer log tail:\n%s", err, serial.Clean(logs)))
 		}
 	}
-	if rrMode == "record" {
-		go startRecordedAgent(vm)
-	}
 	m.mu.Lock()
 	m.vms[id] = vm
 	m.mu.Unlock()
@@ -524,8 +521,14 @@ func (m *Manager) attach(ctx context.Context, vm *VM, timeout time.Duration) err
 		q.Close()
 		return fmt.Errorf("serial: %w", err)
 	}
+	ga := qga.New(filepath.Join(run, "qga.sock"))
+	if vm.RR == "record" {
+		// Serial input reaches a recording guest without flow control.
+		con.SetPace(rrConsolePace, rrConsoleDelay)
+		ga = qga.NewPipe(filepath.Join(run, rrAgentPipe))
+	}
 	vm.mu.Lock()
-	vm.qmp, vm.console, vm.qga = q, con, qga.New(filepath.Join(run, "qga.sock"))
+	vm.qmp, vm.console, vm.qga = q, con, ga
 	vm.mu.Unlock()
 	go func() {
 		<-q.Done()

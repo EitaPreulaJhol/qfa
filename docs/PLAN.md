@@ -445,15 +445,21 @@ Validado de ponta a ponta via MCP:
 - **`vm_fork`:** congela a camada de topo do disco (`blockdev-backup sync=top`) e o estado (migração `mapped-ram` para arquivo). Os clones usam overlay + `-incoming`.
   - Os clones mantêm o MAC da origem: o serial PCIe do e1000e deriva dele.
   - A pausa é proporcional à RAM e ao disco: 345 s num SSD SATA de 17 MB/s com 4 GB.
-- **`make e2e`:** cenários `TestLinux` (fork, gdb, dump) e `TestWindows` (WDM, Verifier, INF, KMDF PnP). Esperas de crash usam `after_seq` e o tipo `kernel_panic`, porque o evento `oops` chega antes do RIP.
+- **`make e2e`:** cenários `TestLinux` (fork, gdb, dump, Volatility), `TestWindows` (WDM, Verifier, INF, KMDF PnP, Volatility), `TestCoverage` (`QFA_E2E_FUZZ_KERNEL`) e `TestReplay` (`QFA_E2E_RR=1`, ~30 min: grava o crash, replay até a falha, `reverse-stepi` e `reverse-continue` até `qfa_hello_init`). Esperas de crash usam `after_seq` e o tipo `kernel_panic`, porque o evento `oops` chega antes do RIP.
 - **Pacotes de driver:** cada build gera um INF (o da fonte, ou um gerado para `Root\<nome>`) e um `.cat` feito em Go (`internal/wincat`, formato v2 do inf2cat), assinado pelo osslsigncode. `win_driver_load inf=true` confia no certificado (Root + TrustedPublisher) e instala via `UpdateDriverForPlugAndPlayDevices`; o serviço roda do DriverStore. Lições:
   - os membros do catálogo precisam estar **ordenados pela tag**, porque o Windows faz busca binária. Fora de ordem, dá `0xE000024B` ("hash not present");
   - o certificado de assinatura não pode ser de CA, senão dá `TRUST_E_BASIC_CONSTRAINTS`.
 - **`mem_analyze`:** Volatility 3 (2.28.2) sobre os dumps. No Windows, os símbolos vêm do servidor da MS, com cache em `data/volatility`. No Linux, o ISF é gerado do vmlinux com dwarf2json (cerca de 34 s, cache no build).
 - **Record/replay (`vm_create record=true`, `vm_replay`):** TCG + icount + `blkreplay` + `rrsnapshot=init`, com a linha de comando do QEMU montada pelo próprio qfa. Lições:
-  - qualquer `virtserialport` faz o replay divergir nas primeiras ~20 mil instruções, então o QGA vai numa porta ISA (`ttyS1`), iniciado pelo console;
+  - só os chardevs declarados com `-serial` são gravados. Um `-chardev` comum faz o replay divergir (numa `virtserialport`, logo nas primeiras ~20 mil instruções; numa UART, no primeiro tráfego do agente);
+  - a entrada gravada chega à UART em rajadas, nos checkpoints, sem controle de fluxo: a FIFO de 16 bytes estoura e passam uns 80 B/s. Por isso o QGA usa o 5º `-serial` (`serial4`, que o q35 não liga a uma UART) numa `virtserialport`, gravada e com controle de fluxo, e o serviço do guest sobe sozinho;
+  - uma `virtserialport` arma um timer de clock virtual ao *carregar* estado. Com `rrsnapshot` na gravação (que *salva* o snapshot) e no replay (que o *carrega*), o timer só existe no replay, que trava em icount 20349. Solução: um QEMU pausado salva `init` antes, e a gravação começa com `-loadvm init`, simétrica ao replay;
+  - o backend do agente é um par de FIFOs (`pipe:`), não um socket: conectar e desconectar abre e fecha a porta virtio para o guest, e o QEMU não grava esses eventos (o replay travava no boot, em ~5,6 G instruções, quando o driver virtio_console subia);
+  - a execução reversa só parte de snapshots com icount, e um `savevm` fora do modo rr grava icount `--` (o `reverse-stepi` para na hora com `signal 0`). Por isso o replay salva `rrstart` na instrução 0 (sobrescrever `init` dispara um assert do QEMU 11.1 em `bdrv_snapshot_delete`);
+  - o console continua numa UART, então o qfa digita nele em blocos de 4 bytes a cada 150 ms;
   - o QEMU recusa SMP;
-  - comandos digitados de uma vez estouram a FIFO de 16 bytes do 16550 sob TCG, então são digitados em blocos.
+  - no replay, a saída do agente vai para um arquivo: um socket sem cliente seguraria a saída e o replay travaria.
+- **Diretório de objetos por árvore + config:** antes era um por árvore, e um build `fuzz` reconfigurava o diretório do `kasan`. Módulos compilados depois "contra o kasan" saíam com KCOV, e o `insmod` falhava com `Unknown symbol __sanitizer_cov_trace_pc`. Agora há um diretório por config, e o `build_linux_module` recusa se o `.config` do diretório não bater com o do build.
 - **Cobertura (`cov_run`, preset `fuzz`):** KCOV por tarefa via `qfa-kcov` (C estático: fork, `KCOV_ENABLE` no filho, exec), simbolizado com addr2line contra o vmlinux e os `.ko` (seções de `/sys/module`).
 
 ---

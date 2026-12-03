@@ -11,6 +11,8 @@
 //	QFA_E2E_WS        workspace dir holding copies of examples/ (set by scripts/e2e.sh)
 //	QFA_E2E_KERNEL    reuse this kernel build instead of building QFA_E2E_LINUX_SRC
 //	QFA_E2E_LINUX_SRC Linux source tree inside a workspace (built with preset kasan)
+//	QFA_E2E_FUZZ_KERNEL a kernel build with preset fuzz, for TestCoverage
+//	QFA_E2E_RR=1      also run TestReplay (record/replay under TCG: ~30 min)
 package e2e
 
 import (
@@ -284,6 +286,8 @@ func TestLinux(t *testing.T) {
 			t.Errorf("the second call should reuse the dump")
 		}
 		must(t, "drgn", str(out, "drgn_output"), `^1\s*$`)
+		out = call(t, "mem_analyze", obj{"vm_id": vm, "plugins": []string{"linux.lsmod"}})
+		must(t, "volatility lsmod", str(out, "outputs"), `qfa_hello`)
 	})
 }
 
@@ -317,6 +321,8 @@ func TestWindows(t *testing.T) {
 		waitCrash(t, target, seq, 120)
 		out := dump(t)
 		must(t, "bucket", str(out, "command_output"), `Failure\.Bucket\s*\n\s*Value: \S*qfa_hello_win!DriverEntry`)
+		vol := call(t, "mem_analyze", obj{"vm_id": target, "plugins": []string{"windows.modules"}})
+		must(t, "volatility modules", str(vol, "outputs"), `(?i)qfa_hello_win\.sys`)
 	})
 
 	t.Run("verifier", func(t *testing.T) {
@@ -352,4 +358,57 @@ func TestWindows(t *testing.T) {
 		out := dump(t)
 		must(t, "bucket", str(out, "command_output"), `Failure\.Bucket\s*\n\s*Value: \S*qfa_kmdf_pnp!qfaEvtD0Entry`)
 	})
+}
+
+// TestCoverage: KCOV coverage of a module's init, resolved to its source
+// lines (needs a kernel built with preset fuzz).
+func TestCoverage(t *testing.T) {
+	kernel := os.Getenv("QFA_E2E_FUZZ_KERNEL")
+	if kernel == "" || !hasImage(t, "debian12-dbg") {
+		t.Skip("set QFA_E2E_FUZZ_KERNEL (a build with preset fuzz)")
+	}
+	mod := build(t, "build_linux_module", obj{"src": ws(t, "linux/qfa_hello"), "kernel_build": kernel})
+	vm := createVM(t, obj{"image": "debian12-dbg", "kernel": kernel, "name": "e2e-cov", "wait_for_serial": ":~# $"})
+	call(t, "guest_file_push", obj{"vm_id": vm, "build_id": mod, "file": "qfa_hello.ko", "dest": "/root/qfa_hello.ko"})
+	out := call(t, "cov_run", obj{"vm_id": vm, "command": []string{"/usr/sbin/insmod", "/root/qfa_hello.ko", "boom=1"}, "module_builds": []string{mod}})
+	must(t, "module function", str(out, "functions"), `qfa_hello_init`)
+	must(t, "branch taken", str(out, "files"), `"lines":"[^"]*\b14\b`)
+}
+
+// TestReplay: records a module's crash, replays it under gdb to the fault,
+// then runs backwards one instruction and back to the module's init.
+func TestReplay(t *testing.T) {
+	kernel := os.Getenv("QFA_E2E_KERNEL")
+	if os.Getenv("QFA_E2E_RR") != "1" || kernel == "" || !hasImage(t, "debian12-dbg") {
+		t.Skip("set QFA_E2E_RR=1 and QFA_E2E_KERNEL")
+	}
+	mod := build(t, "build_linux_module", obj{"src": ws(t, "linux/qfa_hello"), "kernel_build": kernel})
+	rec := createVM(t, obj{"image": "debian12-dbg", "kernel": kernel, "name": "e2e-rr", "record": true,
+		"wait_for_serial": ":~# $", "wait_timeout_s": 1200})
+	for i := 0; ; i++ {
+		if _, err := callE(t, "guest_exec", obj{"vm_id": rec, "shell": "true", "timeout_s": 30}, true); err == nil {
+			break
+		} else if i == 30 {
+			t.Fatalf("guest agent: %v", err)
+		}
+		time.Sleep(10 * time.Second)
+	}
+	call(t, "guest_file_push", obj{"vm_id": rec, "build_id": mod, "file": "qfa_hello.ko", "dest": "/root/qfa_hello.ko"})
+	call(t, "guest_exec", obj{"vm_id": rec, "path": "/usr/sbin/insmod", "args": []string{"/root/qfa_hello.ko", "boom=1"}, "timeout_s": 60})
+	call(t, "events_wait", obj{"vm_id": rec, "types": []string{"oops"}, "timeout_s": 300})
+	time.Sleep(15 * time.Second) // let the oops reach the log
+
+	rp := str(call(t, "vm_replay", obj{"vm_id": rec}), "replay_vm")
+	t.Cleanup(func() { callE(t, "vm_destroy", obj{"vm_id": rp}, true) })
+	call(t, "dbg_attach", obj{"vm_id": rp, "module_builds": []string{mod}})
+	call(t, "dbg_break", obj{"vm_id": rp, "location": "exc_general_protection"})
+	out := call(t, "dbg_continue", obj{"vm_id": rp, "wait_s": 3600})
+	must(t, "replayed fault", str(out, "stop", "frame", "func"), `^exc_general_protection$`)
+	out = call(t, "dbg_command", obj{"vm_id": rp, "command": "reverse-stepi", "wait_s": 3600})
+	must(t, "reverse-stepi", str(out, "stop", "frame", "func"), `^asm_exc_general_protection$`)
+	call(t, "dbg_break", obj{"vm_id": rp, "location": "qfa_hello_init"})
+	out = call(t, "dbg_command", obj{"vm_id": rp, "command": "reverse-continue", "wait_s": 3600})
+	must(t, "reverse-continue", str(out, "stop", "frame", "func"), `^qfa_hello_init$`)
+	out = call(t, "dbg_command", obj{"vm_id": rp, "command": "p boom"})
+	must(t, "boom", str(out, "output"), `= 1`)
 }

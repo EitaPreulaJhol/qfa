@@ -7,7 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
+	"strings"
 	"time"
 )
 
@@ -25,16 +25,21 @@ import (
 // e.g. USB, virtio-rng fed by /dev/urandom and iothreads, cannot be
 // recorded): a Linux guest booting a qfa kernel build, one vCPU (QEMU
 // refuses record/replay with several), virtio-scsi disk, serial console,
-// gdbstub, no network. The guest agent talks over a second ISA serial port
-// (ttyS1): any virtio-serial port makes the replay diverge at its first
-// instructions, while serial ports are recorded. Since the guest's
-// qemu-guest-agent service waits for the virtio port, qfa starts qemu-ga
-// on ttyS1 from the serial console once the shell is up; being console
-// input, that is recorded and replayed too.
+// gdbstub, no network. Only character devices declared with -serial are
+// recorded (input from any other one makes the replay diverge), and a UART
+// fed from the log gets its input in bursts with no flow control, overrunning
+// its 16-byte FIFO (about 80 bytes/s get through). So the guest agent's
+// chardev is the fifth -serial ("serial4"): q35 attaches only the first four
+// to ISA UARTs, which leaves it free for a virtio-serial port, recorded and
+// flow-controlled. The guest's qemu-guest-agent service starts by itself.
 
 const (
-	rrLogFile  = "replay.bin"
-	rrSnapshot = "init"
+	rrLogFile   = "replay.bin"
+	rrSnapshot  = "init"
+	rrAgentPipe = "qga" // FIFOs qga.in and qga.out in the run dir
+	// rrSeekSnapshot is saved by a replay VM at its first instruction, for
+	// reverse execution.
+	rrSeekSnapshot = "rrstart"
 )
 
 // replaySpec makes Create build a replay VM of a recording.
@@ -44,41 +49,73 @@ type replaySpec struct {
 	log  string // host path of its replay.bin
 }
 
-// rrCommand is the QEMU command line of a recording ("record") or replay
+// rrCommand is the container command of a recording ("record") or replay
 // ("replay") VM. Replay VMs start paused, so a debugger can attach before
 // the first instruction.
+//
+// Both runs start by loading snapshot "init": a virtio-serial port arms a
+// virtual-clock timer when its state is loaded, so a recording that saved
+// the snapshot (QEMU's rrsnapshot in record mode) and a replay that loads it
+// would diverge at once. A recording first saves "init" from a paused QEMU
+// with the same machine, then records from -loadvm init.
 func rrCommand(mode string, o CreateOptions) []string {
-	args := []string{"qemu-system-x86_64",
+	machine := []string{
 		"-nodefaults", "-display", "none", "-net", "none",
 		"-machine", "q35,graphics=off,vmport=off,hpet=off",
 		"-accel", "tcg,thread=single",
 		// qemu64 has no RDRAND/RDSEED, whose results would not be logged.
 		"-cpu", "qemu64",
 		"-smp", "1", "-m", o.RAM,
-		"-icount", "shift=auto,rr=" + mode + ",rrfile=" + runInGuest + "/" + rrLogFile + ",rrsnapshot=" + rrSnapshot,
 		"-readconfig", runInGuest + "/kernel.cfg",
 		"-drive", "file=/storage/data.qcow2,if=none,id=img-direct,format=qcow2",
 		"-drive", "driver=blkreplay,if=none,image=img-direct,id=img-blkreplay",
 		"-device", "virtio-scsi-pci,id=scsi0",
 		"-device", "scsi-hd,drive=img-blkreplay,bus=scsi0.0",
-		"-qmp", "unix:" + runInGuest + "/qmp.sock,server=on,wait=off",
-		"-serial", "unix:" + runInGuest + "/serial.sock,server=on,wait=off",
-		"-device", "isa-serial,chardev=qga0,index=1",
-		"-gdb", "unix:" + runInGuest + "/gdb.sock,server=on,wait=off",
 		"-device", "pvpanic", "-action", "panic=pause",
 		"-device", "vmcoreinfo",
+		"-device", "virtio-serial-pci,id=vser0",
+		// serial4: the fifth -serial, which q35 leaves off the ISA UARTs.
+		"-device", "virtserialport,bus=vser0.0,chardev=serial4,name=org.qemu.guest_agent.0",
 	}
-	// The agent's port: a socket while recording. When replaying, a file:
-	// the UART only drains when its backend takes the bytes, and with no
-	// agent client on the socket the guest's timing would differ from the
-	// recording and the replay would stall (the guest's input comes from
-	// the log anyway, so the agent cannot be used there).
-	qga := "socket,path=" + runInGuest + "/qga.sock,server=on,wait=off,id=qga0"
+	// The agent's chardev is a pair of FIFOs, open from start to end: a
+	// socket's connections and disconnections open and close the port for
+	// the guest, and QEMU does not log them, so the replay would diverge.
+	agent := "pipe:" + runInGuest + "/" + rrAgentPipe
 	if mode == "replay" {
-		qga = "file,path=" + runInGuest + "/qga-replay.out,id=qga0"
-		args = append(args, "-S")
+		// The guest's input comes from the log; a socket with no client
+		// would hold the port's output back, so it goes to a file.
+		agent = "file:" + runInGuest + "/qga-replay.out"
 	}
-	return append(args, "-chardev", qga)
+	run := append([]string{"qemu-system-x86_64"}, machine...)
+	run = append(run,
+		"-qmp", "unix:"+runInGuest+"/qmp.sock,server=on,wait=off",
+		"-gdb", "unix:"+runInGuest+"/gdb.sock,server=on,wait=off",
+		"-serial", "unix:"+runInGuest+"/serial.sock,server=on,wait=off",
+		"-serial", "null", "-serial", "null", "-serial", "null",
+		"-serial", agent)
+	logOpt := "shift=auto,rr=" + mode + ",rrfile=" + runInGuest + "/" + rrLogFile
+	if mode == "replay" {
+		return append(run, "-icount", logOpt+",rrsnapshot="+rrSnapshot, "-S")
+	}
+	save := append([]string{"qemu-system-x86_64"}, machine...)
+	save = append(save, "-icount", "shift=auto", "-S", "-monitor", "stdio")
+	for range 5 {
+		save = append(save, "-serial", "null")
+	}
+	run = append(run, "-icount", logOpt, "-loadvm", rrSnapshot)
+	fifo := runInGuest + "/" + rrAgentPipe
+	return []string{"/bin/sh", "-c", "set -e; rm -f " + fifo + ".in " + fifo + ".out; mkfifo " + fifo + ".in " + fifo + ".out; " +
+		"printf 'savevm " + rrSnapshot + "\\nquit\\n' | " +
+		shellJoin(save) + " >/dev/null; exec " + shellJoin(run)}
+}
+
+// shellJoin quotes args for /bin/sh.
+func shellJoin(args []string) string {
+	q := make([]string, len(args))
+	for i, a := range args {
+		q[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+	}
+	return strings.Join(q, " ")
 }
 
 // ReplayResult reports vm_replay.
@@ -135,10 +172,35 @@ func (m *Manager) Replay(ctx context.Context, id, name string) (*ReplayResult, e
 		return nil, err
 	}
 	res.Replay = vm.ID
+	// Reverse execution seeks from the nearest snapshot that carries an
+	// instruction count, and "init" was saved outside record/replay (see
+	// rrCommand): save one at instruction 0 of the replay. (A new name:
+	// QEMU 11.1 asserts when savevm replaces a snapshot under blkreplay.)
+	if err := replaySavevm(ctx, vm); err != nil {
+		_ = m.Destroy(context.WithoutCancel(ctx), vm.ID)
+		return nil, err
+	}
 	res.Note = "paused before the first replayed instruction: dbg_attach, set breakpoints, then dbg_continue; " +
-		"dbg_command 'reverse-continue' / 'reverse-stepi' runs backwards (to a breakpoint or watchpoint). " +
+		"dbg_command 'reverse-continue' / 'reverse-stepi' runs backwards (to a breakpoint or watchpoint); " +
+		"QEMU does that by replaying again from the start, so each reverse command takes about as long as the replay so far " +
+		"(twice that for reverse-continue): use a large wait_s (up to 3600) and, if still running, events_wait(types=[\"debug\"]). " +
 		"Guest input (guest_exec, serial_send) is ignored: the guest replays the recorded run. The replay ends where the recording ended."
 	return res, nil
+}
+
+func replaySavevm(ctx context.Context, vm *VM) error {
+	q, err := vm.QMP()
+	if err != nil {
+		return err
+	}
+	var hmp string
+	if err := q.Execute(ctx, "human-monitor-command", map[string]any{"command-line": "savevm " + rrSeekSnapshot}, &hmp); err != nil {
+		return fmt.Errorf("savevm: %w", err)
+	}
+	if hmp = strings.TrimSpace(hmp); hmp != "" {
+		return fmt.Errorf("savevm: %s", hmp)
+	}
+	return nil
 }
 
 func copyFile(dst, src string) error {
@@ -166,47 +228,9 @@ func rrRefuse(vm *VM, what string) error {
 	return fmt.Errorf("%s is not available on a %s VM (it would break the deterministic log)", what, vm.RR)
 }
 
-// rrShellRe is a root shell prompt on the serial console (images with
-// serial autologin, like debian12-dbg).
-var rrShellRe = regexp.MustCompile(`(?m)# $`)
-
-// startRecordedAgent starts qemu-ga on ttyS1 from the serial console of a
-// recording VM once the guest's shell is up. The command is typed slowly:
-// the emulated UART has a 16-byte FIFO and a guest under TCG drains it
-// slowly ("input overrun").
-func startRecordedAgent(vm *VM) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-	defer cancel()
-	con, err := vm.Console()
-	if err != nil {
-		return
-	}
-	if _, _, err := con.WaitFor(ctx, 0, rrShellRe); err != nil {
-		vm.log.Warn("record: no shell prompt on the serial console; guest agent not started", "err", err)
-		return
-	}
-	for attempt := 0; attempt < 3; attempt++ {
-		cur := con.End()
-		typeSlowly(ctx, con, "\x15qemu-ga -m isa-serial -p /dev/ttyS1 -d\n") // ^U: discard a partial line
-		wctx, wcancel := context.WithTimeout(ctx, 2*time.Minute)
-		_, _, _ = con.WaitFor(wctx, cur, rrShellRe)
-		wcancel()
-		if waitAgent(ctx, vm, time.Minute) == nil {
-			vm.log.Info("record: guest agent started on ttyS1")
-			return
-		}
-	}
-	vm.log.Warn("record: the guest agent did not come up on ttyS1")
-}
-
-func typeSlowly(ctx context.Context, con interface{ Write([]byte) error }, s string) {
-	for i := 0; i < len(s); i += 4 {
-		j := min(i+4, len(s))
-		_ = con.Write([]byte(s[i:j]))
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(300 * time.Millisecond):
-		}
-	}
-}
+// Pacing of console input to a recording guest (see serial.SetPace): its
+// UART gets the recorded input in bursts and has a 16-byte FIFO.
+var (
+	rrConsolePace  = 4
+	rrConsoleDelay = 150 * time.Millisecond
+)
