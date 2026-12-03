@@ -495,7 +495,9 @@ func (m *Manager) unwindException(ctx context.Context, dbg *Debugger, frames []F
 			break
 		}
 	}
-	if cut < 0 || cut+1 >= len(frames) || (frames[cut+1].Func != "" && frames[cut+1].Func != "??") {
+	// The entry stubs have no CFI, so whatever gdb shows past them is
+	// garbage: "??", or a data symbol such as fixed_percpu_data (6.12).
+	if cut < 0 || cut+1 >= len(frames) || frames[cut+1].File != "" {
 		return frames
 	}
 	defer func() { _, _, _ = dbg.s.Exec(ctx, "-stack-select-frame 0") }()
