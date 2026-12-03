@@ -147,6 +147,12 @@ var Presets = map[string][]string{
 	"full": {"CONFIG_KASAN=y", "CONFIG_KASAN_GENERIC=y", "CONFIG_KASAN_INLINE=y",
 		"CONFIG_PROVE_LOCKING=y", "CONFIG_DEBUG_ATOMIC_SLEEP=y", "CONFIG_DEBUG_LIST=y",
 		"CONFIG_UBSAN=y", "CONFIG_KFENCE=y", "CONFIG_DEBUG_OBJECTS=y"},
+	// fuzz: KASAN plus code coverage (KCOV, used by cov_run and by
+	// coverage-guided fuzzers such as syzkaller) and fault injection.
+	"fuzz": {"CONFIG_KASAN=y", "CONFIG_KASAN_GENERIC=y", "CONFIG_KASAN_INLINE=y",
+		"CONFIG_KCOV=y", "CONFIG_KCOV_INSTRUMENT_ALL=y", "CONFIG_KCOV_ENABLE_COMPARISONS=y",
+		"CONFIG_DEBUG_FS=y", "CONFIG_FAULT_INJECTION=y", "CONFIG_FAULT_INJECTION_DEBUG_FS=y",
+		"CONFIG_FAILSLAB=y", "CONFIG_FAIL_PAGE_ALLOC=y", "CONFIG_FAULT_INJECTION_USERCOPY=y"},
 }
 
 // baseline makes kernels debuggable and bootable on qfa VMs.
@@ -220,7 +226,7 @@ func (b *Builder) StartKernel(ctx context.Context, o KernelOptions) (*Status, er
 	}
 	preset, ok := Presets[o.Preset]
 	if !ok {
-		return nil, fmt.Errorf("unknown preset %q (have: default, kasan, lockdep, full)", o.Preset)
+		return nil, fmt.Errorf("unknown preset %q (have: default, kasan, lockdep, full, fuzz)", o.Preset)
 	}
 	lines := append(append(append([]string{}, baseline...), preset...), o.Config...)
 	for _, l := range o.Config {

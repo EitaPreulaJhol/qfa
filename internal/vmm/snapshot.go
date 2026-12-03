@@ -110,6 +110,11 @@ func (m *Manager) SaveSnapshot(ctx context.Context, id, name string, overwrite b
 	if !snapNameRe.MatchString(name) {
 		return 0, fmt.Errorf("invalid snapshot name %q", name)
 	}
+	if vm, err := m.Get(id); err == nil {
+		if err := rrRefuse(vm, "snapshot_create"); err != nil {
+			return 0, err
+		}
+	}
 	vm, err := m.Get(id)
 	if err != nil {
 		return 0, err
@@ -145,6 +150,9 @@ func (m *Manager) SaveSnapshot(ctx context.Context, id, name string, overwrite b
 func (m *Manager) LoadSnapshot(ctx context.Context, id, name string) (time.Duration, error) {
 	vm, err := m.Get(id)
 	if err != nil {
+		return 0, err
+	}
+	if err := rrRefuse(vm, "snapshot_restore"); err != nil {
 		return 0, err
 	}
 	exists, err := m.hasSnapshot(ctx, id, name)

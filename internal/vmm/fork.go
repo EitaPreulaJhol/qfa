@@ -55,6 +55,9 @@ func (m *Manager) Fork(ctx context.Context, id string, o ForkOptions) (*ForkResu
 	if len(o.Names) > 0 && len(o.Names) != o.Count {
 		return nil, errors.New("names must have one entry per clone")
 	}
+	if err := rrRefuse(src, "vm_fork"); err != nil {
+		return nil, err
+	}
 	if src.HvSyndbg {
 		return nil, errors.New("VMs with hv_syndbg cannot be migrated, so they cannot be forked")
 	}

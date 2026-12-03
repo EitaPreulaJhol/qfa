@@ -89,7 +89,10 @@ type Meta struct {
 	// MACOf is the VM id the NIC MACs derive from: a clone keeps its
 	// source's, since QEMU refuses to load device state whose PCI config
 	// (e1000e's serial number comes from the MAC) differs.
-	MACOf     string    `json:"mac_of,omitempty"`
+	MACOf string `json:"mac_of,omitempty"`
+	// RR is "record" or "replay" for deterministic record/replay VMs.
+	RR        string    `json:"rr,omitempty"`
+	ReplayOf  string    `json:"replay_of,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -219,9 +222,14 @@ type CreateOptions struct {
 	// HvSyndbg adds QEMU's Hyper-V synthetic debugger (KDNET transport
 	// "syndbg"). QEMU marks it non-migratable: such a VM cannot snapshot.
 	HvSyndbg bool
+	// Record runs the VM in deterministic record mode (TCG + icount; Linux
+	// guests booting a qfa kernel build): vm_replay then re-executes the
+	// recorded run, with reverse debugging. Much slower than KVM.
+	Record bool
 
-	kernelCmdline string    // full kernel command line (clones repeat their source's)
-	fork          *forkSpec // set by Fork
+	kernelCmdline string      // full kernel command line (clones repeat their source's)
+	fork          *forkSpec   // set by Fork
+	replay        *replaySpec // set by Replay
 }
 
 var kernelBuildRe = regexp.MustCompile(`^[0-9a-f]{8}$`)
@@ -281,6 +289,22 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	if o.HvSyndbg && (img.OS != "windows" || o.NoHyperV) {
 		return nil, fmt.Errorf("hv_syndbg needs a Windows image and the Hyper-V enlightenments (not no_hyperv)")
 	}
+	rrMode := ""
+	switch {
+	case o.replay != nil:
+		rrMode = "replay"
+	case o.Record:
+		rrMode = "record"
+	}
+	if rrMode != "" {
+		o.CPUs = 1
+		if img.OS == "windows" || o.Kernel == "" {
+			return nil, errors.New("record/replay needs a Linux image booting a qfa kernel build (kernel)")
+		}
+		if o.Network != "none" {
+			return nil, errors.New("record/replay VMs have no network")
+		}
+	}
 	baseGiB := int((img.VirtualSize + (1<<30 - 1)) >> 30)
 	if o.DiskGiB < baseGiB {
 		o.DiskGiB = baseGiB
@@ -311,7 +335,17 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		}
 		backing = o.fork.top
 	}
-	if out, err := exec.CommandContext(ctx, "qemu-img", "create", "-q", "-u", "-f", "qcow2", "-F", "qcow2",
+	if o.replay != nil {
+		// A copy: replaying writes to the disk again (from snapshot "init").
+		if err := copyFile(overlay, o.replay.disk); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("copy recorded disk: %w", err)
+		}
+		if err := os.Link(o.replay.log, filepath.Join(dir, "run", rrLogFile)); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("link replay log: %w", err)
+		}
+	} else if out, err := exec.CommandContext(ctx, "qemu-img", "create", "-q", "-u", "-f", "qcow2", "-F", "qcow2",
 		"-b", backing, overlay, fmt.Sprintf("%dG", o.DiskGiB)).CombinedOutput(); err != nil {
 		cleanup()
 		return nil, fmt.Errorf("qemu-img create: %v: %s", err, out)
@@ -378,8 +412,13 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		return nil, fmt.Errorf("pull %s: %w", cimg, err)
 	}
 	stop := 5
+	var entry []string
+	if rrMode != "" {
+		entry = rrCommand(rrMode, o)
+	}
 	spec := dockerapi.ContainerSpec{
 		Image:       cimg,
+		Entrypoint:  entry,
 		Env:         envList,
 		Labels:      map[string]string{labelVM: id, labelImage: img.Name},
 		StopTimeout: &stop,
@@ -408,6 +447,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 			ID: id, Name: o.Name, Image: img.Name, OS: img.OS, ContainerID: cid, ContainerName: cname,
 			RAM: o.RAM, CPUs: o.CPUs, Network: o.Network, DiskGiB: o.DiskGiB, CreatedAt: time.Now().UTC(),
 			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg,
+			RR: rrMode, ReplayOf: replayOf(o),
 		},
 		Events: events.NewLog(1000),
 		dir:    dir,
@@ -438,6 +478,9 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 			logs, _ := m.cfg.Docker.Logs(context.WithoutCancel(ctx), cid, 30)
 			return fail(fmt.Errorf("load fork state: %w\ncontainer log tail:\n%s", err, serial.Clean(logs)))
 		}
+	}
+	if rrMode == "record" {
+		go startRecordedAgent(vm)
 	}
 	m.mu.Lock()
 	m.vms[id] = vm
@@ -783,4 +826,11 @@ func firstNonEmpty(a, b string) string {
 		return a
 	}
 	return b
+}
+
+func replayOf(o CreateOptions) string {
+	if o.replay != nil {
+		return o.replay.of
+	}
+	return ""
 }

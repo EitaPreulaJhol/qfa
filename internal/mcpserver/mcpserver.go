@@ -39,6 +39,10 @@ Typical loop:
  7. vm_destroy when done.
  vm_fork clones a VM's current state into up to 8 VMs continuing from the same instant: try
  several hypotheses in parallel instead of restoring in series.
+ mem_analyze runs Volatility 3 over a memory dump (hidden processes/drivers, hooks, handles).
+ vm_create record=true + vm_replay: deterministic re-execution of a recorded run, with
+ reverse debugging in gdb (dbg_command reverse-continue / reverse-stepi).
+ cov_run: kernel code coverage (KCOV) of one command; needs a kernel built with preset fuzz.
 
 Kernel/driver development:
  - build_linux_kernel builds a tree from a host workspace (debug baseline: DWARF5 debug info,
@@ -95,6 +99,9 @@ func New(mgr *vmm.Manager, bld *build.Builder, al *audit.Log) *Server {
 	s.register()
 	s.registerDebug()
 	s.registerLinuxDump()
+	s.registerMemAnalyze()
+	s.registerReplay()
+	s.registerCoverage()
 	s.registerFork()
 	s.registerKD()
 	s.registerWin()
@@ -175,6 +182,7 @@ type createIn struct {
 	Append   string `json:"kernel_append,omitempty" jsonschema:"extra kernel command line for kernel boots (console=ttyS0, root= and nokaslr are already set)"`
 	NoHyperV bool   `json:"no_hyperv,omitempty" jsonschema:"Windows only: disable the Hyper-V enlightenments (slower guest). Required for a KDNET target (kd_configure transport=net), since with them Windows routes KDNET to a hypervisor channel QEMU does not provide"`
 	HvSyndbg bool   `json:"hv_syndbg,omitempty" jsonschema:"Windows only: add QEMU's Hyper-V synthetic debugger for kd transport syndbg (KDNET while keeping the enlightenments). QEMU cannot snapshot such a VM, so snapshot_create/restore will fail"`
+	Record   bool   `json:"record,omitempty" jsonschema:"deterministic record mode (forensic): the VM runs under TCG with an instruction counter and QEMU logs every non-deterministic input, so vm_replay can re-run exactly the same execution, with reverse debugging in gdb. Linux images booting a qfa kernel (kernel) only; no network, no snapshots; several times slower than KVM"`
 	WaitFor  string `json:"wait_for_serial,omitempty" jsonschema:"optional regex; return only after it appears on the serial console (e.g. 'login:')"`
 	WaitSecs int    `json:"wait_timeout_s,omitempty" jsonschema:"timeout for wait_for_serial (default 180)"`
 }
@@ -296,7 +304,7 @@ type commitOut struct {
 
 type kernelBuildIn struct {
 	Src         string   `json:"src" jsonschema:"absolute host path of the kernel source tree (must be inside QFA_WORKSPACES)"`
-	Preset      string   `json:"preset,omitempty" jsonschema:"default, kasan, lockdep or full"`
+	Preset      string   `json:"preset,omitempty" jsonschema:"default, kasan, lockdep, full, or fuzz (KASAN + KCOV coverage for cov_run and coverage-guided fuzzers + fault injection)"`
 	Config      []string `json:"config,omitempty" jsonschema:"extra Kconfig lines, e.g. CONFIG_DEBUG_LIST=y"`
 	Reconfigure bool     `json:"reconfigure,omitempty" jsonschema:"regenerate .config from defconfig + kvm_guest.config (otherwise the previous config of this tree is reused)"`
 	Jobs        int      `json:"jobs,omitempty" jsonschema:"parallel make jobs (default 8)"`
@@ -360,7 +368,7 @@ func (s *Server) register() {
 					return nil, createOut{}, fmt.Errorf("wait_for_serial: %w", err)
 				}
 			}
-			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg})
+			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, Record: in.Record})
 			if err != nil {
 				return nil, createOut{}, err
 			}

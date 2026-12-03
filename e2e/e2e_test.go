@@ -193,14 +193,23 @@ func waitWinAgent(t *testing.T, vm string) {
 	t.Fatalf("guest agent of %s did not answer within 15 minutes", vm)
 }
 
-// resetWin reboots a bugchecked Windows VM.
+// resetWin reboots a bugchecked Windows VM. It runs deferred, also after
+// a failure, so that the next scenario starts from a running system.
 func resetWin(t *testing.T, vm string) {
 	t.Helper()
-	call(t, "qmp_command", obj{"vm_id": vm, "command": "system_reset"})
-	call(t, "qmp_command", obj{"vm_id": vm, "command": "cont"})
+	callE(t, "kd_detach", obj{"vm_id": vm}, true)
+	callE(t, "qmp_command", obj{"vm_id": vm, "command": "system_reset"}, true)
+	callE(t, "qmp_command", obj{"vm_id": vm, "command": "cont"}, true)
 	time.Sleep(20 * time.Second)
-	waitWinAgent(t, vm)
-	time.Sleep(10 * time.Second) // services after the agent
+	deadline := time.Now().Add(15 * time.Minute)
+	for time.Now().Before(deadline) {
+		if out, err := winCmd(t, vm, "echo ready"); err == nil && strings.Contains(out, "ready") {
+			time.Sleep(10 * time.Second) // services after the agent
+			return
+		}
+		time.Sleep(5 * time.Second)
+	}
+	t.Errorf("guest agent of %s did not come back after reset", vm)
 }
 
 func must(t *testing.T, what, s string, re string) {
@@ -295,7 +304,6 @@ func TestWindows(t *testing.T) {
 	dump := func(t *testing.T) obj {
 		t.Helper()
 		out := call(t, "kd_dump", obj{"vm_id": target, "debugger_vm_id": dbg, "command": "!analyze -v"})
-		t.Cleanup(func() { callE(t, "kd_detach", obj{"vm_id": target}, true) })
 		if str(out, "state") != "broken" {
 			t.Fatalf("kd did not open the dump: %v", out)
 		}
@@ -305,22 +313,26 @@ func TestWindows(t *testing.T) {
 	t.Run("wdm_crash", func(t *testing.T) {
 		seq := lastSeq(t, target)
 		callE(t, "win_driver_load", obj{"vm_id": target, "build_id": wdm, "params": obj{"Boom": 1}}, true)
+		defer resetWin(t, target)
 		waitCrash(t, target, seq, 120)
 		out := dump(t)
 		must(t, "bucket", str(out, "command_output"), `Failure\.Bucket\s*\n\s*Value: \S*qfa_hello_win!DriverEntry`)
-		resetWin(t, target)
 	})
 
 	t.Run("verifier", func(t *testing.T) {
 		seq := lastSeq(t, target)
 		callE(t, "win_driver_load", obj{"vm_id": target, "build_id": wdm, "params": obj{"Boom": 2}, "verifier": "standard"}, true)
+		defer func() {
+			resetWin(t, target)
+			out, _ := callE(t, "win_driver_load", obj{"vm_id": target, "build_id": wdm, "verifier": "off", "no_start": true}, true)
+			if !strings.Contains(str(out, "verifier"), "turned off") {
+				t.Errorf("turning Verifier off: %v", out)
+			}
+		}()
 		waitCrash(t, target, seq, 120)
 		out := dump(t)
 		must(t, "bugcheck", str(out, "command_output"), `BUGCHECK_CODE:\s*c1`)
 		must(t, "stack", str(out, "bugcheck_stack"), `DifExFreePoolWithTagWrapper[\s\S]*qfa_hello_win!DriverEntry`)
-		resetWin(t, target)
-		out = call(t, "win_driver_load", obj{"vm_id": target, "build_id": wdm, "verifier": "off", "no_start": true})
-		must(t, "verifier off", str(out, "verifier"), "turned off")
 	})
 
 	t.Run("kmdf_inf", func(t *testing.T) {
@@ -335,6 +347,7 @@ func TestWindows(t *testing.T) {
 	t.Run("kmdf_pnp", func(t *testing.T) {
 		seq := lastSeq(t, target)
 		callE(t, "win_driver_load", obj{"vm_id": target, "build_id": kmdf, "pnp": true, "params": obj{"Boom": 2}}, true)
+		defer resetWin(t, target)
 		waitCrash(t, target, seq, 120)
 		out := dump(t)
 		must(t, "bucket", str(out, "command_output"), `Failure\.Bucket\s*\n\s*Value: \S*qfa_kmdf_pnp!qfaEvtD0Entry`)

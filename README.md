@@ -330,6 +330,78 @@ The `debian12-dbg` image is produced by qfa itself from `debian12` with
 [images/linux-debian-dbg/prepare.sh](images/linux-debian-dbg/prepare.sh)
 and `image_create_from_vm`.
 
+### Memory forensics (Volatility 3)
+
+`mem_analyze` runs Volatility 3 plugins over a dump of a VM's memory: the
+last one `kd_dump` or `linux_dump` wrote, or a new one taken from outside the
+guest. It sees what the OS itself may hide or no longer report: processes and
+drivers found by scanning memory (`windows.psscan`, `windows.driverscan`),
+IRP/SSDT/callback hooks (`windows.driverirp`, `windows.ssdt`,
+`windows.callbacks`), injected code (`windows.malfind`), handles, sockets,
+registry keys; `linux.pslist`, `linux.lsmod`, `linux.check_syscall`,
+`linux.check_modules`, `linux.malfind` on Linux.
+
+```sh
+bin/qfa call mem_analyze '{"vm_id":"<id>","plugins":["windows.pslist","windows.driverscan"]}'
+bin/qfa call mem_analyze '{"vm_id":"<id>","plugins":["linux.lsmod","linux.check_syscall"]}'
+```
+
+Windows symbols are fetched by Volatility from Microsoft's symbol server once
+per kernel and cached in `data/volatility/cache` (the server needs internet
+access the first time). Linux symbols are generated from the kernel build's
+vmlinux with dwarf2json (about 30 s the first time, then cached with the
+build); module symbols are not included.
+
+### Deterministic record/replay
+
+A VM created with `record: true` runs under TCG with an instruction counter
+and QEMU logs every non-deterministic input (interrupt timing, disk
+completions, serial and guest-agent bytes, clock reads). `vm_replay` ends the
+recording and creates a VM that re-executes it instruction for instruction
+from where recording started, paused at the first instruction. gdb attached
+to it can run backwards: `reverse-stepi`, `reverse-continue` (to an earlier
+breakpoint or watchpoint), so a heisenbug caught once can be examined as
+often as needed, and a watchpoint plus `reverse-continue` finds who wrote a
+corrupted value.
+
+```sh
+bin/qfa call vm_create '{"image":"debian12-dbg","kernel":"<build>","record":true,"wait_for_serial":":~# $","wait_timeout_s":1200}'
+# reproduce the bug (guest_file_push, guest_exec, serial_send...), then:
+bin/qfa call vm_replay '{"vm_id":"<recording>"}'          # -> replay_vm, paused
+bin/qfa call dbg_attach '{"vm_id":"<replay>","module_builds":["<mod>"]}'
+bin/qfa call dbg_break '{"vm_id":"<replay>","location":"exc_general_protection"}'
+bin/qfa call dbg_continue '{"vm_id":"<replay>","wait_s":1800}'
+bin/qfa call dbg_command '{"vm_id":"<replay>","command":"reverse-stepi"}'
+```
+
+Limits, all from QEMU: Linux guests booting a qfa kernel build only, one vCPU
+(QEMU refuses record/replay with more), no network, no snapshots or forks,
+and TCG is slow (a KASAN kernel takes about 6 minutes to boot; the replay
+takes about as long as the recording). qfa writes these VMs' QEMU command
+line itself: the guest agent runs on a second serial port (`ttyS1`), started
+from the console once the shell is up, because any virtio-serial port makes
+the replay diverge within its first instructions.
+
+### Code coverage and fuzzing support (KCOV)
+
+Kernels built with preset `fuzz` have KASAN, KCOV (with comparison
+operands, as coverage-guided fuzzers such as syzkaller use) and fault
+injection; module builds against them are instrumented too. `cov_run` runs one
+command in the guest with KCOV enabled for it and reports the kernel
+functions it reached and the covered lines per source file, with an annotated
+listing (`>` = covered) of module sources:
+
+```sh
+bin/qfa call cov_run '{"vm_id":"<id>","command":["/root/test-ioctl","/dev/mydrv"],"module_builds":["<mod>"]}'
+```
+
+KCOV is per task: the command's own kernel work is recorded (its syscalls,
+faults; module init for `insmod`), not that of processes it forks, so run
+the program that does the work directly rather than through a shell.
+Coverage of module init code is resolved only while the module's init
+sections exist (a module whose init fails or crashes); after a successful
+load they are freed and those points count as `unresolved_points`.
+
 ## Base images
 
 `$QFA_ROOT/images/<name>.qcow2`, plus optional `<name>.json`:

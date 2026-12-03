@@ -439,6 +439,23 @@ Validado de ponta a ponta via MCP:
   - class extensions (`WdfVersionBindClass`): os headers de SpbCx, UcmCx, SerCx etc. só vêm com o WDK; o repositório Windows-Driver-Frameworks não traz nenhum;
   - UMDF 2: o repositório traz os headers (2.15–2.33) e o lado do framework, mas não o stub do cliente (`FxDriverEntryUm`, o contrato com o `Wudfx02000.dll`); além disso, drivers UMDF só se instalam por INF (refletor `WUDFRd` + chaves `WUDF\Services`).
 
+### Marco 10 (2026-12-03): análise forense, determinismo e regressão
+- **`linux_dump`:** dump ELF via QMP, analisado com crash 9.0.3 (gdb 16.2; o 8.0.6 do Debian não lê o DWARF5 do 6.12) e drgn. Devolve a linha da falha (RIP do último oops → `gdb info line`) e a pilha da task que falhou (com `panic_on_oops`).
+- **Driver Verifier (`win_driver_load verifier=`):** forma persistente (`/flags F /driver x.sys` + reboot detectado pelo evento `reset`). O `kd_dump` agora devolve `bugcheck_stack`, a pilha da CPU que chamou `KeBugCheck`, porque o win-dmp do QEMU abre na CPU 0.
+- **`vm_fork`:** congela a camada de topo do disco (`blockdev-backup sync=top`) e o estado (migração `mapped-ram` para arquivo). Os clones usam overlay + `-incoming`.
+  - Os clones mantêm o MAC da origem: o serial PCIe do e1000e deriva dele.
+  - A pausa é proporcional à RAM e ao disco: 345 s num SSD SATA de 17 MB/s com 4 GB.
+- **`make e2e`:** cenários `TestLinux` (fork, gdb, dump) e `TestWindows` (WDM, Verifier, INF, KMDF PnP). Esperas de crash usam `after_seq` e o tipo `kernel_panic`, porque o evento `oops` chega antes do RIP.
+- **Pacotes de driver:** cada build gera um INF (o da fonte, ou um gerado para `Root\<nome>`) e um `.cat` feito em Go (`internal/wincat`, formato v2 do inf2cat), assinado pelo osslsigncode. `win_driver_load inf=true` confia no certificado (Root + TrustedPublisher) e instala via `UpdateDriverForPlugAndPlayDevices`; o serviço roda do DriverStore. Lições:
+  - os membros do catálogo precisam estar **ordenados pela tag**, porque o Windows faz busca binária. Fora de ordem, dá `0xE000024B` ("hash not present");
+  - o certificado de assinatura não pode ser de CA, senão dá `TRUST_E_BASIC_CONSTRAINTS`.
+- **`mem_analyze`:** Volatility 3 (2.28.2) sobre os dumps. No Windows, os símbolos vêm do servidor da MS, com cache em `data/volatility`. No Linux, o ISF é gerado do vmlinux com dwarf2json (cerca de 34 s, cache no build).
+- **Record/replay (`vm_create record=true`, `vm_replay`):** TCG + icount + `blkreplay` + `rrsnapshot=init`, com a linha de comando do QEMU montada pelo próprio qfa. Lições:
+  - qualquer `virtserialport` faz o replay divergir nas primeiras ~20 mil instruções, então o QGA vai numa porta ISA (`ttyS1`), iniciado pelo console;
+  - o QEMU recusa SMP;
+  - comandos digitados de uma vez estouram a FIFO de 16 bytes do 16550 sob TCG, então são digitados em blocos.
+- **Cobertura (`cov_run`, preset `fuzz`):** KCOV por tarefa via `qfa-kcov` (C estático: fork, `KCOV_ENABLE` no filho, exec), simbolizado com addr2line contra o vmlinux e os `.ko` (seções de `/sys/module`).
+
 ---
 
 ## 10. Fora do escopo do MVP

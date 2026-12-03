@@ -392,7 +392,15 @@ func (m *Manager) kdStart(ctx context.Context, tvm, dvm *VM, k *KD, kdArgs, fetc
 	if helper == "" {
 		helper = winHelperPath()
 	}
-	if err := dvm.QGA().Call(ctx, "guest-exec", map[string]any{"path": helper, "arg": args, "capture-output": false}, &started); err != nil {
+	execArgs := map[string]any{"path": helper, "arg": args, "capture-output": false}
+	err = dvm.QGA().Call(ctx, "guest-exec", execArgs, &started)
+	if err != nil && waitAgent(ctx, dvm, 3*time.Minute) == nil {
+		// The agent was starved (e.g. by the host flushing a fresh multi-GB
+		// dump to a slow disk) and is back. Retry once: if the first call
+		// did start the helper, the second cannot open the kd port and exits.
+		err = dvm.QGA().Call(ctx, "guest-exec", execArgs, &started)
+	}
+	if err != nil {
 		k.close()
 		return fmt.Errorf("start kd: %w", err)
 	}
@@ -913,4 +921,18 @@ func pushWinHelper(ctx context.Context, g *qga.Client) (string, error) {
 		return exe, nil
 	}
 	return helper, nil
+}
+
+// waitAgent waits until a VM's guest agent answers a ping.
+func waitAgent(ctx context.Context, vm *VM, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		pctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		err := vm.QGA().Ping(pctx)
+		cancel()
+		if err == nil || time.Now().After(deadline) || ctx.Err() != nil {
+			return err
+		}
+		time.Sleep(3 * time.Second)
+	}
 }

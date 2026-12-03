@@ -214,3 +214,69 @@ func (s *Server) registerLinuxDump() {
 			return nil, res, err
 		})
 }
+
+type memAnalyzeIn struct {
+	VMID        string   `json:"vm_id" jsonschema:"VM id (Windows or Linux)"`
+	Plugins     []string `json:"plugins" jsonschema:"Volatility 3 plugins, each optionally with arguments, run in order: e.g. 'windows.pslist', 'windows.psscan', 'windows.modules', 'windows.driverscan', 'windows.driverirp', 'windows.ssdt', 'windows.callbacks', 'windows.handles --pid 4', 'windows.malfind', 'windows.netscan', 'windows.registry.printkey --key \"Software\\Microsoft\"'; 'linux.pslist', 'linux.lsmod', 'linux.check_syscall', 'linux.check_modules', 'linux.tty_check', 'linux.malfind', 'linux.sockstat'"`
+	KernelBuild string   `json:"kernel_build,omitempty" jsonschema:"Linux: kernel build whose vmlinux provides the symbols (default: the build the VM booted)"`
+	New         bool     `json:"new,omitempty" jsonschema:"take a new dump (default: reuse the VM's last kd_dump / linux_dump / mem_analyze dump)"`
+	Renderer    string   `json:"renderer,omitempty" jsonschema:"quick (default, tab-separated), json, jsonl, csv or pretty"`
+	MaxBytes    int      `json:"max_bytes,omitempty" jsonschema:"cap per plugin output (default 65536, max 524288)"`
+}
+
+func (s *Server) registerMemAnalyze() {
+	addTool(s, &mcp.Tool{Name: "mem_analyze", Description: "Memory forensics with Volatility 3 over a dump of the VM's memory (the last kd_dump/linux_dump one, or a new one taken from outside the guest): processes, modules and drivers (including unlinked ones found by scanning), IRP/SSDT/callback hooks, handles, injected code, sockets, registry. Windows symbols are fetched from Microsoft's symbol server once per kernel and cached; Linux symbols are generated from the kernel build's vmlinux (dwarf2json, a minute or two the first time). The first plugin on a new dump is slower (layer scan)."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in memAnalyzeIn) (*mcp.CallToolResult, *vmm.VolResult, error) {
+			res, err := s.mgr.Volatility(ctx, in.VMID, vmm.VolOptions{
+				Plugins: in.Plugins, KernelBuild: in.KernelBuild, New: in.New, Renderer: in.Renderer,
+				MaxBytes: capInt(in.MaxBytes, 64<<10, 512<<10),
+			})
+			return nil, res, err
+		})
+}
+
+type replayIn struct {
+	VMID string `json:"vm_id" jsonschema:"recording VM (vm_create record=true); its recording ends now"`
+	Name string `json:"name,omitempty" jsonschema:"name of the replay VM"`
+}
+
+func (s *Server) registerReplay() {
+	addTool(s, &mcp.Tool{Name: "vm_replay", Description: "End a deterministic recording (vm_create record=true) and create a VM that re-executes it instruction for instruction from where recording started, paused at the first instruction. Attach gdb (dbg_attach), set breakpoints/watchpoints and dbg_continue; dbg_command 'reverse-continue' or 'reverse-stepi' runs backwards, e.g. a watchpoint on corrupted memory then reverse-continue finds the write. The guest ignores new input; replay again any number of times from the same recording."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in replayIn) (*mcp.CallToolResult, *vmm.ReplayResult, error) {
+			res, err := s.mgr.Replay(ctx, in.VMID, in.Name)
+			return nil, res, err
+		})
+}
+
+type covIn struct {
+	VMID         string   `json:"vm_id" jsonschema:"Linux VM booted from a qfa kernel built with preset fuzz (KCOV)"`
+	Command      []string `json:"command" jsonschema:"program and arguments run in the guest under KCOV, without a shell, e.g. ['/usr/sbin/insmod','/root/mydrv.ko'] or ['/root/test-ioctl','/dev/mydrv']. Only that task's kernel work is recorded (its syscalls, faults; module init for insmod), not children it forks"`
+	ModuleBuilds []string `json:"module_builds,omitempty" jsonschema:"module builds whose coverage to resolve to their source lines (the module must be loaded when the command ends)"`
+	KernelBuild  string   `json:"kernel_build,omitempty" jsonschema:"default: the build the VM booted"`
+	Filter       string   `json:"filter,omitempty" jsonschema:"regexp on source paths to report, e.g. 'drivers/net/|fs/ext4/' (default: the modules' files when module_builds is set, else everything)"`
+	MaxFuncs     int      `json:"max_funcs,omitempty" jsonschema:"functions to list (default 200)"`
+	TimeoutSecs  int      `json:"timeout_s,omitempty" jsonschema:"command timeout (default 300)"`
+}
+
+func (s *Server) registerCoverage() {
+	addTool(s, &mcp.Tool{Name: "cov_run", Description: "Kernel code coverage of one command (KCOV): run a program in a Linux guest and get the kernel functions it reached and, per source file, the lines covered (module files with an annotated listing, '>' = covered). Use it to see which paths of a driver a test exercises, or whether a fix is reached. Needs a kernel built with preset fuzz; module builds against it are instrumented too."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in covIn) (*mcp.CallToolResult, *vmm.CovResult, error) {
+			var dirs, srcs []string
+			for _, id := range in.ModuleBuilds {
+				st, err := s.bld.Get(id)
+				if err != nil {
+					return nil, nil, err
+				}
+				if st.Kind != "module" {
+					return nil, nil, fmt.Errorf("build %s is not a module build", id)
+				}
+				dirs = append(dirs, st.ArtifactDir)
+				srcs = append(srcs, st.Src)
+			}
+			res, err := s.mgr.Coverage(ctx, in.VMID, vmm.CovOptions{
+				Argv: in.Command, KernelBuild: in.KernelBuild, ModuleDirs: dirs, ModuleSrcs: srcs,
+				Filter: in.Filter, MaxFuncs: in.MaxFuncs, Timeout: time.Duration(capInt(in.TimeoutSecs, 300, 3600)) * time.Second,
+			})
+			return nil, res, err
+		})
+}
