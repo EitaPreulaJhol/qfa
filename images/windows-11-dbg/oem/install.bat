@@ -39,5 +39,11 @@ rem Work dir for qfa artifacts, excluded from Defender scans
 mkdir C:\qfa >> %LOG% 2>&1
 powershell -NoProfile -Command "Add-MpPreference -ExclusionPath 'C:\qfa'" >> %LOG% 2>&1
 
+rem Activate the evaluation now, while the install still has network: an
+rem unactivated evaluation sits in Notification mode with no grace period,
+rem and qfa VMs usually run without network afterwards.
+cscript //nologo %SystemRoot%\System32\slmgr.vbs /ato >> %LOG% 2>&1
+cscript //nologo %SystemRoot%\System32\slmgr.vbs /xpr >> %LOG% 2>&1
+
 echo qfa prep done %date% %time% >> %LOG%
 shutdown /s /t 10

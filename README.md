@@ -64,6 +64,25 @@ Build the `windows-11-dbg` image once (unattended install, ~20 min, ~14 GB):
 images/windows-11-dbg/build.sh "$QFA_ROOT"
 ```
 
+**Evaluation license.** The image is Windows 11 Enterprise *Evaluation*. The
+install activates it online (`slmgr /ato`, while setup still has network), which
+starts a 90-day period; VMs created later run fine without network. An image
+built without activation stays in *Notification* mode (`LicenseStatus 5`, no
+grace period), and once an evaluation expires the WLMS service shuts Windows
+down every hour. To check and extend it:
+
+```sh
+# days left (GracePeriodRemaining is in minutes) and rearms left
+bin/qfa call guest_exec '{"vm_id":"<id>","path":"C:\\Windows\\System32\\cscript.exe","args":["//nologo","C:\\Windows\\System32\\slmgr.vbs","/dlv"]}'
+# activate (VM created with "network":"nat") or, near expiry, rearm: another
+# 90 days, a few times (see "Remaining Windows rearm count"); reboot after /rearm
+...slmgr.vbs","/ato"]   ...slmgr.vbs","/rearm"]
+```
+
+Do it in a VM made from the image and save it back with
+`image_create_from_vm`: snapshots and VMs inherit the license state of the
+image they were created from. When the rearms run out, rebuild the image.
+
 Then debug a target VM from a second VM of the same image (kd.exe runs there;
 qfa bridges the serial debug link, so the VMs share nothing):
 
