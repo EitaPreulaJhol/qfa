@@ -21,11 +21,12 @@ type winDriverBuildIn struct {
 }
 
 type winDriverLoadIn struct {
-	VMID    string            `json:"vm_id" jsonschema:"Windows VM (test signing on, as in windows-11-dbg)"`
-	BuildID string            `json:"build_id" jsonschema:"build_windows_driver build id"`
-	Params  map[string]uint32 `json:"params,omitempty" jsonschema:"REG_DWORD values written to the service key (the RegistryPath DriverEntry receives; its Parameters subkey for KMDF builds), like insmod parameters"`
-	NoStart bool              `json:"no_start,omitempty" jsonschema:"only copy and register the driver"`
-	PnP     bool              `json:"pnp,omitempty" jsonschema:"load a PnP driver as the function driver of a root-enumerated test device (hardware id Root\\<name>, no INF needed): AddDevice/EvtDriverDeviceAdd and the PnP and power callbacks run; reloading removes the device, which unloads the driver"`
+	VMID     string            `json:"vm_id" jsonschema:"Windows VM (test signing on, as in windows-11-dbg)"`
+	BuildID  string            `json:"build_id" jsonschema:"build_windows_driver build id"`
+	Params   map[string]uint32 `json:"params,omitempty" jsonschema:"REG_DWORD values written to the service key (the RegistryPath DriverEntry receives; its Parameters subkey for KMDF builds), like insmod parameters"`
+	NoStart  bool              `json:"no_start,omitempty" jsonschema:"only copy and register the driver"`
+	Verifier string            `json:"verifier,omitempty" jsonschema:"Driver Verifier for this driver: 'standard' (special pool, IRQL, pool tracking, I/O, deadlock, DMA, security, misc, DDI compliance), hex flags like '0x209bb', or 'off'. Changing it reboots the VM once (~1 min); later loads stay verified, and snapshots taken afterwards keep it. Verifier violations bugcheck (0xC4, 0xD6...): catch them with events_wait crash and analyze with kd_dump"`
+	PnP      bool              `json:"pnp,omitempty" jsonschema:"load a PnP driver as the function driver of a root-enumerated test device (hardware id Root\\<name>, no INF needed): AddDevice/EvtDriverDeviceAdd and the PnP and power callbacks run; reloading removes the device, which unloads the driver"`
 }
 
 func (s *Server) registerWin() {
@@ -52,7 +53,7 @@ func (s *Server) registerWin() {
 				return nil, nil, err
 			}
 			opts := vmm.WinDriverLoadOptions{
-				Name: st.Name, Version: st.ID, Image: img, Params: in.Params, Start: !in.NoStart, PnP: in.PnP,
+				Name: st.Name, Version: st.ID, Image: img, Params: in.Params, Start: !in.NoStart, PnP: in.PnP, Verifier: in.Verifier,
 			}
 			if st.KMDF != "" {
 				opts.ParamsSubkey = "Parameters" // where WdfDriverOpenParametersRegistryKey looks

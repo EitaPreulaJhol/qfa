@@ -10,6 +10,7 @@ package vmm
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +25,7 @@ import (
 
 	"qfa/internal/dockerapi"
 	"qfa/internal/events"
+	"qfa/internal/qga"
 	"qfa/internal/serial"
 	"qfa/internal/syndbg"
 	"qfa/internal/unixsock"
@@ -32,8 +34,7 @@ import (
 )
 
 const (
-	kdExe        = `C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\kd.exe`
-	kdHelperPath = `C:\qfa\qfa-winhelper.exe`
+	kdExe = `C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\kd.exe`
 	// @SYMSRV@ is qfa-winhelper's local proxy to qfa-server's persistent
 	// symbol cache (or Microsoft's server directly on VMs without the file
 	// port); C:\qfa\sym is the debugger VM's own downstream cache.
@@ -328,24 +329,9 @@ func (m *Manager) kdPrepare(ctx context.Context, dvm *VM, symPath string, pdbs [
 	// A kd left over from an earlier session (e.g. before a qfa-server
 	// restart) would hold COM3 and the helper binary.
 	_, _ = g.Exec(ctx, `C:\Windows\System32\taskkill.exe`, []string{"/f", "/im", "kd.exe", "/im", "qfa-winhelper.exe"}, nil, 4096)
-	var werr error
-	helper := kdHelperPath
-	for i := 0; i < 6; i++ {
-		if werr = g.WriteFile(ctx, helper, winhelper.Exe); werr == nil {
-			break
-		}
-		time.Sleep(500 * time.Millisecond) // the killed process may still hold the file
-	}
-	if werr != nil {
-		// Windows can keep an image file locked for a long time after its
-		// process died; use a fresh directory (same file name, so taskkill
-		// /im still finds it).
-		dir := fmt.Sprintf(`C:\qfa\helper\%x`, time.Now().UnixNano())
-		helper = dir + `\qfa-winhelper.exe`
-		_, _ = g.Exec(ctx, `C:\Windows\System32\cmd.exe`, []string{"/c", "mkdir " + dir}, nil, 4096)
-		if err := g.WriteFile(ctx, helper, winhelper.Exe); err != nil {
-			return "", fmt.Errorf("push qfa-winhelper.exe: %w (and %v)", werr, err)
-		}
+	helper, err := pushWinHelper(ctx, g)
+	if err != nil {
+		return "", err
 	}
 	dvm.mu.Lock()
 	dvm.kdHelper = helper
@@ -404,7 +390,7 @@ func (m *Manager) kdStart(ctx context.Context, tvm, dvm *VM, k *KD, kdArgs, fetc
 	helper := dvm.kdHelper
 	dvm.mu.Unlock()
 	if helper == "" {
-		helper = kdHelperPath
+		helper = winHelperPath()
 	}
 	if err := dvm.QGA().Call(ctx, "guest-exec", map[string]any{"path": helper, "arg": args, "capture-output": false}, &started); err != nil {
 		k.close()
@@ -874,4 +860,57 @@ func (m *Manager) startSyndbgRelay(ctx context.Context, vm *VM) (func(), error) 
 		return nil, fmt.Errorf("syndbg relay: %w", err)
 	}
 	return func() { _ = m.cfg.Docker.Remove(context.Background(), cid) }, nil
+}
+
+// winHelperPath is where qfa-winhelper.exe goes in a Windows VM: a directory
+// named after its content hash, so each build is pushed once per VM.
+func winHelperPath() string {
+	sum := sha256.Sum256(winhelper.Exe)
+	return fmt.Sprintf(`C:\qfa\helper\%x\qfa-winhelper.exe`, sum[:6])
+}
+
+// pushWinHelper makes sure the VM has this qfa-winhelper.exe and returns its
+// path. A copy left by an earlier session is reused as is, even while
+// Windows still holds its image locked (which it can do long after the
+// process died).
+func pushWinHelper(ctx context.Context, g *qga.Client) (string, error) {
+	helper := winHelperPath()
+	dir := helper[:strings.LastIndexByte(helper, '\\')]
+	// Size check: an interrupted push must not pass for a good copy.
+	res, err := g.Exec(ctx, `C:\Windows\System32\cmd.exe`, []string{"/c",
+		"(if not exist " + dir + " mkdir " + dir + ") & for %I in (" + helper + ") do @echo size=%~zI"}, nil, 4096)
+	if err != nil {
+		return "", err
+	}
+	if strings.Contains(res.Stdout, fmt.Sprintf("size=%d", len(winhelper.Exe))) {
+		// Complete; but a handle leaked by an interrupted push may still
+		// hold it open, which makes it unexecutable. Try it.
+		if _, err := g.Exec(ctx, helper, []string{"-h"}, nil, 4096); err == nil {
+			return helper, nil
+		}
+	}
+	// Write under a temporary name, then rename: the final name only ever
+	// holds a complete file.
+	tmp := fmt.Sprintf(`%s\push-%x.tmp`, dir, time.Now().UnixNano())
+	if err := g.WriteFile(ctx, tmp, winhelper.Exe); err != nil {
+		return "", fmt.Errorf("push qfa-winhelper.exe: %w", err)
+	}
+	res, err = g.Exec(ctx, `C:\Windows\System32\cmd.exe`, []string{"/c", "move /y " + tmp + " " + helper}, nil, 4096)
+	if err != nil {
+		return "", err
+	}
+	if res.ExitCode != nil && *res.ExitCode != 0 {
+		// The final name is held open (e.g. by an agent handle leaked by
+		// an interrupted push): run the complete temporary copy instead.
+		exe := strings.TrimSuffix(tmp, ".tmp") + ".exe"
+		res, err = g.Exec(ctx, `C:\Windows\System32\cmd.exe`, []string{"/c", "move /y " + tmp + " " + exe}, nil, 4096)
+		if err != nil {
+			return "", err
+		}
+		if res.ExitCode != nil && *res.ExitCode != 0 {
+			return "", fmt.Errorf("rename %s: %s", tmp, strings.TrimSpace(res.Stdout+res.Stderr))
+		}
+		return exe, nil
+	}
+	return helper, nil
 }

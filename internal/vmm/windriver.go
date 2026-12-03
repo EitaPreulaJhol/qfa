@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"qfa/internal/events"
-	"qfa/internal/winhelper"
 )
 
 var (
@@ -36,9 +35,11 @@ type WinDriverLoadOptions struct {
 	// hardware. Reloading removes the device first, which unloads the
 	// driver.
 	PnP bool
+	// Verifier sets up Driver Verifier for the driver before it starts:
+	// "standard", hex flags ("0x209bb"), or "off". Changing it reboots the
+	// VM once; "" leaves Verifier as it is.
+	Verifier string
 }
-
-const pnpHelperPath = `C:\qfa\qfa-pnp.exe`
 
 // WinDriverLoadResult reports what WinDriverLoad did.
 type WinDriverLoadResult struct {
@@ -46,8 +47,10 @@ type WinDriverLoadResult struct {
 	Output  string `json:"output"`
 	Started bool   `json:"started"`
 	// Device is the instance id of the test device (PnP loads).
-	Device  string `json:"device,omitempty"`
-	Message string `json:"message,omitempty"`
+	Device string `json:"device,omitempty"`
+	// Verifier reports what was done about Driver Verifier.
+	Verifier string `json:"verifier,omitempty"`
+	Message  string `json:"message,omitempty"`
 }
 
 // WinDriverLoad copies a driver into a Windows VM, (re)registers it as a
@@ -70,6 +73,11 @@ func (m *Manager) WinDriverLoad(ctx context.Context, id string, o WinDriverLoadO
 			return nil, fmt.Errorf("invalid parameter name %q", k)
 		}
 	}
+	if o.Verifier != "" {
+		if _, err := verifierFlags(o.Verifier); err != nil {
+			return nil, err
+		}
+	}
 	g := vm.QGA()
 	cmd := func(c string, timeout time.Duration) (string, bool, error) {
 		cctx, cancel := context.WithTimeout(ctx, timeout)
@@ -89,12 +97,15 @@ func (m *Manager) WinDriverLoad(ctx context.Context, id string, o WinDriverLoadO
 	}
 	var log strings.Builder
 	hwid := `Root\` + o.Name
+	var pnpHelper string
 	if o.PnP {
-		if err := g.WriteFile(ctx, pnpHelperPath, winhelper.Exe); err != nil {
-			return nil, fmt.Errorf("push %s: %w", pnpHelperPath, err)
+		pnpHelperPath, err := pushWinHelper(ctx, g)
+		if err != nil {
+			return nil, err
 		}
+		pnpHelper = pnpHelperPath
 		// Removing the test device unloads the driver.
-		if out, _, err := cmd(pnpHelperPath+` devnode remove -hwid `+hwid, 60*time.Second); err != nil {
+		if out, _, err := cmd(pnpHelper+` devnode remove -hwid `+hwid, 60*time.Second); err != nil {
 			return nil, err
 		} else if out != "" {
 			log.WriteString(out + "\n")
@@ -140,9 +151,20 @@ func (m *Manager) WinDriverLoad(ctx context.Context, id string, o WinDriverLoadO
 		fmt.Fprintf(&log, "%s=%d: %s\n", k, o.Params[k], out)
 	}
 	res := &WinDriverLoadResult{Path: path}
+	if o.Verifier != "" {
+		flags, err := verifierFlags(o.Verifier)
+		if err != nil {
+			return nil, err
+		}
+		msg, err := m.winVerifier(ctx, vm, o.Name+".sys", flags)
+		if err != nil {
+			return nil, err
+		}
+		res.Verifier = msg
+	}
 	if o.Start && o.PnP {
 		vm.Events.Publish(events.Event{Class: events.ClassInfo, Type: "driver_start", Source: "qfa", Detail: o.Name + " " + path + " (PnP, " + hwid + ")"})
-		out, timedOut, err := cmd(fmt.Sprintf(`%s devnode create -hwid %s -service %s`, pnpHelperPath, hwid, o.Name), 30*time.Second)
+		out, timedOut, err := cmd(fmt.Sprintf(`%s devnode create -hwid %s -service %s`, pnpHelper, hwid, o.Name), 30*time.Second)
 		switch {
 		case err != nil:
 			res.Message = "creating the test device failed: " + err.Error() + " (if the guest agent stopped answering, AddDevice/start may have crashed the system: check events_wait crash or kd)"

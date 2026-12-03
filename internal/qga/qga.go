@@ -13,6 +13,7 @@ import (
 	"math/rand"
 	"net"
 	"qfa/internal/unixsock"
+	"strings"
 	"sync"
 	"time"
 )
@@ -249,7 +250,7 @@ func (c *Client) ReadFile(ctx context.Context, path string, max int) (data []byt
 	if err := c.Call(ctx, "guest-file-open", map[string]any{"path": path, "mode": "rb"}, &h); err != nil {
 		return nil, false, err
 	}
-	defer c.Call(context.WithoutCancel(ctx), "guest-file-close", map[string]any{"handle": h}, nil)
+	defer c.closeFile(ctx, h)
 	for len(data) < max {
 		n := max - len(data)
 		if n > 1<<20 {
@@ -281,7 +282,7 @@ func (c *Client) WriteFile(ctx context.Context, path string, data []byte) error 
 	if err := c.Call(ctx, "guest-file-open", map[string]any{"path": path, "mode": "wb"}, &h); err != nil {
 		return err
 	}
-	defer c.Call(context.WithoutCancel(ctx), "guest-file-close", map[string]any{"handle": h}, nil)
+	defer c.closeFile(ctx, h)
 	for off := 0; off < len(data) || off == 0; {
 		end := off + 1<<20
 		if end > len(data) {
@@ -302,4 +303,21 @@ func (c *Client) WriteFile(ctx context.Context, path string, data []byte) error 
 		off += r.Count
 	}
 	return c.Call(ctx, "guest-file-flush", map[string]any{"handle": h}, nil)
+}
+
+// closeFile closes a guest file handle. After a timed-out call the client
+// reconnects and the agent may still be busy with the old request; a handle
+// left open keeps the file locked (unexecutable, unrenamable) until the
+// agent restarts, so the close is retried for a while.
+func (c *Client) closeFile(ctx context.Context, h int) {
+	ctx = context.WithoutCancel(ctx)
+	for i := 0; i < 6; i++ {
+		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		err := c.Call(cctx, "guest-file-close", map[string]any{"handle": h}, nil)
+		cancel()
+		if err == nil || strings.Contains(err.Error(), "handle") { // closed, or unknown (already gone)
+			return
+		}
+		time.Sleep(5 * time.Second)
+	}
 }

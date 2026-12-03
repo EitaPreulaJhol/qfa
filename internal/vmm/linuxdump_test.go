@@ -35,3 +35,44 @@ func TestModuleName(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestParseVerifierSettings(t *testing.T) {
+	out := "Verifier Flags: 0x000209bb\n\n  Standard Flags:\n\n    [X] 0x00000001 Special pool.\n\n  Verified Drivers:\n\n    qfa_hello_win.sys\n    Beep.SYS\n"
+	flags, drivers := parseVerifierSettings(out)
+	if flags != 0x209bb || !reflect.DeepEqual(drivers, []string{"qfa_hello_win.sys", "beep.sys"}) {
+		t.Fatalf("got %x %v", flags, drivers)
+	}
+	flags, drivers = parseVerifierSettings("Verifier Flags: 0x00000000\n  Verified Drivers:\n\n    None\n")
+	if flags != 0 || len(drivers) != 0 {
+		t.Fatalf("got %x %v", flags, drivers)
+	}
+	for in, want := range map[string]uint32{"standard": 0x209bb, "off": 0, "0x1": 1, "9": 9} {
+		if got, err := verifierFlags(in); err != nil || got != want {
+			t.Fatalf("%s: %x %v", in, got, err)
+		}
+	}
+	if _, err := verifierFlags("bogus"); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestBugcheckCPU(t *testing.T) {
+	out := `System Processors:  (000000000000000f)
+       Prcbs             Current         (pri) Next            (pri) Idle
+  2    ffffb1815928a180  ffff8d8f6dda4080 ( 8)                       ffff8d8f63746280  ................
+ # Child-SP          RetAddr               Call Site
+00 ffffb181` + "`" + `59317b88 fffff801` + "`" + `ce772891     nt!KiCheckStall+0x88
+01 ffffb181` + "`" + `59317d10 fffff801` + "`" + `ce86a42e     nt!KxNmiInterrupt+0x82
+  3    ffffb18159376180  ffff8d8f686770c0 (13)                       ffff8d8f63757280  ................
+ # Child-SP          RetAddr               Call Site
+00 fffff589` + "`" + `06532b18 fffff801` + "`" + `5f6334e0     kdcom!READ_PORT_UCHAR+0x7
+0a fffff589` + "`" + `06533570 fffff801` + "`" + `ced31e5f     nt!KeBugCheckEx+0x107
+0d fffff589` + "`" + `06533710 fffff801` + "`" + `ceafaff8     qfa_hello_win!DriverEntry+0xfb
+`
+	if got := bugcheckCPU(out); got != 3 {
+		t.Fatalf("got %d", got)
+	}
+	if got := bugcheckCPU("nothing"); got != -1 {
+		t.Fatalf("got %d", got)
+	}
+}

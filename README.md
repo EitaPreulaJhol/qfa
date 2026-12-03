@@ -152,6 +152,16 @@ port, `qfascsi` controller) and the guest's fwcfg driver, which the virtio-win
 guest tools install. The image (`run/dump.img` of the debugger VM, as large as
 the target's RAM) is removed on `kd_detach`.
 
+kd opens a QEMU dump on processor 0, which on a multiprocessor guest is
+usually just frozen in the bugcheck NMI. `kd_dump` finds the processor whose
+thread called `KeBugCheckEx` (`!running -t`), switches kd to it, and returns
+that thread's stack with source lines as `bugcheck_stack`. For bugchecks that
+carry an exception context (0x7E, 0x3B, 0x50, 0xD1...) `!analyze -v` gets the
+culprit right by itself; for those without one, notably Driver Verifier's
+(0xC1, 0xC4, 0xD6), it analyzes the dump's event thread on processor 0 and
+blames the wrong code (e.g. `nt!KiCheckStall`): read the frame below
+`KeBugCheckEx` in `bugcheck_stack` instead.
+
 ### Symbols
 
 kd's default symbol path is `srv*C:\qfa\sym*@SYMSRV@`: `@SYMSRV@` is an HTTP
@@ -189,6 +199,22 @@ in-box framework through `wdfldr.sys` (`WdfVersionBind`, bind info v2 for
 `win_driver_load` writes `params` to the `Parameters` subkey, where
 `WdfDriverOpenParametersRegistryKey` looks. See `examples/windows/qfa_kmdf`
 (non-PnP driver; `!wdfkd.wdfldr` lists it as a 1.33 client).
+
+**Driver Verifier** (`win_driver_load` with `"verifier":"standard"`, hex
+flags such as `"0x209bb"`, or `"off"`): bugs that pass silently otherwise
+(pool overruns, leaks at unload, IRQL violations, DDI misuse) bugcheck at
+the faulty call. Driver Verifier's settings take effect at boot, so qfa
+reboots the VM when they change (~1–3 min) and waits for the guest agent;
+later loads of that driver stay verified, and snapshots taken afterwards keep
+it, so snapshot once after the first verified load. (`verifier /dif ... /now`
+avoids the reboot, but only for drivers already loaded, and it is dropped
+when they unload.) `examples/windows/qfa_hello_win` has Verifier-only bugs:
+`Boom` 2 overruns a 13-byte pool block, which Verifier reports at the free as
+0xC1/0x24 with `qfa_hello_win!DriverEntry` under
+`nt!DifExFreePoolWithTagWrapper` (kd shows the line of the return address,
+just after the call); `Boom` 3 leaks pool, reported at unload (0xC4/0x62,
+`nt!VfPoolCheckForLeaks`; the driver is gone from the stack by then, and
+`!analyze -v` names it in the arguments).
 
 **PnP drivers** (`win_driver_load` with `"pnp":true`): qfa creates a
 root-enumerated test device (hardware id `Root\<name>`) whose `Service` is

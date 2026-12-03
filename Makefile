@@ -38,6 +38,7 @@ build-images:
 
 up: build-images
 	$(COMPOSE) up -d --build
+	@./scripts/wait-ready.sh
 
 down:
 	$(COMPOSE) down

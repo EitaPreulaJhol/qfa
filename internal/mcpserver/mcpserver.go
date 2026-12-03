@@ -61,7 +61,9 @@ Kernel/driver development:
    kd_command ('!analyze -v', 'k', 'lm', 'bp', 'g'...), kd_break and kd_detach. Copy test-signed
    drivers: build_windows_driver (C sources -> signed .sys + PDB; kmdf=1.15..1.33 for KMDF), then
    win_driver_load (copy, register, params, sc start; pnp=true binds a PnP driver to a
-   root-enumerated test device so AddDevice and the PnP/power callbacks run). Every build's PDB is published to qfa's
+   root-enumerated test device so AddDevice and the PnP/power callbacks run; verifier="standard"
+   turns Driver Verifier on for it, rebooting the VM once). kd_dump returns bugcheck_stack, the
+   bugchecking thread's stack: for Verifier bugchecks (0xC1, 0xC4, 0xD6) trust it over !analyze. Every build's PDB is published to qfa's
    symbol cache, so kd resolves mydrv!... without extra steps.
    kdcom is slow (~10 KB/s, !analyze -v ~15 min); for KDNET (~13x faster) create the target
    with no_hyperv=true, run kd_configure transport=net, then kd_attach transport=net (snapshots

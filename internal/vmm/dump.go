@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,6 +42,15 @@ type KDDumpResult struct {
 	DumpSecs  float64 `json:"dump_seconds"`
 	Delivery  string  `json:"delivery"` // disk (hot-plugged) | copy (file port)
 	OpenSecs  float64 `json:"open_seconds"`
+	// BugcheckCPU is the processor kd was switched to: the one whose thread
+	// called KeBugCheckEx. QEMU's dump opens on CPU 0, which on a
+	// multiprocessor guest is usually frozen in the bugcheck NMI.
+	BugcheckCPU *int `json:"bugcheck_cpu,omitempty"`
+	// BugcheckStack is that thread's stack with source lines. For bugchecks
+	// without an exception context (0xC1, 0xC4, 0xD6: Driver Verifier's)
+	// !analyze takes the dump's event thread, on CPU 0, and blames the wrong
+	// code; the culprit is the frame below KeBugCheckEx here.
+	BugcheckStack string `json:"bugcheck_stack,omitempty"`
 }
 
 // KDDump writes a crash dump of a Windows VM and opens it with kd in the
@@ -58,16 +68,19 @@ func (m *Manager) KDDump(ctx context.Context, targetID string, o KDDumpOptions) 
 	if o.Wait <= 0 {
 		o.Wait = 10 * time.Minute
 	}
-	file, n, d, err := m.dumpGuest(ctx, tvm, "win-dmp", ".dmp")
-	if err != nil {
-		return nil, err
-	}
+	// Prepare the debugger VM first: right after the dump is written, its
+	// gigabytes are still being flushed, and on a slow disk the guest
+	// agent's file writes (the helper, PDBs) then time out.
 	tp := time.Now()
 	symPath, err := m.kdPrepare(ctx, dvm, o.SymbolPath, o.SymbolFiles)
 	if err != nil {
 		return nil, err
 	}
 	m.cfg.Log.Info("kd prepared", "vm", dvm.ID, "s", time.Since(tp).Seconds())
+	file, n, d, err := m.dumpGuest(ctx, tvm, "win-dmp", ".dmp")
+	if err != nil {
+		return nil, err
+	}
 	k := &KD{DebuggerVM: dvm.ID, Transport: "dump", AttachedAt: time.Now().UTC(), DumpFile: file}
 	k.broken.Store(true) // nothing runs in a dump
 	start := time.Now()
@@ -105,6 +118,9 @@ func (m *Manager) KDDump(ctx context.Context, targetID string, o KDDumpOptions) 
 	switch {
 	case k.broken.Load() && kdPromptRe.MatchString(res.Output+" "): // kdWait trims the prompt's space
 		out.State = "broken"
+		if cpu, stack, err := m.kdSelectBugcheckCPU(ctx, targetID); err == nil && cpu >= 0 {
+			out.BugcheckCPU, out.BugcheckStack = &cpu, stack
+		}
 	case kdDumpFailedRe.MatchString(res.Output):
 		_, _ = m.KDDetach(ctx, targetID)
 		out.State = "closed"
@@ -284,4 +300,47 @@ func detachDumpDisk(ctx context.Context, dvm *VM) {
 		}
 	}
 	_ = os.Remove(filepath.Join(dvm.RunDir(), dumpDiskImage))
+}
+
+var (
+	kdRunningCPURe     = regexp.MustCompile(`(?m)^\s*(\d+)\s+[0-9a-f]{16}\s+[0-9a-f]{16}`)
+	kdKeBugCheckRe     = regexp.MustCompile(`nt!KeBugCheck(Ex|2)?\+`)
+	kdTrailingPromptRe = regexp.MustCompile(`\n?\d*:? ?kd>\s*$`)
+)
+
+// bugcheckCPU finds, in "!running -t" output, the processor whose stack
+// went through KeBugCheck; -1 if none did.
+func bugcheckCPU(out string) int {
+	locs := kdRunningCPURe.FindAllStringSubmatchIndex(out, -1)
+	for i, loc := range locs {
+		end := len(out)
+		if i+1 < len(locs) {
+			end = locs[i+1][0]
+		}
+		if kdKeBugCheckRe.MatchString(out[loc[1]:end]) {
+			n, err := strconv.Atoi(out[loc[2]:loc[3]])
+			if err == nil {
+				return n
+			}
+		}
+	}
+	return -1
+}
+
+// kdSelectBugcheckCPU switches the dump's kd session to the processor that
+// bugchecked, before anything runs !analyze (which caches its result).
+func (m *Manager) kdSelectBugcheckCPU(ctx context.Context, targetID string) (int, string, error) {
+	r, err := m.KDCommand(ctx, targetID, "!running -t", 2*time.Minute)
+	if err != nil {
+		return -1, "", err
+	}
+	cpu := bugcheckCPU(r.Output)
+	if cpu < 0 {
+		return cpu, "", nil
+	}
+	r, err = m.KDCommand(ctx, targetID, fmt.Sprintf("~%ds; .lines -e; k 40", cpu), 2*time.Minute)
+	if err != nil {
+		return cpu, "", err
+	}
+	return cpu, strings.TrimSpace(kdTrailingPromptRe.ReplaceAllString(r.Output, "")), nil
 }
