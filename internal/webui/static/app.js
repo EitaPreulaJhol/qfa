@@ -757,6 +757,27 @@ $('#menu-toggle').addEventListener('click', () => {
 $('#backdrop').addEventListener('click', () => $('#menu-toggle').click());
 window.addEventListener('hashchange', route);
 
+// Theme: follows the system unless the user pinned the other scheme. Two
+// states: the toggle flips what is rendered; flipping back to the system's
+// scheme removes the override instead of pinning it.
+const SCHEME_KEY = 'qfa.color-scheme';
+const schemeMeta = $('meta[name="color-scheme"]');
+const systemDark = matchMedia('(prefers-color-scheme: dark)');
+const storedScheme = () => { try { return localStorage.getItem(SCHEME_KEY); } catch { return null; } };
+const applyScheme = (stored) => { schemeMeta.content = stored ?? 'light dark'; };
+$('#theme-toggle').addEventListener('click', () => {
+  const system = systemDark.matches ? 'dark' : 'light';
+  const rendered = ['light', 'dark'].includes(schemeMeta.content) ? schemeMeta.content : system;
+  const target = rendered === 'dark' ? 'light' : 'dark';
+  const stored = target === system ? null : target;
+  try {
+    if (stored) localStorage.setItem(SCHEME_KEY, stored);
+    else localStorage.removeItem(SCHEME_KEY);
+  } catch { /* still applied for this page */ }
+  applyScheme(stored);
+});
+window.addEventListener('storage', (e) => { if (e.key === SCHEME_KEY) applyScheme(e.newValue); });
+
 openActivity();
 refresh();
 setInterval(() => { if (!document.hidden) refresh(); }, 3000);

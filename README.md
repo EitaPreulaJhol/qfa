@@ -46,7 +46,9 @@ the agents working with them are doing. It follows DeepLook's visual model
 (the HP Service Manager look): a blue top bar with host usage and a "Go to"
 field (Ctrl+K), a navigator tree (Overview, Virtual machines, Agent activity,
 Builds), document tabs for the open pages, and record pages built from
-collapsible sections and grids. The pages:
+collapsible sections and grids. It follows the system's light or dark
+theme; the button in the top bar switches to the other one, and switching
+back to the system's returns to following it. The pages:
 
 - **Overview:** host usage bars, the VMs and the latest builds.
 - **VM:** actions, a summary line, then the display, serial console,

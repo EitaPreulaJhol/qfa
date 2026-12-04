@@ -1,7 +1,7 @@
 /* qfa web UI in DeepLook's visual model (the HP Service Manager look): the
    tokens and component rules come from deeplook/apps/web/src/styles
-   (_tokens.scss, hpsm.scss, auth.scss), trimmed to what this UI uses. A
-   light interface, as DeepLook's. */
+   (_tokens.scss, hpsm.scss, auth.scss), trimmed to what this UI uses, plus
+   a dark theme of the same look. */
 
 :root {
   /* typography */
@@ -9,86 +9,100 @@
   --dl-font-size: 0.75rem;
   --dl-font-mono: Consolas, Menlo, 'Courier New', monospace;
 
+  /* Colors: light-dark(<DeepLook's light value>, <dark value>). The dark
+     palette keeps the HPSM structure (blue bar, gradient heads, blue panel
+     borders) on dark slate surfaces. light-dark() follows the computed
+     color-scheme, so the theme toggle (a <meta> override, below) needs no
+     second list of tokens. */
+
   /* surfaces */
-  --dl-bg: #eef1f4;
-  --dl-surface: #ffffff;
-  --dl-surface-alt: #f3f3f3;
-  --dl-border: #c9d6e2;
-  --dl-panel-border: #b6cfe6;
+  --dl-bg: light-dark(#eef1f4, #171b20);
+  --dl-surface: light-dark(#ffffff, #1f242a);
+  --dl-surface-alt: light-dark(#f3f3f3, #272c33);
+  --dl-border: light-dark(#c9d6e2, #39424d);
+  --dl-panel-border: light-dark(#b6cfe6, #34475c);
+  --dl-field-bg: light-dark(#ffffff, #15191e);
+  --dl-code-bg: light-dark(#fbfbfb, #181c21);
+  --dl-detail-bg: light-dark(#fbfcfe, #1b2026);
 
   /* text */
-  --dl-text: #333333;
-  --dl-text-muted: #666666;
-  --dl-placeholder: #999999;
+  --dl-text: light-dark(#333333, #d5dbe2);
+  --dl-text-muted: light-dark(#666666, #98a3af);
+  --dl-placeholder: light-dark(#999999, #6f7a86);
 
   /* accent */
-  --dl-accent: #1a6fb5;
-  --dl-link: #0d5a9e;
-  --dl-link-hover: #1a6fb5;
-  --dl-field-border: #a9c0d6;
+  --dl-accent: light-dark(#1a6fb5, #5aa7ec);
+  --dl-link: light-dark(#0d5a9e, #79b8f2);
+  --dl-link-hover: light-dark(#1a6fb5, #a3cff7);
+  --dl-field-border: light-dark(#a9c0d6, #4a5d72);
 
-  /* top bar */
-  --dl-topbar-1: #2c7cc0;
-  --dl-topbar-2: #0d5a9e;
-  --dl-topbar-border: #0a4c86;
+  /* top bar (white text on it in both themes) */
+  --dl-topbar-1: light-dark(#2c7cc0, #1f5f97);
+  --dl-topbar-2: light-dark(#0d5a9e, #0c3b66);
+  --dl-topbar-border: light-dark(#0a4c86, #082c4d);
 
   /* navigator */
-  --dl-sidebar-bg: #ffffff;
-  --dl-sidebar-text: #333333;
-  --dl-sidebar-hover: #eef3fa;
-  --dl-sidebar-active-bg: #dfe8f6;
-  --dl-sidebar-active-text: #0d4f86;
-  --dl-tree-selected-border: #a3bae9;
-  --dl-tree-guide: #a0a0a0;
+  --dl-sidebar-bg: light-dark(#ffffff, #1c2126);
+  --dl-sidebar-text: light-dark(#333333, #d5dbe2);
+  --dl-sidebar-hover: light-dark(#eef3fa, #26303b);
+  --dl-sidebar-active-bg: light-dark(#dfe8f6, #24405e);
+  --dl-sidebar-active-text: light-dark(#0d4f86, #cfe5fb);
+  --dl-tree-selected-border: light-dark(#a3bae9, #3f6896);
+  --dl-tree-guide: light-dark(#a0a0a0, #56606b);
 
-  /* document tabs */
-  --dl-doctabs-bg-1: #e3ebf5;
-  --dl-doctabs-bg-2: #d3e0ef;
-  --dl-doctab-1: #f3f7fb;
-  --dl-doctab-2: #dde7f2;
+  /* page head and document tabs */
+  --dl-pagehead-1: light-dark(#f7fafd, #252d37);
+  --dl-pagehead-2: light-dark(#edf3fa, #1f262e);
+  --dl-page-title: light-dark(#1a3d5c, #cfe3f7);
+  --dl-doctabs-bg-1: light-dark(#e3ebf5, #222a33);
+  --dl-doctabs-bg-2: light-dark(#d3e0ef, #1c232b);
+  --dl-doctab-1: light-dark(#f3f7fb, #2b333d);
+  --dl-doctab-2: light-dark(#dde7f2, #242b34);
+  --dl-doctab-active: light-dark(#ffffff, #2c3743);
 
   /* grids */
-  --dl-table-head: #dbe9f6;
-  --dl-table-border: #d9e6f2;
-  --dl-table-row-alt: #f4f9fd;
-  --dl-table-row-hover: #e2effb;
-  --dl-grid-head-1: #f9f9f9;
-  --dl-grid-head-2: #e3e4e6;
-  --dl-grid-head-border: #c5c5c5;
-  --dl-grid-line: #e6e6e6;
-  --dl-grid-text: #222222;
+  --dl-table-head: light-dark(#dbe9f6, #243241);
+  --dl-table-border: light-dark(#d9e6f2, #2e3843);
+  --dl-table-row-alt: light-dark(#f4f9fd, #22282f);
+  --dl-table-row-hover: light-dark(#e2effb, #293645);
+  --dl-grid-head-1: light-dark(#f9f9f9, #31373e);
+  --dl-grid-head-2: light-dark(#e3e4e6, #272c32);
+  --dl-grid-head-border: light-dark(#c5c5c5, #444b54);
+  --dl-grid-line: light-dark(#e6e6e6, #30363d);
+  --dl-grid-text: light-dark(#222222, #e1e6eb);
 
-  /* status bullets */
-  --dl-status-green: #3c9a2e;
-  --dl-status-red: #d42a1f;
-  --dl-status-orange: #e8890c;
-  --dl-status-blue: #2a7fc9;
-  --dl-status-gray: #9a9a9a;
+  /* status bullets (brighter on dark so they read against the slate) */
+  --dl-status-green: light-dark(#3c9a2e, #4fbf3f);
+  --dl-status-red: light-dark(#d42a1f, #f0564b);
+  --dl-status-orange: light-dark(#e8890c, #f29a2a);
+  --dl-status-blue: light-dark(#2a7fc9, #4a9be0);
+  --dl-status-gray: light-dark(#9a9a9a, #8a939c);
 
   /* sections */
-  --dl-section-head-1: #f7fafd;
-  --dl-section-head-2: #e3edf8;
-  --dl-section-title: #15428b;
-  --dl-section-toggle-border: #7f9db9;
+  --dl-section-head-1: light-dark(#f7fafd, #29323d);
+  --dl-section-head-2: light-dark(#e3edf8, #212932);
+  --dl-section-title: light-dark(#15428b, #8fc3f2);
+  --dl-section-toggle-border: light-dark(#7f9db9, #5a7a99);
 
   /* buttons */
-  --dl-btn-border: #b5b8c8;
-  --dl-btn-primary-border: #7f9db9;
-  --dl-btn-1: #ffffff;
-  --dl-btn-2: #e4e4e4;
-  --dl-btn-hover-border: #99bbe8;
-  --dl-btn-hover-1: #f6fbff;
-  --dl-btn-hover-2: #d9e8fb;
+  --dl-btn-border: light-dark(#b5b8c8, #4f5762);
+  --dl-btn-primary-border: light-dark(#7f9db9, #6f93b8);
+  --dl-btn-1: light-dark(#ffffff, #363d45);
+  --dl-btn-2: light-dark(#e4e4e4, #2a3037);
+  --dl-btn-hover-border: light-dark(#99bbe8, #5b88bb);
+  --dl-btn-hover-1: light-dark(#f6fbff, #3a4959);
+  --dl-btn-hover-2: light-dark(#d9e8fb, #2f3c4b);
+  --dl-hover-veil: light-dark(rgb(0 0 0 / 0.08), rgb(255 255 255 / 0.1));
 
   /* feedback */
-  --dl-error-bg: #fdecea;
-  --dl-error-border: #e6b0aa;
-  --dl-error-text: #a4291e;
-  --dl-info-bg: #e8f2fb;
-  --dl-info-border: #a9c8e8;
-  --dl-success-text: #1e7a3c;
-  --dl-warning-bg: #fdf6e3;
-  --dl-warning-border: #e6d59a;
+  --dl-error-bg: light-dark(#fdecea, #3a2022);
+  --dl-error-border: light-dark(#e6b0aa, #7a3a37);
+  --dl-error-text: light-dark(#a4291e, #ff9a90);
+  --dl-info-bg: light-dark(#e8f2fb, #1d2f42);
+  --dl-info-border: light-dark(#a9c8e8, #345a80);
+  --dl-success-text: light-dark(#1e7a3c, #6fd08a);
+  --dl-warning-bg: light-dark(#fdf6e3, #362e18);
+  --dl-warning-border: light-dark(#e6d59a, #7a6630);
 
   /* shapes and sizes */
   --dl-control-h: 1.5rem;
@@ -96,7 +110,10 @@
   --dl-topbar-h: 2.75rem;
   --dl-transition: 0.12s ease-in-out;
 
-  color-scheme: light;
+  /* Follows the system; the toggle pins a scheme through the <meta>. */
+  color-scheme: light dark;
+  &:has(> head > meta[name="color-scheme"][content="dark"]) { color-scheme: dark; }
+  &:has(> head > meta[name="color-scheme"][content="light"]) { color-scheme: light; }
 }
 
 /* ------------------------------------------------------------------ base */
@@ -130,7 +147,7 @@ input, select, button { font-family: var(--dl-font-sans); font-size: var(--dl-fo
 
 .dl-skip {
   position: absolute; top: -100px; left: 0.5rem; z-index: 1000;
-  padding: 0.3rem 0.75rem; background: #ffffff; border: 1px solid var(--dl-panel-border);
+  padding: 0.3rem 0.75rem; background: var(--dl-surface); border: 1px solid var(--dl-panel-border);
   color: var(--dl-section-title);
 }
 .dl-skip:focus { top: 0.25rem; }
@@ -161,7 +178,7 @@ input, select, button { font-family: var(--dl-font-sans); font-size: var(--dl-fo
 .hpsm-quicksearch__input {
   inline-size: 16rem; block-size: 1.375rem; padding: 0 0.4rem;
   border: 1px solid var(--dl-topbar-border); border-radius: 2px;
-  background: #ffffff; color: var(--dl-text);
+  background: var(--dl-field-bg); color: var(--dl-text);
 }
 .hpsm-quicksearch__input::placeholder { color: var(--dl-placeholder); }
 .hpsm-quicksearch__input:focus { outline: 1px solid #ffffff; outline-offset: 1px; }
@@ -260,7 +277,7 @@ input, select, button { font-family: var(--dl-font-sans); font-size: var(--dl-fo
 }
 .hpsm-doctab:hover { background: linear-gradient(180deg, var(--dl-btn-hover-1) 0%, var(--dl-btn-hover-2) 100%); }
 .hpsm-doctab:has([aria-current="page"]) {
-  background: linear-gradient(180deg, #ffffff 0%, var(--dl-bg) 100%);
+  background: linear-gradient(180deg, var(--dl-doctab-active) 0%, var(--dl-bg) 100%);
   border-block-end-color: var(--dl-bg);
 }
 .hpsm-doctab__link {
@@ -275,7 +292,7 @@ input, select, button { font-family: var(--dl-font-sans); font-size: var(--dl-fo
   border: 0; border-radius: 2px; background: transparent;
   color: var(--dl-text-muted); font-size: 0.8125rem; line-height: 1; cursor: pointer;
 }
-.hpsm-doctab__close:hover { background: rgba(0, 0, 0, 0.08); color: var(--dl-status-red); }
+.hpsm-doctab__close:hover { background: var(--dl-hover-veil); color: var(--dl-status-red); }
 
 /* ------------------------------------------------------------------ messages */
 
@@ -300,18 +317,18 @@ input, select, button { font-family: var(--dl-font-sans); font-size: var(--dl-fo
   inline-size: 0.875rem; block-size: 0.875rem; padding: 0; border: 0; border-radius: 2px;
   background: transparent; color: var(--dl-text-muted); font-size: 0.8125rem; line-height: 1; cursor: pointer;
 }
-.hpsm-msg__close:hover { background: rgba(0, 0, 0, 0.08); color: var(--dl-grid-text); }
+.hpsm-msg__close:hover { background: var(--dl-hover-veil); color: var(--dl-grid-text); }
 
 /* ------------------------------------------------------------------ page head, toolbar, summary */
 
 .dl-page-head {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem;
   margin-bottom: 0.5rem; padding: 0.4rem 0.75rem;
-  background: linear-gradient(180deg, #f7fafd 0%, #edf3fa 100%);
+  background: linear-gradient(180deg, var(--dl-pagehead-1) 0%, var(--dl-pagehead-2) 100%);
   border: 1px solid var(--dl-panel-border);
 }
 .dl-page-head__title { min-width: 0; }
-.dl-page-header { margin: 0; color: #1a3d5c; font-size: 0.9375rem; line-height: 1.3; font-weight: 700; overflow-wrap: anywhere; }
+.dl-page-header { margin: 0; color: var(--dl-page-title); font-size: 0.9375rem; line-height: 1.3; font-weight: 700; overflow-wrap: anywhere; }
 .dl-page-subtitle { margin: 0.125rem 0 0; color: var(--dl-text-muted); font-size: 0.75rem; line-height: 1.4; }
 
 .hpsm-toolbar {
@@ -359,7 +376,7 @@ input, select, button { font-family: var(--dl-font-sans); font-size: var(--dl-fo
 .dl-toolbar label { display: inline-flex; align-items: center; gap: 0.375rem; }
 .dl-field {
   block-size: var(--dl-control-h); padding: 0 0.4rem;
-  border: 1px solid var(--dl-field-border); border-radius: 0; background: #ffffff; color: var(--dl-text);
+  border: 1px solid var(--dl-field-border); border-radius: 0; background: var(--dl-field-bg); color: var(--dl-text);
 }
 .dl-field::placeholder { color: var(--dl-placeholder); }
 .dl-field:focus { outline: 1px solid var(--dl-accent); outline-offset: -1px; }
@@ -463,12 +480,12 @@ input[type="checkbox"] { accent-color: var(--dl-accent); margin: 0; }
 .dl-expand:hover { text-decoration: underline; }
 .dl-expand:focus-visible { outline: 1px dotted var(--dl-grid-text); outline-offset: 1px; }
 .dl-expand.is-ui { color: var(--dl-accent); }
-.hpsm-grid .dl-detail-row > td { background: #fbfcfe; white-space: normal; }
+.hpsm-grid .dl-detail-row > td { background: var(--dl-detail-bg); white-space: normal; }
 .dl-detail { display: grid; gap: 0.25rem; padding-block: 0.25rem; }
 .dl-detail__label { color: var(--dl-text-muted); }
 .dl-code {
   margin: 0; padding: 0.4rem 0.5rem; max-block-size: 18rem; overflow: auto;
-  border: 1px solid var(--dl-border); background: #fbfbfb; color: var(--dl-grid-text);
+  border: 1px solid var(--dl-border); background: var(--dl-code-bg); color: var(--dl-grid-text);
   font: 0.6875rem/1.4 var(--dl-font-mono); white-space: pre-wrap; overflow-wrap: anywhere;
 }
 
@@ -510,7 +527,7 @@ input[type="checkbox"] { accent-color: var(--dl-accent); margin: 0; }
 
 /* ------------------------------------------------------------------ display and console */
 
-.dl-sandbox-console { border: 1px solid var(--dl-panel-border); background: #ffffff; }
+.dl-sandbox-console { border: 1px solid var(--dl-panel-border); background: var(--dl-surface); }
 .hpsm-section__body > .dl-sandbox-console { border: 0; }
 .dl-sandbox-console__bar {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem;
@@ -566,3 +583,24 @@ input[type="checkbox"] { accent-color: var(--dl-accent); margin: 0; }
 .hpsm-modal__message { flex: 1; min-inline-size: 0; }
 .hpsm-modal__actions { display: flex; justify-content: flex-end; gap: 0.4rem; padding: 0 0.9rem 0.75rem; }
 .hpsm-modal__actions .dl-btn { min-inline-size: 5rem; }
+
+/* ------------------------------------------------------------------ theme toggle */
+
+/* Both labels are in the markup; CSS shows the one for the scheme being
+   rendered, so the control is right without JS and when the system
+   preference changes. */
+.dl-theme__to-light { display: none; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  .dl-theme__to-dark { display: none; }
+  .dl-theme__to-light { display: inline; }
+}
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) {
+    .dl-theme__to-dark { display: none; }
+    .dl-theme__to-light { display: inline; }
+  }
+}
+/* Narrow screens: icon only, the label still names the button. */
+@media (max-width: 52rem) {
+  .dl-theme__text { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}

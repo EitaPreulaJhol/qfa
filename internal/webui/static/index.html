@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
+<meta name="color-scheme" content="light dark">
+<script nonce="{{CSP_NONCE}}">try { document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem('qfa.color-scheme') ?? 'light dark'; } catch {}</script>
 <title>qfa</title>
 <link rel="icon" href="icons/computer.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
@@ -27,6 +28,11 @@
     <div class="hpsm-topbar__links">
       <span id="host-summary"></span>
       <span id="conn" class="hpsm-topbar__conn" role="status"></span>
+      <button type="button" class="hpsm-topbar__iconbtn dl-theme" id="theme-toggle">
+        <img src="icons/contrast.svg" alt="" width="16" height="16">
+        <span class="dl-theme__to-dark"><span class="dl-theme__text">Dark theme</span></span>
+        <span class="dl-theme__to-light"><span class="dl-theme__text">Light theme</span></span>
+      </button>
     </div>
   </header>
 
