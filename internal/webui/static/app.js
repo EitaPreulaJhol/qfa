@@ -288,12 +288,17 @@ function openDisplay(box, v) {
   return () => { stopped = true; rfb?.disconnect(); };
 }
 
+// A destructive confirmation: Cancel has the focus; Esc closes without a
+// choice (returnValue '').
 function confirmDialog(text) {
   const d = $('#confirm');
   $('#confirm-text').textContent = text;
   d.returnValue = '';
   d.showModal();
-  return new Promise((resolve) => d.addEventListener('close', () => resolve(d.returnValue === 'ok'), { once: true }));
+  return new Promise((resolve) => d.addEventListener('close', () => {
+    resolve(d.returnValue === 'ok');
+    d.returnValue = '';
+  }, { once: true }));
 }
 
 // ------------------------------------------------------------------ activity

@@ -5,9 +5,12 @@ package webui
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"embed"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,6 +65,7 @@ func Handler(cfg Config) http.Handler {
 	mux := http.NewServeMux()
 	sub, _ := fs.Sub(static, "static")
 	files := http.FileServerFS(sub)
+	mux.HandleFunc("GET /ui/{$}", u.index)
 	mux.Handle("GET /ui/", http.StripPrefix("/ui/", noCache(files)))
 	if cfg.NoVNC != "" {
 		mux.Handle("GET /ui/novnc/", http.StripPrefix("/ui/novnc/", http.FileServer(http.Dir(cfg.NoVNC))))
@@ -77,6 +81,40 @@ func Handler(cfg Config) http.Handler {
 	mux.HandleFunc("GET /ui/login", u.loginForm)
 	mux.HandleFunc("POST /ui/login", u.login)
 	return u.guard(mux)
+}
+
+// index serves the page with a fresh CSP nonce on its one script tag. The
+// template is static: the nonce replaces a fixed placeholder and nothing
+// else is interpolated.
+func (u *ui) index(w http.ResponseWriter, _ *http.Request) {
+	page, err := static.ReadFile("static/index.html")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	b := make([]byte, 18)
+	if _, err := rand.Read(b); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	nonce := base64.StdEncoding.EncodeToString(b)
+	w.Header().Set("Content-Security-Policy", csp(nonce))
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(bytes.ReplaceAll(page, []byte("{{CSP_NONCE}}"), []byte(nonce)))
+}
+
+// csp is the Content-Security-Policy of the UI's documents. Scripts run only
+// with the nonce, and what they load ('strict-dynamic': the app's modules,
+// noVNC); HTML sinks need Trusted Types, which the UI never uses (it writes
+// text nodes only).
+func csp(nonce string) string {
+	script := "script-src 'none'"
+	if nonce != "" {
+		script = "script-src 'nonce-" + nonce + "' 'strict-dynamic'"
+	}
+	return script + "; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; " +
+		"require-trusted-types-for 'script'"
 }
 
 func noCache(h http.Handler) http.Handler {
@@ -96,9 +134,21 @@ const tokenCookie = "qfa_token"
 // requests), and with the token when one is configured.
 func (u *ui) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Vary", "Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site")
 		if !u.hostAllowed(r.Host) {
 			http.Error(w, "qfa web UI: host "+r.Host+" not allowed (use localhost, or add it to QFA_UI_HOSTS)", http.StatusForbidden)
 			return
+		}
+		// Fetch Metadata: another site may link to the UI (a top-level GET
+		// navigation) but not fetch, embed or post to it. Checked before
+		// the token, so a refusal says nothing about the session.
+		if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+			nav := r.Header.Get("Sec-Fetch-Mode") == "navigate" && r.Method == http.MethodGet &&
+				r.Header.Get("Sec-Fetch-Dest") != "object" && r.Header.Get("Sec-Fetch-Dest") != "embed"
+			if !nav {
+				http.Error(w, "cross-site request refused", http.StatusForbidden)
+				return
+			}
 		}
 		acts := r.Method != http.MethodGet || r.Header.Get("Upgrade") != ""
 		if o := r.Header.Get("Origin"); acts && o != "" {
@@ -116,9 +166,16 @@ func (u *ui) guard(next http.Handler) http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("X-Frame-Options", "DENY")
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), usb=(), payment=()")
+		if h.Get("Content-Security-Policy") == "" {
+			h.Set("Content-Security-Policy", csp("")) // all but the page: no scripts of their own
+		}
 		next.ServeHTTP(w, r)
 	})
 }

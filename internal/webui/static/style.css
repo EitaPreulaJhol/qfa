@@ -1,16 +1,33 @@
 :root {
-  color-scheme: light dark;
-  --bg: light-dark(#f6f7f9, #111418);
-  --panel: light-dark(#ffffff, #191d23);
-  --line: light-dark(#dfe3e8, #2a3039);
-  --text: light-dark(#1b1f24, #e3e7ec);
-  --muted: light-dark(#5f6b78, #8f9baa);
-  --accent: light-dark(#2563eb, #6ea8ff);
-  --ok: light-dark(#15803d, #4ade80);
-  --warn: light-dark(#b45309, #fbbf24);
-  --bad: light-dark(#b91c1c, #f87171);
+  /* Light tokens; dark ones below. prefers-color-scheme rather than
+     light-dark(), which is not Baseline widely available yet. */
+  --bg: #f6f7f9;
+  --panel: #ffffff;
+  --line: #dfe3e8;
+  --text: #1b1f24;
+  --muted: #5f6b78;
+  --accent: #2563eb;
+  --ok: #15803d;
+  --warn: #b45309;
+  --bad: #b91c1c;
+  --console-bg: #0f1720;
   --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  color-scheme: light dark;
+  accent-color: var(--accent);
   font: 14px/1.45 system-ui, sans-serif;
+
+  @media (prefers-color-scheme: dark) {
+    --bg: #111418;
+    --panel: #191d23;
+    --line: #2a3039;
+    --text: #e3e7ec;
+    --muted: #8f9baa;
+    --accent: #6ea8ff;
+    --ok: #4ade80;
+    --warn: #fbbf24;
+    --bad: #f87171;
+    --console-bg: #0a0d11;
+  }
 }
 
 * { box-sizing: border-box; }
@@ -71,7 +88,9 @@ button.danger { color: var(--bad); }
 .split { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: .75rem; }
 @media (width < 1400px) { .split { grid-template-columns: 1fr; } }
 .console {
-  margin: 0; height: 22rem; overflow: auto; background: light-dark(#0f1720, #0a0d11); color: #d7e0ea;
+  color-scheme: dark; /* always a dark terminal: native scrollbars to match */
+  accent-color: var(--accent);
+  margin: 0; height: 22rem; overflow: auto; background: var(--console-bg); color: #d7e0ea;
   font: 12px/1.35 var(--mono); padding: .5rem; border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .console-input { display: flex; gap: .4rem; margin-top: .4rem; }
@@ -99,4 +118,7 @@ button.danger { color: var(--bad); }
 @media (prefers-reduced-motion: reduce) { .activity-list li.new { animation: none; } }
 
 dialog { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); padding: 1rem 1.2rem; max-width: 28rem; }
-dialog::backdrop { background: rgb(0 0 0 / .45); }
+dialog h1 { font-size: 1.05rem; margin-bottom: .5rem; }
+/* Scrolling over the backdrop or inside the dialog must not scroll the page. */
+dialog:modal { overscroll-behavior: contain; }
+dialog::backdrop { background: rgb(0 0 0 / .45); overflow: hidden; overscroll-behavior: contain; }

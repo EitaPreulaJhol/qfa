@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -76,5 +77,42 @@ func TestToken(t *testing.T) {
 	}
 	if w := do(h, "GET", "/ui/", host, map[string]string{"Authorization": "Bearer s3cret"}, ""); w.Code != 200 {
 		t.Fatalf("with bearer: %d", w.Code)
+	}
+}
+
+func TestFetchMetadataAndCSP(t *testing.T) {
+	h := Handler(Config{Log: slog.Default()})
+	host := "127.0.0.1:7700"
+	cross := map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"}
+	if w := do(h, "GET", "/ui/api/overview", host, cross, ""); w.Code != 403 {
+		t.Errorf("cross-site fetch: %d", w.Code)
+	}
+	nav := map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+	if w := do(h, "GET", "/ui/", host, nav, ""); w.Code != 200 {
+		t.Errorf("cross-site link navigation: %d", w.Code)
+	}
+	embed := map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "embed"}
+	if w := do(h, "GET", "/ui/", host, embed, ""); w.Code != 403 {
+		t.Errorf("cross-site embed: %d", w.Code)
+	}
+
+	nonces := map[string]bool{}
+	for range 2 {
+		w := do(h, "GET", "/ui/", host, map[string]string{"Sec-Fetch-Site": "same-origin"}, "")
+		policy := w.Header().Get("Content-Security-Policy")
+		m := regexp.MustCompile(`'nonce-([^']+)' 'strict-dynamic'`).FindStringSubmatch(policy)
+		if m == nil || !strings.Contains(policy, "require-trusted-types-for 'script'") {
+			t.Fatalf("CSP: %q", policy)
+		}
+		if !strings.Contains(w.Body.String(), `nonce="`+m[1]+`" src="app.js"`) {
+			t.Fatalf("page script lacks the nonce %s", m[1])
+		}
+		nonces[m[1]] = true
+	}
+	if len(nonces) != 2 {
+		t.Error("the nonce must change per request")
+	}
+	if w := do(h, "GET", "/ui/app.js", host, nil, ""); !strings.Contains(w.Header().Get("Content-Security-Policy"), "script-src 'none'") {
+		t.Errorf("static files: CSP %q", w.Header().Get("Content-Security-Policy"))
 	}
 }

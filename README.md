@@ -66,7 +66,10 @@ address, or to a name listed in `QFA_UI_HOSTS` (comma-separated, for a
 reverse proxy or tunnel). Anything else is refused, which stops a hostile
 page from reaching it through DNS rebinding. Actions and the display
 WebSocket must also be same-origin. When `QFA_TOKEN` is set, the UI asks
-for it once and keeps it in an HttpOnly, SameSite=Strict cookie.
+for it once and keeps it in an HttpOnly, SameSite=Strict cookie. Other sites
+may link to the UI but not fetch, embed or post to it (Fetch Metadata), and
+the page runs under a strict Content-Security-Policy: a per-request nonce
+with `'strict-dynamic'`, Trusted Types required, no framing.
 
 ### Parallel forks
 
