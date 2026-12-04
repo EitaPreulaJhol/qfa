@@ -251,20 +251,21 @@ type imagesOut struct {
 }
 
 type createIn struct {
-	Image     string `json:"image" jsonschema:"base image name from vm_list_images"`
-	Name      string `json:"name,omitempty" jsonschema:"free-form label for humans"`
-	RAM       string `json:"ram,omitempty" jsonschema:"guest RAM, e.g. 4G (default 4G)"`
-	CPUs      int    `json:"cpus,omitempty" jsonschema:"vCPUs (default 2)"`
-	Network   string `json:"network,omitempty" jsonschema:"none (default, fully isolated) or nat (outbound internet)"`
-	DiskGiB   int    `json:"disk_gib,omitempty" jsonschema:"disk size in GiB (default: base image size)"`
-	Kernel    string `json:"kernel,omitempty" jsonschema:"optional kernel build id (from build_linux_kernel) to boot directly instead of the image's own kernel"`
-	Append    string `json:"kernel_append,omitempty" jsonschema:"extra kernel command line for kernel boots (console=ttyS0, root= and nokaslr are already set)"`
-	NoHyperV  bool   `json:"no_hyperv,omitempty" jsonschema:"Windows only: disable the Hyper-V enlightenments (slower guest). Required for a KDNET target (kd_configure transport=net), since with them Windows routes KDNET to a hypervisor channel QEMU does not provide"`
-	HvSyndbg  bool   `json:"hv_syndbg,omitempty" jsonschema:"Windows only: add QEMU's Hyper-V synthetic debugger for kd transport syndbg (KDNET while keeping the enlightenments). QEMU cannot snapshot such a VM, so snapshot_create/restore will fail"`
-	Record    bool   `json:"record,omitempty" jsonschema:"deterministic record mode (forensic): the VM runs under TCG with an instruction counter and QEMU logs every non-deterministic input, so vm_replay can re-run exactly the same execution, with reverse debugging in gdb. Linux images booting a qfa kernel (kernel) only; no network, no snapshots; several times slower than KVM"`
-	QemuBuild string `json:"qemu_build,omitempty" jsonschema:"build_qemu build id: run the VM on that QEMU instead of qfa's"`
-	WaitFor   string `json:"wait_for_serial,omitempty" jsonschema:"optional regex; return only after it appears on the serial console (e.g. 'login:')"`
-	WaitSecs  int    `json:"wait_timeout_s,omitempty" jsonschema:"timeout for wait_for_serial (default 180)"`
+	Image        string `json:"image" jsonschema:"base image name from vm_list_images"`
+	Name         string `json:"name,omitempty" jsonschema:"free-form label for humans"`
+	RAM          string `json:"ram,omitempty" jsonschema:"guest RAM, e.g. 4G (default 4G)"`
+	CPUs         int    `json:"cpus,omitempty" jsonschema:"vCPUs (default 2)"`
+	Network      string `json:"network,omitempty" jsonschema:"none (default, fully isolated) or nat (outbound internet)"`
+	DiskGiB      int    `json:"disk_gib,omitempty" jsonschema:"disk size in GiB (default: base image size)"`
+	Kernel       string `json:"kernel,omitempty" jsonschema:"optional kernel build id (from build_linux_kernel) to boot directly instead of the image's own kernel"`
+	Append       string `json:"kernel_append,omitempty" jsonschema:"extra kernel command line for kernel boots (console=ttyS0, root= and nokaslr are already set)"`
+	NoHyperV     bool   `json:"no_hyperv,omitempty" jsonschema:"Windows only: disable the Hyper-V enlightenments (slower guest). Required for a KDNET target (kd_configure transport=net), since with them Windows routes KDNET to a hypervisor channel QEMU does not provide"`
+	HvSyndbg     bool   `json:"hv_syndbg,omitempty" jsonschema:"Windows only: add QEMU's Hyper-V synthetic debugger for kd transport syndbg (KDNET while keeping the enlightenments). QEMU cannot snapshot such a VM, so snapshot_create/restore will fail"`
+	Record       bool   `json:"record,omitempty" jsonschema:"deterministic record mode (forensic): the VM runs under TCG with an instruction counter and QEMU logs every non-deterministic input, so vm_replay can re-run exactly the same execution, with reverse debugging in gdb. Linux images booting a qfa kernel (kernel) only; no network, no snapshots; several times slower than KVM"`
+	QemuBuild    string `json:"qemu_build,omitempty" jsonschema:"build_qemu build id: run the VM on that QEMU instead of qfa's"`
+	HotplugPorts int    `json:"hotplug_ports,omitempty" jsonschema:"spare PCIe root ports for device_add (default 4, max 8; -1: none)"`
+	WaitFor      string `json:"wait_for_serial,omitempty" jsonschema:"optional regex; return only after it appears on the serial console (e.g. 'login:')"`
+	WaitSecs     int    `json:"wait_timeout_s,omitempty" jsonschema:"timeout for wait_for_serial (default 180)"`
 }
 
 type createOut struct {
@@ -642,7 +643,7 @@ func (s *Server) register() {
 					return nil, createOut{}, fmt.Errorf("wait_for_serial: %w", err)
 				}
 			}
-			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, Record: in.Record, QemuBuild: in.QemuBuild})
+			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, Record: in.Record, QemuBuild: in.QemuBuild, HotplugPorts: in.HotplugPorts})
 			if err != nil {
 				return nil, createOut{}, err
 			}

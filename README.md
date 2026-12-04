@@ -610,7 +610,8 @@ have the function tracers in the baseline.
 Probe and remove paths without a reboot: `device_add` plugs any QEMU device
 into a running VM (`edu` and `pci-testdev` test devices, `nvme`,
 `virtio-blk-pci` or `usb-storage` disks with a fresh image of `disk_mib`,
-`e1000e`...), on one of four spare PCIe root ports each VM gets;
+`e1000e`...), on one of the spare PCIe root ports each VM gets (four;
+`vm_create` `hotplug_ports` sets 1-8, or -1 for none);
 `device_del` unplugs it and waits for the guest to let go (a timeout means
 the driver's remove path is stuck, or the guest ignored the request);
 `device_list` lists them. Linux guests need `CONFIG_HOTPLUG_PCI_PCIE`

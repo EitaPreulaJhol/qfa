@@ -373,7 +373,7 @@ func TestWindows(t *testing.T) {
 		// per-driver counters.
 		call(t, "win_driver_load", obj{"vm_id": target, "build_id": wdm})
 		out = call(t, "win_verifier", obj{"vm_id": target})
-		must(t, "counters", str(out, "stats"), `"RaiseIrqls"`)
+		must(t, "counters", str(out, "stats"), `"PoolAllocationsAttempted"`)
 		must(t, "per driver", str(out, "per_driver"), `"loads":[1-9][\s\S]*"name":"qfa_hello_win.sys"`)
 		out = call(t, "win_verifier", obj{"vm_id": target, "action": "off"})
 		must(t, "off", str(out, "drivers"), `^\[\]$`)

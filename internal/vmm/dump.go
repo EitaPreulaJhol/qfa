@@ -23,6 +23,7 @@ import (
 
 	"qfa/internal/events"
 	"qfa/internal/exfat"
+	"qfa/internal/qga"
 	"qfa/internal/symcache"
 )
 
@@ -237,10 +238,23 @@ for ($i = 0; $i -lt 240; $i++) {
   Start-Sleep -Milliseconds 250
 }
 exit 1`, dumpDiskLabel)
-	mctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
-	res, err := dvm.QGA().Exec(mctx, `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
-		[]string{"-NoProfile", "-NonInteractive", "-Command", script}, nil, 4096)
+	mount := func() (*qga.ExecResult, error) {
+		mctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+		return dvm.QGA().Exec(mctx, `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
+			[]string{"-NoProfile", "-NonInteractive", "-Command", script}, nil, 4096)
+	}
+	res, err := mount()
+	// The agent stalls for a minute at a time while the host is busy with
+	// the dump: wait for it and try again rather than fall back to copying
+	// gigabytes over the file port.
+	for try, until := 0, time.Now().Add(5*time.Minute); err != nil && try < 3 && time.Now().Before(until); try++ {
+		var qerr *qga.Error
+		if errors.As(err, &qerr) || waitAgent(ctx, dvm, time.Until(until)) != nil {
+			break
+		}
+		res, err = mount()
+	}
 	if err != nil || res.ExitCode == nil || *res.ExitCode != 0 {
 		cleanup()
 		if err == nil {

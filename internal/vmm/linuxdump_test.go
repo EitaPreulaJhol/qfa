@@ -83,6 +83,12 @@ func TestVerifierQueryAndFlags(t *testing.T) {
 	if stats["AllocationsFailedDeliberately"] != 7 || stats["RaiseIrqls"] != 3 || len(drv) != 1 || drv[0]["name"] != "qfa_hello_win.sys" || drv[0]["loads"] != 2 || drv[0]["PeakNonPagedPoolUsageInBytes"] != int64(4096) {
 		t.Errorf("%v %v", stats, drv)
 	}
+	win11 := "\r\nVerifier Flags: 0x000209bf\r\n\r\n    [X] 0x00000001 Special pool.\r\n\r\n  Verifier Statistics Summary\r\n\r\n    Raise IRQLs:                                     2\r\n    Pool Allocations Attempted:                      5\r\n    Pool Allocations Failed Deliberately:            1\r\n\r\n  Driver Verification List\r\n\r\n    MODULE: qfa_hello_win.sys (load: 1 / unload: 0)\r\n\r\n      Pool Allocation Statistics: ( NonPaged / Paged )\r\n\r\n        Current Pool Allocations:  (        3 /        0 )\r\n        Peak Pool Bytes:           (       64 /       16 )\r\n        Contiguous Memory Bytes:              0\r\n"
+	stats, drv = parseVerifierQuery(win11)
+	if stats["RaiseIRQLs"] != 2 || stats["PoolAllocationsFailedDeliberately"] != 1 || len(drv) != 1 || drv[0]["name"] != "qfa_hello_win.sys" || drv[0]["loads"] != 1 ||
+		drv[0]["CurrentPoolAllocationsNonPaged"] != int64(3) || drv[0]["PeakPoolBytesPaged"] != int64(16) || drv[0]["ContiguousMemoryBytes"] != int64(0) {
+		t.Errorf("win11: %v %v", stats, drv)
+	}
 	if f, err := parseVerifierFlagList("standard, low_resources"); err != nil || f != 0x209BF {
 		t.Errorf("flags %x %v", f, err)
 	}

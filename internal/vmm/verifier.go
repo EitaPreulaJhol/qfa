@@ -225,19 +225,28 @@ type WinVerifierResult struct {
 	Flags    string           `json:"flags"`
 	Names    []string         `json:"flag_names,omitempty"`
 	Drivers  []string         `json:"drivers"`              // set up (effective from boot)
-	Stats    map[string]int64 `json:"stats,omitempty"`      // "verifier /query" counters, e.g. AllocationsFailedDeliberately
+	Stats    map[string]int64 `json:"stats,omitempty"`      // "verifier /query" counters, e.g. PoolAllocationsFailedDeliberately
 	PerDrv   []map[string]any `json:"per_driver,omitempty"` // per verified driver: loads, pool use...
 	Rebooted bool             `json:"rebooted,omitempty"`
 	Message  string           `json:"message,omitempty"`
 }
 
 var (
-	verifierStatRe = regexp.MustCompile(`(?m)^\s*([A-Za-z]+): (\d+)\s*$`)
-	verifierDrvRe  = regexp.MustCompile(`(?m)^\s*Name: (\S+), loads: (\d+), unloads: (\d+)`)
+	// Two formats: Windows 10/11 ("Raise IRQLs:   0", "MODULE: x.sys (load: 1
+	// / unload: 0)", per-driver "( nonpaged / paged )" pairs) and older
+	// ones ("RaiseIrqls: 0", "Name: x.sys, loads: 1, unloads: 0").
+	verifierStatRe = regexp.MustCompile(`(?m)^\s*([A-Za-z][A-Za-z /]*?):\s+(\d+)\s*\r?$`)
+	verifierPairRe = regexp.MustCompile(`(?m)^\s*([A-Za-z][A-Za-z ]*?):\s+\(\s*(\d+)\s*/\s*(\d+)\s*\)\s*\r?$`)
+	verifierDrvRe  = regexp.MustCompile(`(?m)^\s*(?:MODULE: (\S+) \(load: (\d+) / unload: (\d+)\)|Name: (\S+), loads: (\d+), unloads: (\d+))`)
 )
 
-// parseVerifierQuery reads "verifier /query": global counters and the
-// per-driver blocks.
+// statKey makes "Pool Allocations Failed Deliberately" a JSON-friendly key.
+func statKey(s string) string {
+	return strings.NewReplacer(" ", "", "/", "").Replace(s)
+}
+
+// parseVerifierQuery reads "verifier /query": global counters, and per
+// verified driver its loads and pool use.
 func parseVerifierQuery(out string) (map[string]int64, []map[string]any) {
 	stats := map[string]int64{}
 	var drv []map[string]any
@@ -248,19 +257,35 @@ func parseVerifierQuery(out string) (map[string]int64, []map[string]any) {
 	}
 	for _, m := range verifierStatRe.FindAllStringSubmatch(head, -1) {
 		v, _ := strconv.ParseInt(m[2], 10, 64)
-		stats[m[1]] = v
+		stats[statKey(m[1])] = v
 	}
 	for i, b := range blocks {
 		end := len(out)
 		if i+1 < len(blocks) {
 			end = blocks[i+1][0]
 		}
-		d := map[string]any{"name": strings.ToLower(out[b[2]:b[3]])}
-		d["loads"], _ = strconv.Atoi(out[b[4]:b[5]])
-		d["unloads"], _ = strconv.Atoi(out[b[6]:b[7]])
-		for _, m := range verifierStatRe.FindAllStringSubmatch(out[b[1]:end], -1) {
+		g := func(k int) string {
+			if b[2*k] < 0 {
+				return ""
+			}
+			return out[b[2*k]:b[2*k+1]]
+		}
+		name, loads, unloads := g(1), g(2), g(3)
+		if name == "" {
+			name, loads, unloads = g(4), g(5), g(6)
+		}
+		d := map[string]any{"name": strings.ToLower(name)}
+		d["loads"], _ = strconv.Atoi(loads)
+		d["unloads"], _ = strconv.Atoi(unloads)
+		body := out[b[1]:end]
+		for _, m := range verifierStatRe.FindAllStringSubmatch(body, -1) {
 			v, _ := strconv.ParseInt(m[2], 10, 64)
-			d[m[1]] = v
+			d[statKey(m[1])] = v
+		}
+		for _, m := range verifierPairRe.FindAllStringSubmatch(body, -1) {
+			np, _ := strconv.ParseInt(m[2], 10, 64)
+			pg, _ := strconv.ParseInt(m[3], 10, 64)
+			d[statKey(m[1])+"NonPaged"], d[statKey(m[1])+"Paged"] = np, pg
 		}
 		drv = append(drv, d)
 	}

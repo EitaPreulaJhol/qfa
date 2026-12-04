@@ -394,10 +394,15 @@ func (m *Manager) kdStart(ctx context.Context, tvm, dvm *VM, k *KD, kdArgs, fetc
 	}
 	execArgs := map[string]any{"path": helper, "arg": args, "capture-output": false}
 	err = dvm.QGA().Call(ctx, "guest-exec", execArgs, &started)
-	if err != nil && waitAgent(ctx, dvm, 3*time.Minute) == nil {
-		// The agent was starved (e.g. by the host flushing a fresh multi-GB
-		// dump to a slow disk) and is back. Retry once: if the first call
-		// did start the helper, the second cannot open the kd port and exits.
+	// The agent can be starved for a minute at a time while the host writes
+	// and copies a fresh multi-GB dump, more than once in a row. Retry while
+	// it comes back: if an earlier call did start the helper, a later one
+	// cannot open the kd port and exits.
+	for try, until := 0, time.Now().Add(6*time.Minute); err != nil && try < 4 && time.Now().Before(until); try++ {
+		var qerr *qga.Error
+		if errors.As(err, &qerr) || waitAgent(ctx, dvm, time.Until(until)) != nil {
+			break // the agent refused the command, or never came back
+		}
 		err = dvm.QGA().Call(ctx, "guest-exec", execArgs, &started)
 	}
 	if err != nil {
