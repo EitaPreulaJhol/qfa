@@ -221,3 +221,22 @@ func Clean(s string) string {
 	s = ansi.ReplaceAllString(s, "")
 	return strings.ReplaceAll(s, "\r", "")
 }
+
+// partialANSI matches the start of an escape sequence that has not ended.
+var partialANSI = regexp.MustCompile(`^\x1b(?:\[[0-?]*[ -/]*|[()])?$`)
+
+// Cleaner cleans a stream read in chunks: an escape sequence split between
+// two chunks is held back until its end arrives, instead of leaking out as
+// text. The zero value is ready to use.
+type Cleaner struct{ pending string }
+
+// Clean returns chunk cleaned, without a trailing unfinished escape sequence,
+// which it keeps for the next call.
+func (c *Cleaner) Clean(chunk string) string {
+	s := c.pending + chunk
+	c.pending = ""
+	if i := strings.LastIndexByte(s, 0x1b); i >= 0 && len(s)-i <= 32 && partialANSI.MatchString(s[i:]) {
+		s, c.pending = s[:i], s[i:]
+	}
+	return Clean(s)
+}

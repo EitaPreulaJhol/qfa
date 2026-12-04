@@ -67,6 +67,9 @@ In detail:
   click, or send Ctrl+Alt+Del. VMs created before this feature show a
   screenshot every 3 s. Record/replay VMs have no display.
 - **Serial console:** streamed live, with a line input and Ctrl-C.
+- **Stopped VMs:** a VM whose container is not running shows as *stopped*:
+  its page says so, and the display, serial console and VM actions are off
+  (Destroy stays). They come back on their own when the VM runs again.
 - **Events:** crashes, oopses, lifecycle and debugger events, as they happen.
 - **Actions:** pause, resume, reset, screenshot, and destroy (after
   confirmation).

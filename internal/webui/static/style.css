@@ -355,7 +355,9 @@ input, select, button { font-family: var(--dl-font-sans); font-size: var(--dl-fo
   color: var(--dl-grid-text);
 }
 .hpsm-toolbar__action:focus-visible { outline: 1px dotted var(--dl-grid-text); outline-offset: -3px; }
-.hpsm-toolbar__action:disabled { opacity: 0.45; cursor: default; }
+.hpsm-toolbar__action:disabled, .hpsm-toolbar__action[aria-disabled="true"] { opacity: 0.45; cursor: default; }
+.hpsm-toolbar__action[aria-disabled="true"]:hover { border-color: transparent; background: transparent; }
+.dl-notice { margin-bottom: 0.5rem; }
 .hpsm-toolbar__action img { display: block; }
 .hpsm-toolbar__info { margin-inline-start: auto; padding-inline: 0.5rem; color: var(--dl-text-muted); white-space: nowrap; }
 .hpsm-toolbar__divider { inline-size: 1px; block-size: 1rem; margin-inline: 0.25rem; background: var(--dl-grid-head-border); }

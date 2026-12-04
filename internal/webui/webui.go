@@ -488,10 +488,11 @@ func (u *ui) serialStream(w http.ResponseWriter, r *http.Request) {
 	if c, err := strconv.ParseInt(r.URL.Query().Get("cursor"), 10, 64); err == nil {
 		cursor = c
 	}
+	var clean serial.Cleaner // escapes split across reads stay out of the text
 	for {
 		data, next, _, more := con.Read(cursor, 64<<10)
 		if cursor < 0 || len(data) > 0 {
-			if send("output", map[string]any{"text": serial.Clean(string(data)), "cursor": next}) != nil {
+			if send("output", map[string]any{"text": clean.Clean(string(data)), "cursor": next}) != nil {
 				return
 			}
 		}

@@ -49,14 +49,16 @@ async function api(path, opts = {}) {
 
 const TONES = {
   running: 'green', ok: 'green', succeeded: 'green',
-  paused: 'orange', inmigrate: 'orange', prelaunch: 'orange', suspended: 'orange', restarting: 'orange',
+  stopped: 'gray', paused: 'orange', inmigrate: 'orange', prelaunch: 'orange', suspended: 'orange', restarting: 'orange',
   'guest-panicked': 'red', 'internal-error': 'red', shutdown: 'red', exited: 'red', dead: 'red', failed: 'red', error: 'red', crash: 'red',
 };
 const status = (text, tone = TONES[text] ?? 'gray') => el('span', { class: `hpsm-status hpsm-status--${tone}` },
   el('span', { class: 'hpsm-status__bullet', 'aria-hidden': 'true' }), el('span', { text }));
 const bullet = (tone) => el('span', { class: `hpsm-status hpsm-status--${tone}` }, el('span', { class: 'hpsm-status__bullet', 'aria-hidden': 'true' }));
 
-const vmState = (v) => v.qemu_state || v.container_state || 'unknown';
+// A VM whose container is not running is "stopped", whatever QEMU last said.
+const vmStopped = (v) => Boolean(v.container_state) && !['running', 'restarting'].includes(v.container_state);
+const vmState = (v) => (vmStopped(v) ? 'stopped' : v.qemu_state || v.container_state || 'unknown');
 const vmFlags = (v) => [v.rr, v.fork_of && 'fork', v.debugging && 'gdb', v.kd && 'kd'].filter(Boolean).map((f) => el('span', { class: 'dl-flag', text: f }));
 
 // ------------------------------------------------------------------ building blocks
@@ -512,8 +514,11 @@ function vmPage(box, id) {
     });
   }
 
-  // summary line
+  // summary line, and the notice shown while the VM is stopped
   const summary = el('div', { class: 'dl-summary' });
+  const noticeText = el('span', { class: 'hpsm-msg__text' });
+  const notice = el('div', { class: 'hpsm-msg hpsm-msg--warning dl-notice', role: 'status', hidden: true },
+    el('span', { class: 'hpsm-msg__icon', 'aria-hidden': 'true', text: '!' }), noticeText);
 
   // display
   const disp = section('Display', { flush: true });
@@ -532,7 +537,8 @@ function vmPage(box, id) {
   const pre = el('pre', { class: 'dl-serial', tabIndex: 0, 'aria-label': 'Serial console output' });
   const input = el('input', { class: 'dl-field', name: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: 'Type a line; Enter sends it', 'aria-label': 'Serial input' });
   const ctrlc = el('button', { type: 'button', class: 'dl-btn' }, 'Ctrl-C');
-  const form = el('form', { class: 'dl-serial-input' }, input, el('button', { class: 'dl-btn dl-btn--primary' }, 'Send'), ctrlc);
+  const sendBtn = el('button', { class: 'dl-btn dl-btn--primary' }, 'Send');
+  const form = el('form', { class: 'dl-serial-input' }, input, sendBtn, ctrlc);
   ser.body.append(pre, form);
 
   const evs = section('Events', { flush: true });
@@ -543,7 +549,7 @@ function vmPage(box, id) {
   const ag = callGrid('Tool calls on this VM', false);
   act.body.append(ag.wrap, ag.foot);
 
-  box.append(head.root, toolbar, summary, disp.root, el('div', { class: 'dl-columns' }, ser.root, evs.root), act.root);
+  box.append(head.root, toolbar, summary, notice, disp.root, el('div', { class: 'dl-columns' }, ser.root, evs.root), act.root);
 
   const update = (o) => {
     const v = o ? o.vms.find((x) => x.id === id) : v0;
@@ -554,11 +560,13 @@ function vmPage(box, id) {
     const st = vmState(v);
     pause.disabled = st !== 'running';
     resume.disabled = st !== 'paused' && st !== 'guest-panicked';
+    reset.disabled = st === 'stopped';
+    setLive(v);
     info.textContent = o ? `Updated ${fmtTime(o.time)}` : '';
     const s = v.stats;
     const item = (label, value) => el('span', {}, el('span', { class: 'dl-summary__label', text: `${label}: ` }), value);
     summary.replaceChildren(
-      item('Status', status(st)),
+      item('Status', st === 'stopped' ? status(`stopped (container ${v.container_state})`, 'gray') : status(st)),
       item('vCPU', String(v.cpus)),
       item('RAM', v.ram),
       item('CPU', s ? `${s.cpu_percent.toFixed(0)}%` : '—'),
@@ -567,23 +575,55 @@ function vmPage(box, id) {
       ...(v.rr || v.fork_of || v.debugging || v.kd ? [item('Flags', vmFlags(v))] : []),
     );
   };
-  update(state.overview);
-
-  if (v0) cleanups.push(openDisplay(v0, { screen, dstate, dmsg, viewOnly, cad }));
-
   // serial console
   const MAX = 200_000;
-  const es = new EventSource(`${base}/serial`);
-  es.addEventListener('output', (ev) => {
-    const { text } = JSON.parse(ev.data);
-    if (!text) return;
-    const stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 8;
-    pre.append(text);
-    if (pre.textContent.length > MAX) pre.textContent = pre.textContent.slice(-MAX * 0.8);
-    if (stick) pre.scrollTop = pre.scrollHeight;
-  });
-  es.addEventListener('closed', () => pre.append('\n[serial connection closed]\n'));
-  cleanups.push(() => es.close());
+  const openSerial = () => {
+    pre.textContent = '';
+    const es = new EventSource(`${base}/serial`);
+    es.addEventListener('output', (ev) => {
+      const { text } = JSON.parse(ev.data);
+      if (!text) return;
+      const stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 8;
+      pre.append(text);
+      if (pre.textContent.length > MAX) pre.textContent = pre.textContent.slice(-MAX * 0.8);
+      if (stick) pre.scrollTop = pre.scrollHeight;
+    });
+    es.addEventListener('closed', () => pre.append('\n[serial connection closed]\n'));
+    return () => es.close();
+  };
+
+  // Display and serial console run only while the VM's container runs; a
+  // stopped VM gets a notice instead, and they come back when it runs again.
+  let stopLive = null;
+  let shown = null; // 'live' | 'stopped'
+  const setLive = (v) => {
+    const stopped = vmStopped(v);
+    if (stopped && shown !== 'stopped') {
+      stopLive?.();
+      stopLive = null;
+      shown = 'stopped';
+      noticeText.textContent = `VM stopped: its container is ${v.container_state}. The display and the serial console are off until it runs again; Destroy removes it.`;
+      notice.hidden = false;
+      dstate.textContent = 'VM stopped';
+      dstate.className = 'dl-sandbox-console__state dl-sandbox-console__state--closed';
+      dmsg.textContent = '';
+      screen.replaceChildren(el('p', { text: 'VM stopped' }));
+      pre.textContent = '[VM stopped: the serial console is off]';
+      for (const c of [viewOnly, cad, input, sendBtn, ctrlc]) c.disabled = true;
+      shot.removeAttribute('href');
+      shot.setAttribute('aria-disabled', 'true');
+    } else if (!stopped && shown !== 'live') {
+      shown = 'live';
+      notice.hidden = true;
+      for (const c of [viewOnly, cad, input, sendBtn, ctrlc]) c.disabled = false;
+      shot.href = `${base}/screen`;
+      shot.removeAttribute('aria-disabled');
+      const stops = [openDisplay(v, { screen, dstate, dmsg, viewOnly, cad }), openSerial()];
+      stopLive = () => stops.forEach((f) => f());
+    }
+  };
+  cleanups.push(() => stopLive?.());
+  update(state.overview);
   const send = (text) => api(`${base}/serial`, { method: 'POST', body: { text } }).catch((e) => message('error', `Serial: ${e.message}`));
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();
@@ -624,6 +664,7 @@ function vmPage(box, id) {
 // a screenshot refreshed every few seconds.
 function openDisplay(v, { screen, dstate, dmsg, viewOnly, cad }) {
   let stopped = false;
+  const listeners = new AbortController();
   const setState = (text, cls) => {
     dstate.textContent = text;
     dstate.className = `dl-sandbox-console__state${cls ? ` dl-sandbox-console__state--${cls}` : ''}`;
@@ -678,6 +719,7 @@ function openDisplay(v, { screen, dstate, dmsg, viewOnly, cad }) {
         dmsg.textContent = viewOnly.checked ? 'Live display (noVNC). Untick "View only" to type and click.' : '';
       });
       rfb.addEventListener('disconnect', (e) => {
+        rfb = null; // already disconnected: cleanup must not disconnect it again
         if (stopped) return;
         setState(e.detail.clean ? 'Disconnected' : 'Connection lost', e.detail.clean ? 'closed' : 'error');
         dmsg.textContent = 'Reconnecting in 3 s…';
@@ -691,10 +733,10 @@ function openDisplay(v, { screen, dstate, dmsg, viewOnly, cad }) {
   viewOnly.addEventListener('change', () => {
     if (rfb) rfb.viewOnly = viewOnly.checked;
     dmsg.textContent = viewOnly.checked ? 'Live display (noVNC). Untick "View only" to type and click.' : '';
-  });
-  cad.addEventListener('click', () => rfb?.sendCtrlAltDel());
+  }, { signal: listeners.signal });
+  cad.addEventListener('click', () => rfb?.sendCtrlAltDel(), { signal: listeners.signal });
   connect();
-  return () => { stopped = true; rfb?.disconnect(); };
+  return () => { stopped = true; listeners.abort(); rfb?.disconnect(); };
 }
 
 // A destructive confirmation: Cancel has the focus; Esc closes without a

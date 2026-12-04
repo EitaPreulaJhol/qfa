@@ -133,3 +133,19 @@ func TestClean(t *testing.T) {
 		}
 	}
 }
+
+func TestCleanerSplitEscape(t *testing.T) {
+	var c Cleaner
+	var got string
+	for _, chunk := range []string{"root# \x1b", "[?2004l\r\nok\x1b[?20", "04hroot# ", "\x1b[0m", "done"} {
+		got += c.Clean(chunk)
+	}
+	if want := "root# \nokroot# done"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	// A lone ESC followed by text is not held forever.
+	c = Cleaner{}
+	if got := c.Clean("\x1b") + c.Clean("x"); got != "\x1bx" {
+		t.Errorf("lone ESC: %q", got)
+	}
+}
