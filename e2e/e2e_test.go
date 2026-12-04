@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -361,6 +362,23 @@ func TestWindows(t *testing.T) {
 		must(t, "volatility modules", str(vol, "outputs"), `(?i)qfa_hello_win\.sys`)
 	})
 
+	t.Run("verifier_tool", func(t *testing.T) {
+		// The driver is installed by the wdm_crash scenario.
+		out := call(t, "win_verifier", obj{"vm_id": target, "action": "set", "drivers": []string{"qfa_hello_win.sys"}, "flags": "standard,low_resources"})
+		must(t, "rebooted", str(out, "rebooted"), "true")
+		must(t, "flags", str(out, "flag_names"), `"low_resources"`)
+		must(t, "standard flags", str(out, "flag_names"), `"special_pool"`)
+		must(t, "driver", str(out, "drivers"), `"qfa_hello_win.sys"`)
+		// Loaded under Verifier (no Boom: a clean load), it shows in the
+		// per-driver counters.
+		call(t, "win_driver_load", obj{"vm_id": target, "build_id": wdm})
+		out = call(t, "win_verifier", obj{"vm_id": target})
+		must(t, "counters", str(out, "stats"), `"RaiseIrqls"`)
+		must(t, "per driver", str(out, "per_driver"), `"loads":[1-9][\s\S]*"name":"qfa_hello_win.sys"`)
+		out = call(t, "win_verifier", obj{"vm_id": target, "action": "off"})
+		must(t, "off", str(out, "drivers"), `^\[\]$`)
+	})
+
 	t.Run("verifier", func(t *testing.T) {
 		seq := lastSeq(t, target)
 		callE(t, "win_driver_load", obj{"vm_id": target, "build_id": wdm, "params": obj{"Boom": 2}, "verifier": "standard"}, true)
@@ -620,4 +638,119 @@ func TestQemuBuild(t *testing.T) {
 	props := str(call(t, "qmp_command", obj{"vm_id": vm, "command": "device-list-properties", "arguments": obj{"typename": "intel-iommu"}}))
 	must(t, "qfa's patch is in", props, `"name":"dma-opt-in"`)
 	must(t, "guest runs", shell(t, vm, "echo on-qfa-qemu"), "on-qfa-qemu")
+}
+
+// TestFaults traces the example module and drives its error path with
+// fault injection: failing its second allocation frees a buffer twice,
+// which KASAN reports. Needs a kernel built with preset faults
+// (QFA_E2E_FAULTS_KERNEL).
+func TestFaults(t *testing.T) {
+	kernel := os.Getenv("QFA_E2E_FAULTS_KERNEL")
+	if kernel == "" || !hasImage(t, "debian12-dbg") {
+		t.Skip("set QFA_E2E_FAULTS_KERNEL (a build_linux_kernel preset faults build)")
+	}
+	mod := build(t, "build_linux_module", obj{"src": ws(t, "linux/qfa_hello"), "kernel_build": kernel})
+	vm := createVM(t, obj{"image": "debian12-dbg", "kernel": kernel, "name": "e2e-faults", "wait_for_serial": ":~# $"})
+	call(t, "guest_file_push", obj{"vm_id": vm, "build_id": mod, "file": "qfa_hello.ko", "dest": "/root/qfa_hello.ko"})
+	shell(t, vm, "insmod /root/qfa_hello.ko")
+	const trigger = "echo 1 > /sys/module/qfa_hello/parameters/alloc_test"
+
+	t.Run("trace", func(t *testing.T) {
+		out := call(t, "trace_run", obj{"vm_id": vm, "shell": trigger, "module": "qfa_hello"})
+		must(t, "graph of the module's functions", str(out, "summary"), `"name":"qfa_alloc_test"`)
+		out = call(t, "trace_run", obj{"vm_id": vm, "shell": trigger, "events": []string{"kmem:kmalloc"},
+			"probes": []string{"p:alloc_test qfa_alloc_test"}})
+		must(t, "tracepoint", str(out, "summary"), `"name":"kmalloc"`)
+		must(t, "kprobe", str(out, "summary"), `"count":1,"name":"alloc_test"`)
+	})
+
+	t.Run("scoped", func(t *testing.T) {
+		// Fail the module's first allocation: the clean error path.
+		out := call(t, "fault_inject", obj{"vm_id": vm, "kind": "slab", "module": "qfa_hello", "times": 1, "shell": trigger})
+		must(t, "injected once", str(out, "injected"), `^1$`)
+		must(t, "the write failed", str(out, "exec", "stderr"), `(?i)cannot allocate memory|I/O error`)
+		if c := str(out, "crashes"); c != "" && c != "null" {
+			t.Errorf("no crash expected on the clean path: %s", c)
+		}
+	})
+
+	t.Run("sweep", func(t *testing.T) {
+		seq := lastSeq(t, vm)
+		out := call(t, "fault_inject", obj{"vm_id": vm, "kind": "slab", "sweep": 50, "shell": trigger})
+		t.Logf("sweep: %s; %s", str(out, "message"), str(out, "sweep"))
+		must(t, "the sweep found the bug", str(out, "message"), `made the kernel report a bug`)
+		waitCrash(t, vm, seq, 30, "kasan")
+		rep := call(t, "crash_report", obj{"vm_id": vm, "module_builds": []string{mod}})
+		must(t, "double free in the error path", str(rep, "signature"), `^KASAN: double-free in qfa_alloc_test \[qfa_hello\]$`)
+		must(t, "culprit line", str(rep, "culprit", "location"), `qfa_hello\.c:55$`)
+	})
+}
+
+// TestDebugTools covers device hot-plug, packet capture, memory diffs and
+// the session timeline on one VM (with network). QFA_E2E_KERNEL boots
+// qfa's kernel (for mem_diff's symbols); its devices need the kernel's
+// pciehp, so hot-plug runs on a second VM with the image's own kernel.
+func TestDebugTools(t *testing.T) {
+	kernel := os.Getenv("QFA_E2E_KERNEL")
+	if kernel == "" || !hasImage(t, "debian12-dbg") {
+		t.Skip("set QFA_E2E_KERNEL")
+	}
+	vm := createVM(t, obj{"image": "debian12-dbg", "kernel": kernel, "name": "e2e-tools", "network": "nat", "wait_for_serial": ":~# $"})
+
+	t.Run("net_capture", func(t *testing.T) {
+		out := call(t, "net_capture", obj{"vm_id": vm, "shell": "ping -c 2 -W 2 $(ip route | awk '/^default/{print $3}')", "list": 20})
+		must(t, "pcap", str(out, "pcap_file"), `capture-.*\.pcap$`)
+		must(t, "echo requests", str(out, "summary", "packets_list"), `icmp 98 \S+ \\u003e \S+ echo request`)
+		must(t, "echo replies", str(out, "summary", "packets_list"), `echo reply`)
+		out = call(t, "net_capture", obj{"vm_id": vm, "action": "start"})
+		must(t, "started", str(out, "state"), "^capturing$")
+		shell(t, vm, "getent hosts qfa.invalid || true")
+		out = call(t, "net_capture", obj{"vm_id": vm, "action": "stop"})
+		must(t, "dns", str(out, "summary", "protocols"), `"dns":`)
+	})
+
+	t.Run("mem_diff", func(t *testing.T) {
+		out := call(t, "mem_diff", obj{"vm_id": vm, "regions": []obj{{"addr": "jiffies", "len": 8}, {"addr": "init_task", "len": 64}}, "shell": "sleep 1"})
+		must(t, "jiffies changed", str(out, "regions"), `"label":"jiffies","len":8,"qwords":\[\{`)
+		must(t, "init_task's head did not", str(out, "regions"), `"changed_bytes":0,"label":"init_task"`)
+		call(t, "snapshot_create", obj{"vm_id": vm, "name": "md"})
+		out = call(t, "mem_diff", obj{"vm_id": vm, "regions": []obj{{"addr": "jiffies", "len": 8}}, "from": "md"})
+		must(t, "snapshot to now", str(out, "regions"), `"changed_bytes":[1-8]`)
+		must(t, "back", str(out, "notes"), `back in the state`)
+		must(t, "temporary snapshot gone", str(call(t, "snapshot_list", obj{"vm_id": vm}), "snapshots"), `^\[\{[^]]*"name":"md"[^]]*\}\]$`)
+	})
+
+	t.Run("devices", func(t *testing.T) {
+		dvm := createVM(t, obj{"image": "debian12-dbg", "name": "e2e-devices", "wait_for_serial": "login: $"})
+		call(t, "device_add", obj{"vm_id": dvm, "driver": "edu", "name": "edu"})
+		out := call(t, "device_add", obj{"vm_id": dvm, "driver": "nvme", "name": "disk", "props": obj{"serial": "qfa-e2e"}, "disk_mib": 32})
+		disk := str(out, "disk")
+		must(t, "devices", str(call(t, "device_list", obj{"vm_id": dvm}), "devices"), `qfa_dev_disk[\s\S]*qfa_dev_edu`)
+		var seen string
+		for i := 0; i < 20; i++ {
+			if seen = shell(t, dvm, "lspci -n; lsblk -dn -o SIZE,SERIAL"); regexp.MustCompile(`1234:11e8[\s\S]*32M qfa-e2e`).MatchString(seen) {
+				break
+			}
+			time.Sleep(time.Second)
+		}
+		must(t, "the guest sees them", seen, `1234:11e8[\s\S]*32M qfa-e2e`)
+		must(t, "unplugged", str(call(t, "device_del", obj{"vm_id": dvm, "name": "disk"}), "message"), `removed, its disk deleted`)
+		call(t, "device_del", obj{"vm_id": dvm, "name": "edu"})
+		must(t, "none left", str(call(t, "device_list", obj{"vm_id": dvm}), "devices"), `^\[\]$`)
+		if _, err := os.Stat(disk); err == nil {
+			t.Errorf("disk %s left behind", disk)
+		}
+		out = call(t, "session_timeline", obj{"vm_id": dvm})
+		md := str(out, "markdown")
+		must(t, "timeline", md, "`device_add`[\\s\\S]*`device_added`[\\s\\S]*`device_del`[\\s\\S]*`device_deleted`")
+		must(t, "the vm_create that made it", md, "`vm_create`")
+	})
+
+	t.Run("timeline_html", func(t *testing.T) {
+		out := call(t, "session_timeline", obj{"vm_id": vm, "format": "html"})
+		must(t, "file", str(out, "file"), `timeline\.html$`)
+		if n, _ := strconv.Atoi(str(out, "calls")); n < 5 {
+			t.Errorf("calls %d", n)
+		}
+	})
 }

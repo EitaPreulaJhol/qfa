@@ -184,3 +184,15 @@ func TestTraceValidation(t *testing.T) {
 		t.Errorf("filters")
 	}
 }
+
+func TestDiffBytes(t *testing.T) {
+	a := make([]byte, 64)
+	b := make([]byte, 64)
+	copy(b, a)
+	b[3], b[5] = 1, 2 // one run (gap < 8)
+	b[40] = 9         // another
+	n, runs, qw := diffBytes(0x1000, a, b)
+	if n != 3 || len(runs) != 2 || runs[0].Offset != 3 || runs[0].Len != 3 || runs[1].Addr != "0x1028" || len(qw) != 2 || qw[0].New != "0x0000020001000000" {
+		t.Errorf("%d %+v %+v", n, runs, qw)
+	}
+}

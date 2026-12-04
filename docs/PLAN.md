@@ -127,6 +127,8 @@ Princípio: **toda saída tem limite de tokens** (`max_bytes`, paginação com `
 | `vm_reset` | `vm_id`, `wait_for_serial?`, `wait_for_agent?` | Botão de reset (QMP `system_reset`); retoma uma VM pausada |
 | `vm_reboot` | `vm_id`, `timeout_s?`, `wait_for_serial?`, `wait_for_agent?` | Reboot ordenado via guest agent; espera o reset no QEMU |
 | `vm_status` | `vm_id` | Estado do QEMU, uptime, último evento |
+| `device_add` / `device_del` / `device_list` | `vm_id`, `driver`, `props?`, `disk_mib?` | Hot-plug PCIe nas root ports de reserva; `device_del` espera o guest liberar |
+| `session_timeline` | `vm_id`, `format?` | Chamadas e eventos da VM em ordem (Markdown, HTML, JSON) |
 | `vm_list_images` | — | Catálogo de imagens douradas |
 
 ### Estado
@@ -470,6 +472,15 @@ Validado de ponta a ponta via MCP:
   - o `server.sh` do qemux sobrescreve `WSS_SOCKET`, então o qfa desliga o display do qemux (`DISPLAY=disabled`, a VGA fica) e põe o próprio `-vnc unix:…/vnc.sock,websocket=unix:…/vnc-ws.sock` no diretório `run`;
   - o WebSocket do VNC do QEMU fala RFB em frames binários, e o noVNC conecta direto: o servidor só faz proxy do upgrade (`httputil.ReverseProxy` com dial no socket unix);
   - proteção: só aceita `Host` loopback ou listado em `QFA_UI_HOSTS` (contra DNS rebinding), exige Origin igual em ações e upgrades, e aceita o token por cookie HttpOnly/SameSite=Strict.
+- **Injeção de falhas (`fault_inject`, preset `faults`):** debugfs `failslab`/`fail_page_alloc`/`fail_usercopy`/`fail_function`, escopo por `task-filter` + `make-it-fail`, módulo pelo filtro de stack trace. Lições:
+  - `probability` é sempre a última escrita, depois dos filtros. Antes disso, toda alocação do sistema podia falhar, inclusive as escritas do próprio script (uma VM ficou com o journald falhando); um `trap EXIT` desliga a injeção em qualquer saída;
+  - desde o 6.11 o slab e o page allocator só consultam a injeção com `probability > 0` (static key): o `fail-nth` sozinho não injeta nada. O sweep usa `task-filter Y` + `probability 100` (nenhuma tarefa marcada, então nada mais falha);
+  - falhas de alocações `__GFP_NOWARN` não aparecem no dmesg. O sweep lê o `fail-nth` de volta na mesma tarefa (0 = injetado);
+  - o `dash` não faz aritmética com endereços acima de 2^63 (`Illegal number: 0xffffffffa0000000`): o fim do módulo é somado nos 32 bits de baixo.
+- **ftrace (`trace_run`):** com `funcgraph-proc` as colunas mudam; o resumo em awk pega a duração e a função nos dois últimos campos separados por `|`, e tira o sufixo `[módulo]`.
+- **Hot-plug (`device_add`):** 4 `pcie-root-port` no slot 0x1c de toda VM nova; o guest Linux precisa de `CONFIG_HOTPLUG_PCI_PCIE` (o defconfig + kvm_guest.config não tem; entrou no baseline). Discos ganham um qcow2 próprio via `blockdev-add`; `DEVICE_DELETED` vira evento e o `device_del` espera por ele.
+- **`mem_diff` e `net_capture`:** leitura via `memsave`/`pmemsave`; entre snapshots, o estado atual vai para um snapshot temporário e volta no fim. A captura é um `filter-dump` no netdev (`object-add`/`object-del`), com decodificador pcap próprio (`internal/pcap`).
+- **Linha do tempo (`session_timeline`, botão Timeline na UI):** chamadas do audit log (por `vm_id`, mais o `vm_create` pelo nome e horário) + eventos da VM, em Markdown, HTML autocontido (CSP sem scripts) ou JSON.
 
 ---
 

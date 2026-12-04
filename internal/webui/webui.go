@@ -21,6 +21,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,6 +33,7 @@ import (
 	"qfa/internal/build"
 	"qfa/internal/dockerapi"
 	"qfa/internal/serial"
+	"qfa/internal/timeline"
 	"qfa/internal/unixsock"
 	"qfa/internal/vmm"
 )
@@ -76,6 +78,7 @@ func Handler(cfg Config) http.Handler {
 	mux.HandleFunc("GET /ui/api/vms/{id}/serial", u.serialStream)
 	mux.HandleFunc("POST /ui/api/vms/{id}/serial", u.serialSend)
 	mux.HandleFunc("GET /ui/api/vms/{id}/events", u.eventStream)
+	mux.HandleFunc("GET /ui/api/vms/{id}/timeline", u.timeline)
 	mux.HandleFunc("POST /ui/api/vms/{id}/action", u.action)
 	mux.HandleFunc("GET /ui/api/leftovers", u.leftovers)
 	mux.HandleFunc("POST /ui/api/leftovers/{kind}/{id}/remove", u.removeLeftover)
@@ -458,6 +461,39 @@ func (u *ui) activityStream(w http.ResponseWriter, r *http.Request) {
 			}
 			w.(http.Flusher).Flush()
 		}
+	}
+}
+
+// timeline exports the VM's session (tool calls and events) as a
+// download: ?format=html (default), md or json.
+func (u *ui) timeline(w http.ResponseWriter, r *http.Request) {
+	vm := u.getVM(w, r)
+	if vm == nil {
+		return
+	}
+	tl, err := timeline.Build(filepath.Join(u.cfg.Root, "audit.jsonl"), vm.Meta, vm.Events.Since(0, nil))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	name := "qfa-timeline-" + vm.ID
+	switch r.URL.Query().Get("format") {
+	case "", "html":
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		// The page is self-contained and has no scripts.
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+		w.Header().Set("Content-Disposition", `inline; filename="`+name+`.html"`)
+		tl.HTML(w)
+	case "md":
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+name+`.md"`)
+		tl.Markdown(w)
+	case "json":
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+name+`.json"`)
+		_ = json.NewEncoder(w).Encode(tl)
+	default:
+		http.Error(w, "format must be html, md or json", http.StatusBadRequest)
 	}
 }
 

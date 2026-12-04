@@ -61,6 +61,11 @@ func (m *Manager) Fork(ctx context.Context, id string, o ForkOptions) (*ForkResu
 	if src.HvSyndbg {
 		return nil, errors.New("VMs with hv_syndbg cannot be migrated, so they cannot be forked")
 	}
+	if devs, err := m.Devices(ctx, src.ID); err == nil && len(devs) > 0 {
+		// The clones start from the command line, which lacks them, and
+		// QEMU refuses device state for devices it does not have.
+		return nil, fmt.Errorf("VM has %d hot-added device(s) (device_list); device_del them first", len(devs))
+	}
 	if src.kdSession() != nil {
 		return nil, errors.New("kd is attached; kd_detach first")
 	}
@@ -180,7 +185,7 @@ func (m *Manager) Fork(ctx context.Context, id string, o ForkOptions) (*ForkResu
 		}
 		vm, err := m.Create(ctx, CreateOptions{
 			Image: src.Image, Name: name, RAM: src.RAM, CPUs: src.CPUs, Network: src.Network,
-			DiskGiB: src.DiskGiB, Kernel: src.Kernel, NoHyperV: src.NoHyperV, QemuBuild: src.QemuBuild,
+			DiskGiB: src.DiskGiB, Kernel: src.Kernel, NoHyperV: src.NoHyperV, QemuBuild: src.QemuBuild, HotplugPorts: portsOf(src.Meta),
 			kernelCmdline: src.KernelAppend,
 			fork:          &forkSpec{of: src.ID, layers: chain, top: "/storage/" + topName, state: state, macOf: src.macID()},
 		})

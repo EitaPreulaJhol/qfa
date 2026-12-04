@@ -319,6 +319,7 @@ func (m *Manager) WinVerifier(ctx context.Context, id string, o WinVerifierOptio
 		return nil, err
 	}
 	var args [][]string
+	var want uint32
 	switch o.Action {
 	case "", "query":
 		if len(res.Drivers) == 0 {
@@ -333,7 +334,7 @@ func (m *Manager) WinVerifier(ctx context.Context, id string, o WinVerifierOptio
 		if err != nil {
 			return nil, err
 		}
-		args = append(args, append([]string{"/flags", fmt.Sprintf("0x%x", flags), "/driver"}, o.Drivers...))
+		want = flags
 		if flags&(0x4|0x40000) != 0 {
 			p := o.FaultProbability
 			if p <= 0 {
@@ -345,8 +346,12 @@ func (m *Manager) WinVerifier(ctx context.Context, id string, o WinVerifierOptio
 			}
 			// probability, pool tags, applications (all), delay in
 			// minutes after boot before failures start.
+			// /faults sets the flags to low resources alone: it goes
+			// first, and /flags then sets them all (the fault settings
+			// stay).
 			args = append(args, []string{"/faults", strconv.Itoa(min(p, 10000)), tags, `""`, "0"})
 		}
+		args = append(args, append([]string{"/flags", fmt.Sprintf("0x%x", flags), "/driver"}, o.Drivers...))
 	case "off":
 		var keep []string
 		for _, d := range res.Drivers {
@@ -392,5 +397,8 @@ func (m *Manager) WinVerifier(ctx context.Context, id string, o WinVerifierOptio
 		return nil, err
 	}
 	res.Message = fmt.Sprintf("settings applied; rebooted in %s", time.Since(start).Round(time.Second))
+	if got, _ := strconv.ParseUint(strings.TrimPrefix(res.Flags, "0x"), 16, 32); want != 0 && uint32(got) != want {
+		res.Message += fmt.Sprintf("; but Windows reports flags %s, not the 0x%x asked for", res.Flags, want)
+	}
 	return res, nil
 }

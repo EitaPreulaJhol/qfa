@@ -171,7 +171,9 @@ echo "QFA_LINES $(wc -l < /tmp/qfa-trace.txt)"
 echo "QFA_LOST $(cat $T/per_cpu/cpu*/stats 2>/dev/null | awk '/^overrun:/{s+=$2} END{print s+0}')"
 echo QFA_SUMMARY
 if [ "$(cat $T/current_tracer)" = function_graph ]; then
-  awk -F'|' 'NF>=2 { d=$1; sub(/.*\)/,"",d); u=(d ~ /us/); gsub(/[^0-9.]/,"",d); f=$2;
+  # Columns are separated by '|' (CPU, with funcgraph-proc the task, the
+  # duration, the function); the last two are the duration and the call.
+  awk -F'|' 'NF>=2 { d=$(NF-1); sub(/.*\)/,"",d); u=(d ~ /us/); gsub(/[^0-9.]/,"",d); f=$NF; sub(/ \[[A-Za-z0-9_]+\]/,"",f);
     if (f ~ /\/\*/) { sub(/.*\/\* */,"",f); sub(/ *\*\/.*/,"",f) } else if (f ~ /\(\);/) { gsub(/[ (){};]/,"",f) } else next;
     if (u && d != "") { t[f]+=d; c[f]++ } } END { for (f in t) printf "%%s %%d %%.3f\n", f, c[f], t[f] }' /tmp/qfa-trace.txt | sort -k3 -rn | head -60
 else

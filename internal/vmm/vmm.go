@@ -85,6 +85,7 @@ type Meta struct {
 	Kernel        string `json:"kernel_build,omitempty"`
 	KernelAppend  string `json:"kernel_append,omitempty"`
 	QemuBuild     string `json:"qemu_build,omitempty"`
+	HotplugPorts  int    `json:"hotplug_ports,omitempty"`
 	NoHyperV      bool   `json:"no_hyperv,omitempty"`
 	HvSyndbg      bool   `json:"hv_syndbg,omitempty"`
 	ForkOf        string `json:"fork_of,omitempty"`
@@ -238,6 +239,9 @@ type CreateOptions struct {
 	// QemuBuild runs the VM on a QEMU built by build_qemu instead of the
 	// container image's.
 	QemuBuild string
+	// HotplugPorts is the number of spare PCIe root ports for device_add:
+	// 0 = the default (4), -1 = none (clones of VMs made before them).
+	HotplugPorts int
 
 	kernelCmdline string      // full kernel command line (clones repeat their source's)
 	fork          *forkSpec   // set by Fork
@@ -394,6 +398,21 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	if o.Network == "none" {
 		env["NETWORK"] = "N"
 	}
+	if o.HotplugPorts == 0 {
+		o.HotplugPorts = 4
+	}
+	if o.HotplugPorts > 0 {
+		// Spare PCIe root ports (the q35 root bus has no hotplug) in slot
+		// 0x1c, which qemux's devices and QEMU's automatic addresses
+		// leave free.
+		for i := 0; i < min(o.HotplugPorts, 8); i++ {
+			mf := ""
+			if i == 0 {
+				mf = ",multifunction=on"
+			}
+			env["ARGUMENTS"] += fmt.Sprintf(" -device pcie-root-port,id=%s%d,bus=pcie.0,addr=0x1c.%d,chassis=%d,slot=%d%s", hotplugPortPrefix, i, i, 0x60+i, i, mf)
+		}
+	}
 	var appendLine string
 	if o.Kernel != "" {
 		if appendLine, err = m.writeKernelConfig(dir, img, o); err != nil {
@@ -485,7 +504,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		Meta: Meta{
 			ID: id, Name: o.Name, Image: img.Name, OS: img.OS, ContainerID: cid, ContainerName: cname,
 			RAM: o.RAM, CPUs: o.CPUs, Network: o.Network, DiskGiB: o.DiskGiB, CreatedAt: time.Now().UTC(),
-			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg, QemuBuild: o.QemuBuild,
+			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg, QemuBuild: o.QemuBuild, HotplugPorts: max(o.HotplugPorts, 0),
 			RR: rrMode, ReplayOf: replayOf(o),
 		},
 		Events: events.NewLog(1000),
@@ -524,6 +543,12 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	vm.Events.Publish(events.Event{Class: events.ClassLifecycle, Type: "created", Source: "qfa"})
 	return vm, nil
 }
+
+// Dir is the VM's directory on the host.
+func (vm *VM) Dir() string { return vm.dir }
+
+// Root is QFA_ROOT.
+func (m *Manager) Root() string { return m.cfg.Root }
 
 func (vm *VM) saveMeta() error {
 	b, _ := json.MarshalIndent(vm.Meta, "", "  ")
@@ -792,6 +817,12 @@ func (vm *VM) onQMPEvent(e qmp.Event) {
 	case "WATCHDOG":
 		ev.Class = events.ClassCrash
 	case "SHUTDOWN", "RESET", "STOP", "RESUME", "POWERDOWN", "SUSPEND", "WAKEUP":
+		ev.Class = events.ClassLifecycle
+	case "DEVICE_DELETED":
+		// device_del completes when the guest has released the device.
+		if id, _ := ev.Data["device"].(string); id == "" {
+			return // a device without an id (a child of one): noise
+		}
 		ev.Class = events.ClassLifecycle
 	default:
 		return // JOB_STATUS_CHANGE, NIC_RX_FILTER_CHANGED, ... are noise for agents

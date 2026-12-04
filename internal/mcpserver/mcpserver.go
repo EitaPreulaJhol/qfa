@@ -2,11 +2,13 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"qfa/internal/build"
 	"qfa/internal/events"
 	"qfa/internal/serial"
+	"qfa/internal/timeline"
 	"qfa/internal/vmm"
 )
 
@@ -48,6 +51,10 @@ Typical loop:
  fault_inject fails allocations/copies/functions to exercise error paths (sweep: every call
  one at a time); trace_run traces one command with ftrace and summarizes it; win_verifier
  drives Driver Verifier (including low resources simulation).
+ mem_diff shows what a command (or the time between snapshots) changed in guest memory.
+ net_capture records a VM's traffic (pcap) from outside the guest and summarizes it.
+ session_timeline exports a VM's session (calls, events, crashes) for a human.
+ device_add / device_del hot-plug devices (test devices, disks, NICs) to exercise probe/remove.
  kernel_bisect finds the commit that introduced a bug (build, boot, test per step).
  build_qemu builds a patched or modified QEMU; vm_create qemu_build runs VMs on it.
  repro_run runs a reproducer N times from the same state in parallel clones and reports the
@@ -296,7 +303,7 @@ type faultIn struct {
 	Space       int    `json:"space,omitempty" jsonschema:"slab/page_alloc: let the first N bytes pass"`
 	Module      string `json:"module,omitempty" jsonschema:"only fail calls made with this loaded module's code on the stack"`
 	Shell       string `json:"shell,omitempty" jsonschema:"run this command with injection limited to it (e.g. 'insmod /root/mydrv.ko' or a test); omit to turn injection on system-wide"`
-	Sweep       int    `json:"sweep,omitempty" jsonschema:"with shell: run the command up to this many times, failing exactly its 1st, 2nd, 3rd... injectable call (fail-nth), stopping at a kernel bug or when no call is left: every error path, one at a time"`
+	Sweep       int    `json:"sweep,omitempty" jsonschema:"with shell: run the command up to this many times, failing exactly its 1st, 2nd, 3rd... injectable call (fail-nth), stopping at a kernel bug or when no call is left: every error path, one at a time. Counts the shell's own calls (builtins and redirections, e.g. echo 1 > /sys/...): a program it starts must write /proc/thread-self/fail-nth itself"`
 	TimeoutS    int    `json:"timeout_s,omitempty" jsonschema:"for shell (default 60; the whole sweep)"`
 	Off         bool   `json:"off,omitempty" jsonschema:"turn this kind of injection off"`
 }
@@ -313,6 +320,65 @@ type traceIn struct {
 	MaxBytes  int      `json:"max_bytes,omitempty" jsonschema:"cap on the raw trace returned (default 32768)"`
 	BufferKB  int      `json:"buffer_kb,omitempty" jsonschema:"per-CPU trace buffer (default 16384)"`
 	TimeoutS  int      `json:"timeout_s,omitempty" jsonschema:"default 60"`
+}
+
+type deviceAddIn struct {
+	VMID    string         `json:"vm_id" jsonschema:"VM id"`
+	Driver  string         `json:"driver" jsonschema:"QEMU device type, e.g. edu, pci-testdev, nvme, virtio-blk-pci, e1000e, usb-storage"`
+	Name    string         `json:"name,omitempty" jsonschema:"short name; the device id is qfa_dev_<name>"`
+	Props   map[string]any `json:"props,omitempty" jsonschema:"QEMU device properties, e.g. {\"serial\":\"x\"} or {\"bus\":\"...\"}"`
+	DiskMiB int            `json:"disk_mib,omitempty" jsonschema:"block devices: size of the fresh disk (default 64)"`
+}
+
+type deviceDelIn struct {
+	VMID  string `json:"vm_id" jsonschema:"VM id"`
+	Name  string `json:"name" jsonschema:"device name or id (device_list)"`
+	WaitS int    `json:"wait_s,omitempty" jsonschema:"how long the guest may take to release it (default 30)"`
+}
+
+type deviceListOut struct {
+	Devices []vmm.Device `json:"devices"`
+}
+
+type memRegionIn struct {
+	Addr  string `json:"addr" jsonschema:"kernel symbol[+offset] (Linux), 0x... virtual address, or physical address with phys"`
+	Len   int    `json:"len" jsonschema:"bytes (max 1 MiB)"`
+	Phys  bool   `json:"phys,omitempty"`
+	Label string `json:"label,omitempty"`
+}
+
+type memDiffIn struct {
+	VMID     string        `json:"vm_id" jsonschema:"VM id"`
+	Regions  []memRegionIn `json:"regions" jsonschema:"1-32 regions, 8 MiB in all"`
+	CPU      int           `json:"cpu,omitempty" jsonschema:"CPU whose page tables translate virtual addresses (default 0)"`
+	Shell    string        `json:"shell,omitempty" jsonschema:"diff before/after this guest command"`
+	TimeoutS int           `json:"timeout_s,omitempty"`
+	From     string        `json:"from,omitempty" jsonschema:"snapshot to diff from"`
+	To       string        `json:"to,omitempty" jsonschema:"snapshot to diff to (default: the current state)"`
+}
+
+type netCapIn struct {
+	VMID     string `json:"vm_id" jsonschema:"VM id"`
+	Action   string `json:"action,omitempty" jsonschema:"start, stop or status; omit with shell"`
+	Netdev   string `json:"netdev,omitempty" jsonschema:"network backend (default: the VM's first)"`
+	Shell    string `json:"shell,omitempty" jsonschema:"capture around this guest command"`
+	Snaplen  int    `json:"snaplen,omitempty" jsonschema:"bytes kept per packet (default 256)"`
+	List     int    `json:"list,omitempty" jsonschema:"packets listed (default 40)"`
+	TimeoutS int    `json:"timeout_s,omitempty"`
+}
+
+type timelineIn struct {
+	VMID   string `json:"vm_id" jsonschema:"VM id"`
+	Format string `json:"format,omitempty" jsonschema:"markdown (default), html or json"`
+}
+
+type timelineOut struct {
+	Calls    int    `json:"calls"`
+	Errors   int    `json:"failed_calls"`
+	Crashes  int    `json:"crashes"`
+	Items    int    `json:"items"`
+	Markdown string `json:"markdown,omitempty"`
+	File     string `json:"file,omitempty"`
 }
 
 type crashReportIn struct {
@@ -661,6 +727,78 @@ func (s *Server) register() {
 				Probes: in.Probes, AllTasks: in.AllTasks, MaxBytes: capInt(in.MaxBytes, 32<<10, 1<<20), BufferKB: capInt(in.BufferKB, 16<<10, 256<<10),
 				Timeout: time.Duration(capInt(in.TimeoutS, 60, 1800)) * time.Second})
 			return nil, r, err
+		})
+
+	addTool(s, &mcp.Tool{Name: "device_add", Description: "Hot-plug a device into a running VM, to exercise a driver's probe path (and later, with device_del, its remove path) without rebooting: any QEMU device type (driver), e.g. a test device (edu, pci-testdev), a disk (virtio-blk-pci, nvme, usb-storage: a fresh disk of disk_mib is created), a NIC (e1000e), with props as QEMU device properties. PCI devices go to one of the VM's spare PCIe root ports (4 per VM); the guest must handle PCIe hot-plug (Linux: CONFIG_HOTPLUG_PCI_PCIE, in distro kernels and in qfa's kernel baseline; Windows: built in). Hot-added devices are part of the VM's state: remove them before restoring a snapshot taken without them, or forking."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in deviceAddIn) (*mcp.CallToolResult, *vmm.Device, error) {
+			d, err := s.mgr.DeviceAdd(ctx, in.VMID, vmm.DeviceOptions{Driver: in.Driver, Name: in.Name, Props: in.Props, DiskMiB: in.DiskMiB})
+			return nil, d, err
+		})
+
+	addTool(s, &mcp.Tool{Name: "device_del", Description: "Unplug a hot-added device (an orderly PCIe/ACPI hot-unplug: the guest is asked to release it) and wait for the guest to do so. A timeout is a finding: the driver's remove path is stuck or the guest ignored the request (serial_read, crash_report). A device's disk is deleted with it."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in deviceDelIn) (*mcp.CallToolResult, okOut, error) {
+			msg, err := s.mgr.DeviceDel(ctx, in.VMID, in.Name, time.Duration(capInt(in.WaitS, 30, 600))*time.Second)
+			if err != nil {
+				return nil, okOut{}, err
+			}
+			return nil, okOut{OK: true, Message: msg}, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "device_list", Description: "List a VM's hot-added devices.", Annotations: ro},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in vmRef) (*mcp.CallToolResult, deviceListOut, error) {
+			l, err := s.mgr.Devices(ctx, in.VMID)
+			return nil, deviceListOut{Devices: l}, err
+		})
+
+	addTool(s, &mcp.Tool{Name: "mem_diff", Description: "What changed in guest memory: regions (Linux kernel symbols with offsets like 'jiffies' or 'init_task+0x10', virtual addresses translated with a CPU's page tables, or physical with phys) compared before and after a command (shell: 'what did this IOCTL change?'), or between snapshots (from, and to; default now: the current state is kept in a temporary snapshot and restored). Returns changed byte runs and changed aligned 64-bit values per region."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in memDiffIn) (*mcp.CallToolResult, *vmm.MemDiffResult, error) {
+			var regs []vmm.MemRegion
+			for _, r := range in.Regions {
+				regs = append(regs, vmm.MemRegion{Addr: r.Addr, Len: r.Len, Phys: r.Phys, Label: r.Label})
+			}
+			res, err := s.mgr.MemDiff(ctx, in.VMID, vmm.MemDiffOptions{Regions: regs, CPU: in.CPU, Shell: in.Shell, From: in.From, To: in.To,
+				Timeout: time.Duration(capInt(in.TimeoutS, 60, 1800)) * time.Second})
+			return nil, res, err
+		})
+
+	addTool(s, &mcp.Tool{Name: "net_capture", Description: "Capture a VM's network traffic with QEMU (filter-dump: nothing runs in the guest) into a pcap file and summarize it: packets per protocol, flows, and the first packets one line each (arp, ipv4/6, tcp flags, udp, dns, dhcp, icmp). With shell, captures around that guest command; otherwise action start, then stop (or status). For network drivers; needs a VM with a NIC (network nat)."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in netCapIn) (*mcp.CallToolResult, *vmm.NetCaptureResult, error) {
+			r, err := s.mgr.NetCapture(ctx, in.VMID, vmm.NetCaptureOptions{Action: in.Action, Netdev: in.Netdev, Shell: in.Shell, Snaplen: in.Snaplen,
+				List: capInt(in.List, 40, 500), Timeout: time.Duration(capInt(in.TimeoutS, 60, 1800)) * time.Second})
+			return nil, r, err
+		})
+
+	addTool(s, &mcp.Tool{Name: "session_timeline", Description: "Export a VM's debugging session as a timeline for a human to review: every agent tool call about the VM (from the audit log, with arguments, duration and errors) and the VM's events (crashes, lifecycle, snapshots, devices), in time order. Formats: markdown (returned), html (a self-contained page written to the VM's directory; the web UI serves it at /ui/api/vms/<id>/timeline) or json.", Annotations: ro},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in timelineIn) (*mcp.CallToolResult, timelineOut, error) {
+			vm, err := s.mgr.Get(in.VMID)
+			if err != nil {
+				return nil, timelineOut{}, err
+			}
+			tl, err := timeline.Build(filepath.Join(s.mgr.Root(), "audit.jsonl"), vm.Meta, vm.Events.Since(0, nil))
+			if err != nil {
+				return nil, timelineOut{}, err
+			}
+			out := timelineOut{Calls: tl.Calls, Errors: tl.Errors, Crashes: tl.Crashes, Items: len(tl.Items)}
+			var b bytes.Buffer
+			switch in.Format {
+			case "", "markdown", "md":
+				tl.Markdown(&b)
+				out.Markdown = b.String()
+				if len(out.Markdown) > 256<<10 {
+					out.Markdown = out.Markdown[:256<<10] + "\n... (cut; format html or json writes it all)"
+				}
+				return nil, out, nil
+			case "html":
+				tl.HTML(&b)
+			case "json":
+				enc := json.NewEncoder(&b)
+				enc.SetIndent("", " ")
+				_ = enc.Encode(tl)
+			default:
+				return nil, out, fmt.Errorf("format must be markdown, html or json")
+			}
+			out.File = filepath.Join(vm.Dir(), "timeline."+map[string]string{"html": "html", "json": "json"}[in.Format])
+			return nil, out, os.WriteFile(out.File, b.Bytes(), 0o644)
 		})
 
 	addTool(s, &mcp.Tool{Name: "vm_start", Description: "Boot a stopped VM again (stopped by vm_stop, from the web UI, or exited on its own): a cold boot from its disk, with the same disk, firmware variables and snapshots. Record/replay VMs cannot be restarted.", Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false)}},

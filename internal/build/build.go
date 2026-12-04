@@ -171,6 +171,8 @@ var Presets = map[string][]string{
 
 // baseline makes kernels debuggable and bootable on qfa VMs.
 var baseline = []string{
+	// device_add: PCIe hot-plug into qfa's spare root ports.
+	"CONFIG_HOTPLUG_PCI=y", "CONFIG_HOTPLUG_PCI_PCIE=y",
 	"CONFIG_DEBUG_KERNEL=y", "CONFIG_DEBUG_INFO_DWARF5=y", "CONFIG_DEBUG_INFO_NONE=n",
 	"CONFIG_DEBUG_INFO_REDUCED=n", "CONFIG_GDB_SCRIPTS=y", "CONFIG_FRAME_POINTER=y",
 	"CONFIG_RANDOMIZE_BASE=n", "CONFIG_MAGIC_SYSRQ=y", "CONFIG_KALLSYMS_ALL=y",

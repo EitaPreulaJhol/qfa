@@ -124,6 +124,11 @@ D=` + d + `
 if [ ! -d "$D" ]; then echo "QFA_NOFAULT"; exit 97; fi
 w() { printf '%s\n' "$2" > "$D/$1" 2>/dev/null || { echo "QFA_WRITE $1"; exit 98; }; }
 `)
+	if scoped && !o.Off {
+		// Whatever happens, a scoped run leaves injection off.
+		sb.WriteString(`trap 'printf "0\n" > "$D/probability" 2>/dev/null; [ -f "$D/task-filter" ] && printf "N\n" > "$D/task-filter" 2>/dev/null' EXIT
+`)
+	}
 	if o.Off {
 		sb.WriteString(`w probability 0; w times 0
 [ -f "$D/inject" ] && printf '\n' > "$D/inject" 2>/dev/null
@@ -131,7 +136,10 @@ w() { printf '%s\n' "$2" > "$D/$1" 2>/dev/null || { echo "QFA_WRITE $1"; exit 98
 echo QFA_OFF
 `)
 	} else {
-		fmt.Fprintf(&sb, "w probability %d; w interval %d; w times %d; w verbose 2\n", o.Probability, o.Interval, o.Times)
+		// probability is written last, once the filters are in place:
+		// before that, every allocation in the system could fail
+		// (including the script's own writes).
+		fmt.Fprintf(&sb, "w probability 0; w interval %d; w times %d; w verbose 2\n", o.Interval, o.Times)
 		if o.Space > 0 && (o.Kind == "slab" || o.Kind == "page_alloc") {
 			fmt.Fprintf(&sb, "w space %d\n", o.Space)
 		}
@@ -154,7 +162,12 @@ printf '%%s\n' %[2]d > "$D/%[1]s/retval" 2>/dev/null || true
 			fmt.Fprintf(&sb, `if [ -f "$D/require-start" ]; then
   s=$(cat /sys/module/%[1]s/sections/.text 2>/dev/null) || { echo "QFA_NOMODULE"; exit 95; }
   sz=$(awk '$1=="%[1]s"{print $2}' /proc/modules)
-  w require-start $s; w require-end $(printf '0x%%x' $((s + sz))); w stacktrace-depth 32
+  # Modules live in the top 2 GiB (0xffffffff........), beyond the shell's
+  # signed 64-bit arithmetic: add in the low 32 bits.
+  case $s in 0xffffffff????????) ;; *) echo "QFA_NOMODULE"; exit 95 ;; esac
+  lo=$(( 0x${s#0xffffffff} + sz ))
+  [ $lo -le 4294967295 ] || lo=4294967295
+  w require-start $s; w require-end $(printf '0xffffffff%%08x' $lo); w stacktrace-depth 32
 else echo "QFA_NOFILTER"; exit 94; fi
 `, o.Module)
 		} else {
@@ -163,19 +176,30 @@ else echo "QFA_NOFILTER"; exit 94; fi
 		}
 		if scoped && o.Sweep > 0 {
 			// fail-nth fails the task's nth injectable call whatever the
-			// probability; probability 0 keeps everything else running.
-			fmt.Fprintf(&sb, `w probability 0; w task-filter N
+			// probability, but since Linux 6.11 the slab and page
+			// allocators only consult fault injection while probability
+			// is non-zero (a static key). With the task filter on and no
+			// task marked make-it-fail, probability 100 fails nothing else.
+			fmt.Fprintf(&sb, `[ -f "$D/task-filter" ] || { echo "QFA_NOFILTER"; exit 94; }
+w task-filter Y; w probability 100
 bugs() { dmesg | grep -cE 'BUG: |Oops|general protection fault|KASAN|UBSAN|WARNING: CPU'; }
 n=1
 while [ $n -le %d ]; do
   b0=$(dmesg | grep -c 'FAULT_INJECTION: forcing a failure'); k0=$(bugs)
-  # Counting starts at the write, in the shell that runs the command (a
-  # builtin runs in it; a single external command is exec'd by it): the
-  # shell's own start-up is not counted.
-  QFA_N=$n /bin/sh -c 'echo $QFA_N > /proc/thread-self/fail-nth; eval "$QFA_CMD"' > /tmp/qfa-fault.out 2> /tmp/qfa-fault.err
+  # Counting starts at the write, in the shell that runs the command: its
+  # builtins and redirections (echo > /sys/..., the usual way to drive a
+  # driver) count; a program it starts does not inherit fail-nth (fork
+  # resets it), so a program swept must write its own fail-nth.
+  # Whether the nth call happened is read back from fail-nth in the same
+  # task (0 = injected): failures of __GFP_NOWARN allocations print
+  # nothing. If the read's own open is the nth call, it fails: the
+  # command made fewer calls, which also ends the sweep.
+  QFA_N=$n /bin/sh -c 'echo $QFA_N > /proc/thread-self/fail-nth; eval "$QFA_CMD"; rc=$?
+    read r < /proc/thread-self/fail-nth 2>/dev/null && echo "$r" >&3; exit $rc' > /tmp/qfa-fault.out 2> /tmp/qfa-fault.err 3> /tmp/qfa-fault.nth
   rc=$?
   sleep 0.2
-  inj=$(( $(dmesg | grep -c 'FAULT_INJECTION: forcing a failure') - b0 ))
+  inj=0; [ "$(cat /tmp/qfa-fault.nth)" = 0 ] && inj=1
+  [ $(dmesg | grep -c 'FAULT_INJECTION: forcing a failure') -gt $b0 ] && inj=1
   bug=$(( $(bugs) - k0 ))
   echo "QFA_SWEEP $n $rc $inj $bug"
   [ $bug -gt 0 ] && break
@@ -183,12 +207,12 @@ while [ $n -le %d ]; do
   n=$((n+1))
 done
 echo "QFA_RC $rc"
-echo "QFA_INJECTED $(dmesg | grep -c 'FAULT_INJECTION: forcing a failure')"
+echo "QFA_INJECTED $inj"
 echo QFA_STDOUT; head -c 8192 /tmp/qfa-fault.out; echo; echo QFA_STDERR; head -c 8192 /tmp/qfa-fault.err; echo
 echo QFA_DMESG; dmesg | grep -A24 'FAULT_INJECTION: forcing a failure' | tail -n 60
 `, o.Sweep)
 		} else if scoped {
-			sb.WriteString(`w task-filter Y
+			fmt.Fprintf(&sb, `w task-filter Y; w probability %d
 before=$(dmesg | grep -c 'FAULT_INJECTION: forcing a failure')
 echo QFA_BEGIN
 (echo 1 > /proc/self/make-it-fail; exec /bin/sh -c "$QFA_CMD") > /tmp/qfa-fault.out 2> /tmp/qfa-fault.err
@@ -199,11 +223,11 @@ echo "QFA_RC $rc"
 echo "QFA_INJECTED $(( $(dmesg | grep -c 'FAULT_INJECTION: forcing a failure') - before ))"
 echo QFA_STDOUT; head -c 8192 /tmp/qfa-fault.out; echo; echo QFA_STDERR; head -c 8192 /tmp/qfa-fault.err; echo
 echo QFA_DMESG; dmesg | grep -A24 'FAULT_INJECTION: forcing a failure' | tail -n 120
-`)
+`, o.Probability)
 		} else {
-			sb.WriteString(`w task-filter N
+			fmt.Fprintf(&sb, `w task-filter N; w probability %d
 echo QFA_ON
-`)
+`, o.Probability)
 		}
 	}
 	after := vm.Events.Last()
@@ -214,7 +238,11 @@ echo QFA_ON
 	res, err := g.Exec(ectx, "/usr/bin/env", append(env, "/bin/sh", "-c", sb.String()), nil, 64<<10)
 	out := &FaultResult{Kind: o.Kind}
 	if err != nil {
-		// The guest agent went away: often the kernel crashed.
+		// The guest agent went away: often the kernel crashed (and the
+		// report may still be printing).
+		wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
+		vm.Events.Wait(wctx, after, []string{events.ClassCrash})
+		wcancel()
 		out.Crashes = vm.Events.Since(after, []string{events.ClassCrash})
 		if len(out.Crashes) > 0 {
 			out.State, out.Message = "crashed", "the kernel crashed while failures were injected (crash_report decodes it)"
@@ -284,18 +312,20 @@ echo QFA_ON
 		vm.Events.Wait(wctx, after, []string{events.ClassCrash})
 		wcancel()
 		out.Crashes = vm.Events.Since(after, []string{events.ClassCrash})
-		if len(out.Crashes) > 0 {
-			out.Message = "the kernel reported a crash during the command (crash_report decodes it)"
-		} else if len(out.Sweep) > 0 {
+		if len(out.Sweep) > 0 {
 			last := out.Sweep[len(out.Sweep)-1]
 			switch {
 			case last.Bug:
-				out.Message = fmt.Sprintf("failing call %d made the kernel report a bug (see dmesg)", last.N)
+				out.Message = fmt.Sprintf("failing call %d made the kernel report a bug (crash_report decodes it)", last.N)
+			case len(out.Crashes) > 0:
+				out.Message = "the kernel reported a crash during the sweep (crash_report decodes it)"
 			case !last.Injected:
 				out.Message = fmt.Sprintf("swept all %d injectable calls of the command: no kernel bug", last.N-1)
 			default:
 				out.Message = fmt.Sprintf("swept %d calls (the sweep limit) without a kernel bug", last.N)
 			}
+		} else if len(out.Crashes) > 0 {
+			out.Message = "the kernel reported a crash during the command (crash_report decodes it)"
 		} else if out.Injected == 0 {
 			out.Message = "no failure was injected: the command made no matching call (or not from its own task: work done by kernel threads is not covered in scoped mode)"
 		}

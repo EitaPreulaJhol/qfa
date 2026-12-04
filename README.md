@@ -412,7 +412,11 @@ flags such as `"0x209bb"`, or `"off"`): bugs that pass silently otherwise
 the faulty call. Driver Verifier's settings take effect at boot, so qfa
 reboots the VM when they change (~1–3 min) and waits for the guest agent;
 later loads of that driver stay verified, and snapshots taken afterwards keep
-it, so snapshot once after the first verified load. (`verifier /dif ... /now`
+it, so snapshot once after the first verified load. `win_verifier` manages
+Verifier on its own: `set` for several drivers with named flags
+(`standard`, `low_resources` to fail pool allocations at random,
+`io`, `deadlock`, `dma`...) or hex, `query` for the counters (global and
+per driver: failed allocations, pool use, loads), `off`. (`verifier /dif ... /now`
 avoids the reboot, but only for drivers already loaded, and it is dropped
 when they unload.) `examples/windows/qfa_hello_win` has Verifier-only bugs:
 `Boom` 2 overruns a 13-byte pool block, which Verifier reports at the free as
@@ -565,6 +569,78 @@ qfa writes these VMs' QEMU command line itself, around what QEMU can record:
   reverse execution only seeks from snapshots stamped with an instruction
   count.
 
+### Fault injection: fault_inject
+
+Error paths are where drivers hide their bugs, and they rarely run.
+`fault_inject` drives them with the kernel's fault injection (kernels built
+with preset `faults` or `fuzz`): `kind` `slab` (kmalloc and friends),
+`page_alloc`, `usercopy` (copy_{from,to}_user) or `function` (any function
+marked `ALLOW_ERROR_INJECTION`, returning `retval`). With `shell`, failures
+are limited to that command (task filter): set `module` to fail only calls
+made with that module's code on the stack, and `times`/`probability`/
+`interval` as in the kernel's documentation. `sweep: N` reruns the command
+failing exactly its 1st, 2nd, 3rd... call (`fail-nth`) until the kernel
+reports a bug or no call is left, i.e. every error path once:
+
+```sh
+bin/qfa call fault_inject '{"vm_id":"<id>","kind":"slab","sweep":50,
+  "shell":"echo 1 > /sys/module/qfa_hello/parameters/alloc_test"}'
+# failing call 12 made the kernel report a bug -> crash_report:
+# KASAN: double-free in qfa_alloc_test [qfa_hello], qfa_hello.c:55
+```
+
+The sweep counts the calls made by the command's shell, its builtins and
+redirections (writing to sysfs, procfs or a device node: the usual way to
+poke a driver); a program it starts does not inherit `fail-nth`, so a
+program swept must write `/proc/thread-self/fail-nth` itself. Without
+`shell`, injection is left on for the whole guest (`off: true` stops it).
+
+### Tracing: trace_run
+
+`trace_run` runs a command under ftrace, limited to its process (and its
+children): `module` traces all functions of a loaded module as a call graph
+with times (`function_graph`), `functions` takes filter patterns, `events`
+tracepoints (`kmem:kmalloc`, `irq:*`) and `probes` kprobes in kprobe_events
+syntax (`p:open do_sys_openat2 dfd=%di`). It returns per-function (or
+per-event) counts and total time, and the raw trace. Kernels built by qfa
+have the function tracers in the baseline.
+
+### Hot-plug: device_add / device_del
+
+Probe and remove paths without a reboot: `device_add` plugs any QEMU device
+into a running VM (`edu` and `pci-testdev` test devices, `nvme`,
+`virtio-blk-pci` or `usb-storage` disks with a fresh image of `disk_mib`,
+`e1000e`...), on one of four spare PCIe root ports each VM gets;
+`device_del` unplugs it and waits for the guest to let go (a timeout means
+the driver's remove path is stuck, or the guest ignored the request);
+`device_list` lists them. Linux guests need `CONFIG_HOTPLUG_PCI_PCIE`
+(distro kernels, and qfa's baseline for kernels built from now on).
+Hot-added devices are VM state: unplug them before forking or restoring a
+snapshot taken without them.
+
+### Memory diffs and packet capture
+
+`mem_diff` shows what changed in guest memory, before and after a command
+(`shell`) or between snapshots (`from`, `to`; default now, and the VM
+returns to its current state afterwards), for regions given as kernel
+symbols (`jiffies`, `my_dev+0x40`), virtual or physical addresses: changed
+byte runs and changed 64-bit values. "Which fields did this IOCTL touch?"
+
+`net_capture` records a VM's traffic from QEMU (`filter-dump`, invisible to
+the guest) into a pcap file and summarizes it: protocols, flows, and the
+first packets one line each. With `shell` it captures around a command;
+otherwise `action` `start` and `stop`. The pcap opens in Wireshark.
+
+### Session timeline
+
+`session_timeline` (and the **Timeline** button on a VM's page in the web
+UI, `/ui/api/vms/<id>/timeline?format=html|md|json`) exports what happened
+to a VM for a human: every agent tool call about it, from the audit log,
+with arguments, duration and errors, and its events (crashes, reboots,
+snapshots, devices) in time order. Events are kept in memory, so they
+cover the time since the server last started; calls come from the audit
+log and survive restarts.
+
 ### Code coverage and fuzzing support (KCOV)
 
 Kernels built with preset `fuzz` have KASAN, KCOV (with comparison
@@ -615,9 +691,14 @@ with real VMs, taking tens of minutes. `RUN=` selects scenarios:
 | Scenario | Needs | Covers |
 |---|---|---|
 | `TestLinux` | `QFA_E2E_KERNEL` (or `QFA_E2E_LINUX_SRC`, built with preset `kasan`) | fork, gdb, `linux_dump` + drgn, `mem_analyze` |
-| `TestWindows` | the `windows-11-dbg` image | WDM crash + kd, Driver Verifier, INF install, KMDF PnP, `mem_analyze` |
+| `TestWindows` | the `windows-11-dbg` image | WDM crash + kd, `crash_report`, Driver Verifier and `win_verifier`, INF install, KMDF PnP, `mem_analyze` |
+| `TestFaults` | `QFA_E2E_FAULTS_KERNEL` (a build with preset `faults`) | `trace_run` (graph, events, kprobe), `fault_inject` scoped and sweep finding a double free |
+| `TestDebugTools` | `QFA_E2E_KERNEL` | `net_capture`, `mem_diff` (command, snapshot), `device_add`/`device_del`, `session_timeline` |
 | `TestCoverage` | `QFA_E2E_FUZZ_KERNEL` (a build with preset `fuzz`) | `cov_run` on a module's init |
 | `TestWebUI` | `QFA_E2E_KERNEL` | overview, display WebSocket, console stream, activity feed, stop and start, Host check |
+| `TestLifecycle` | `QFA_E2E_KERNEL` | `vm_stop`/`vm_start`, `vm_reset`, `vm_reboot` |
+| `TestBisect` | `QFA_E2E_BISECT_SRC` (a repository made by `scripts/make-bisect-repo.sh`) | `kernel_bisect` finding the commit that introduces a crash |
+| `TestQemuBuild` | `QFA_E2E_KERNEL` | `build_qemu` with qfa's patches, a VM on the result |
 | `TestReplay` | `QFA_E2E_RR=1` and `QFA_E2E_KERNEL` (about 30 minutes) | record, replay to the fault, `reverse-stepi`, `reverse-continue` |
 
 ```sh

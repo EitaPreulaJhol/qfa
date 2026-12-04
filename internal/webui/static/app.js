@@ -640,10 +640,12 @@ function vmPage(box, id) {
   const buttons = Object.fromEntries(Object.entries(ACTIONS).map(([k, a]) => [k, action(k, a.label, a.icon, a.danger)]));
   const { start, stop, kill, pause, resume, reset, destroy } = buttons;
   const shot = el('a', { class: 'hpsm-toolbar__action', href: `${base}/screen`, target: '_blank', rel: 'noopener' }, icon('picture'), 'Screenshot');
+  const timeline = el('a', { class: 'hpsm-toolbar__action', href: `${base}/timeline`, target: '_blank', rel: 'noopener',
+    title: 'The session as a report: agent tool calls and VM events in order (also ?format=md or json)' }, icon('history'), 'Timeline');
   const info = el('span', { class: 'hpsm-toolbar__info' });
   const toolbar = el('div', { class: 'hpsm-toolbar', role: 'group', 'aria-label': 'VM actions' },
     start, stop, kill, el('span', { class: 'hpsm-toolbar__divider' }), pause, resume, reset,
-    el('span', { class: 'hpsm-toolbar__divider' }), shot, el('span', { class: 'hpsm-toolbar__divider' }), destroy, info);
+    el('span', { class: 'hpsm-toolbar__divider' }), shot, timeline, el('span', { class: 'hpsm-toolbar__divider' }), destroy, info);
   let pending = false;
   const setButtons = (v) => {
     for (const [k, b] of Object.entries(buttons)) b.disabled = pending || !allowed(v, k);
