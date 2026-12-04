@@ -42,5 +42,7 @@ RUN apt-get update \
  && apt-get clean && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/dwarf2json /usr/local/bin/dwarf2json
 COPY --from=build /out/qfa-server /usr/local/bin/qfa-server
+# noVNC (MPL-2.0), for the web UI's live display, from the VM image.
+COPY --from=qemux/qemu:latest /usr/share/novnc /usr/share/novnc
 EXPOSE 7700
 ENTRYPOINT ["/usr/local/bin/qfa-server"]

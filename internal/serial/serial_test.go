@@ -120,3 +120,16 @@ func TestWaitForTimeout(t *testing.T) {
 		t.Fatal("expected timeout")
 	}
 }
+
+func TestClean(t *testing.T) {
+	for in, want := range map[string]string{
+		"\x1b[=3hBdsDxe: loading\r\n": "BdsDxe: loading\n",
+		"\x1b[1;32mok\x1b[0m":         "ok",
+		"\x1b[?25l\x1b[2J\x1b[H$ ":    "$ ",
+		"\x1b(Bplain":                 "plain",
+	} {
+		if got := Clean(in); got != want {
+			t.Errorf("Clean(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

@@ -462,6 +462,11 @@ Validado de ponta a ponta via MCP:
 - **Diretório de objetos por árvore + config:** antes era um por árvore, e um build `fuzz` reconfigurava o diretório do `kasan`. Módulos compilados depois "contra o kasan" saíam com KCOV, e o `insmod` falhava com `Unknown symbol __sanitizer_cov_trace_pc`. Agora há um diretório por config, e o `build_linux_module` recusa se o `.config` do diretório não bater com o do build.
 - **Cobertura (`cov_run`, preset `fuzz`):** KCOV por tarefa via `qfa-kcov` (C estático: fork, `KCOV_ENABLE` no filho, exec), simbolizado com addr2line contra o vmlinux e os `.ko` (seções de `/sys/module`).
 
+- **Interface web (`/ui/`, mesma porta):** lista de VMs com estado e uso (Docker stats), display ao vivo via noVNC, console serial e eventos por SSE, ações (pause/resume/reset/destroy) e o feed ao vivo das chamadas MCP (`internal/activity`, alimentado pelo wrapper das ferramentas). Lições:
+  - o `server.sh` do qemux sobrescreve `WSS_SOCKET`, então o qfa desliga o display do qemux (`DISPLAY=disabled`, a VGA fica) e põe o próprio `-vnc unix:…/vnc.sock,websocket=unix:…/vnc-ws.sock` no diretório `run`;
+  - o WebSocket do VNC do QEMU fala RFB em frames binários, e o noVNC conecta direto: o servidor só faz proxy do upgrade (`httputil.ReverseProxy` com dial no socket unix);
+  - proteção: só aceita `Host` loopback ou listado em `QFA_UI_HOSTS` (contra DNS rebinding), exige Origin igual em ações e upgrades, e aceita o token por cookie HttpOnly/SameSite=Strict.
+
 ---
 
 ## 10. Fora do escopo do MVP

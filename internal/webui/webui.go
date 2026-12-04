@@ -1,0 +1,624 @@
+// Package webui serves qfa's web interface: the VMs with their display
+// (noVNC over QEMU's VNC WebSocket), serial console, events and resource
+// use, and a live feed of the tool calls agents make.
+package webui
+
+import (
+	"bufio"
+	"context"
+	"crypto/subtle"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"qfa/internal/activity"
+	"qfa/internal/build"
+	"qfa/internal/dockerapi"
+	"qfa/internal/serial"
+	"qfa/internal/unixsock"
+	"qfa/internal/vmm"
+)
+
+//go:embed static
+var static embed.FS
+
+// Config wires the UI to the rest of the server.
+type Config struct {
+	Manager  *vmm.Manager
+	Builder  *build.Builder
+	Activity *activity.Log
+	Docker   *dockerapi.Client
+	Root     string // QFA_ROOT, for disk usage
+	NoVNC    string // directory holding noVNC (core/rfb.js), "" if absent
+	Token    string // QFA_TOKEN: required as a cookie or bearer token when set
+	// Hosts are extra Host header names accepted besides loopback ones
+	// (QFA_UI_HOSTS), for reaching the UI through a proxy or tunnel.
+	Hosts []string
+	Log   *slog.Logger
+}
+
+type ui struct {
+	cfg   Config
+	stats statsCache
+}
+
+// Handler returns the UI, to be mounted at /ui/.
+func Handler(cfg Config) http.Handler {
+	u := &ui{cfg: cfg}
+	mux := http.NewServeMux()
+	sub, _ := fs.Sub(static, "static")
+	files := http.FileServerFS(sub)
+	mux.Handle("GET /ui/", http.StripPrefix("/ui/", noCache(files)))
+	if cfg.NoVNC != "" {
+		mux.Handle("GET /ui/novnc/", http.StripPrefix("/ui/novnc/", http.FileServer(http.Dir(cfg.NoVNC))))
+	}
+	mux.HandleFunc("GET /ui/api/overview", u.overview)
+	mux.HandleFunc("GET /ui/api/activity", u.activityStream)
+	mux.HandleFunc("GET /ui/api/vms/{id}/screen", u.screen)
+	mux.HandleFunc("GET /ui/api/vms/{id}/serial", u.serialStream)
+	mux.HandleFunc("POST /ui/api/vms/{id}/serial", u.serialSend)
+	mux.HandleFunc("GET /ui/api/vms/{id}/events", u.eventStream)
+	mux.HandleFunc("POST /ui/api/vms/{id}/action", u.action)
+	mux.HandleFunc("GET /ui/vnc/{id}", u.vnc)
+	mux.HandleFunc("GET /ui/login", u.loginForm)
+	mux.HandleFunc("POST /ui/login", u.login)
+	return u.guard(mux)
+}
+
+func noCache(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		h.ServeHTTP(w, r)
+	})
+}
+
+// ---------------------------------------------------------------- access
+
+const tokenCookie = "qfa_token"
+
+// guard admits requests addressed to a known host (a page on another site
+// resolving its name to 127.0.0.1 sends its own name: DNS rebinding), with a
+// same-origin Origin on anything that acts or upgrades (cross-site
+// requests), and with the token when one is configured.
+func (u *ui) guard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !u.hostAllowed(r.Host) {
+			http.Error(w, "qfa web UI: host "+r.Host+" not allowed (use localhost, or add it to QFA_UI_HOSTS)", http.StatusForbidden)
+			return
+		}
+		acts := r.Method != http.MethodGet || r.Header.Get("Upgrade") != ""
+		if o := r.Header.Get("Origin"); acts && o != "" {
+			ou, err := url.Parse(o)
+			if err != nil || ou.Host != r.Host {
+				http.Error(w, "cross-origin request refused", http.StatusForbidden)
+				return
+			}
+		}
+		if u.cfg.Token != "" && !strings.HasPrefix(r.URL.Path, "/ui/login") && !u.authorized(r) {
+			if r.Method == http.MethodGet && (r.URL.Path == "/ui/" || r.URL.Path == "/ui/index.html") {
+				http.Redirect(w, r, "/ui/login", http.StatusSeeOther)
+				return
+			}
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (u *ui) hostAllowed(host string) bool {
+	h, _, err := net.SplitHostPort(host)
+	if err != nil {
+		h = host
+	}
+	h = strings.Trim(h, "[]")
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	for _, a := range u.cfg.Hosts {
+		if strings.EqualFold(a, h) || strings.EqualFold(a, host) {
+			return true
+		}
+	}
+	return false
+}
+
+func (u *ui) authorized(r *http.Request) bool {
+	want := []byte(u.cfg.Token)
+	if c, err := r.Cookie(tokenCookie); err == nil && subtle.ConstantTimeCompare([]byte(c.Value), want) == 1 {
+		return true
+	}
+	got := strings.TrimPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ")
+	return subtle.ConstantTimeCompare([]byte(got), want) == 1
+}
+
+func (u *ui) loginForm(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprint(w, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<meta name="color-scheme" content="light dark"><title>qfa — sign in</title>
+<style>body{font:16px system-ui;display:grid;place-items:center;min-height:100vh;margin:0}form{display:grid;gap:.6rem;min-width:18rem}</style>
+<form method="post" action="/ui/login"><h1>qfa</h1><label for="t">QFA_TOKEN</label>
+<input id="t" name="token" type="password" autocomplete="current-password" required autofocus><button>Sign in</button></form></html>`)
+}
+
+func (u *ui) login(w http.ResponseWriter, r *http.Request) {
+	tok := r.PostFormValue("token")
+	if u.cfg.Token == "" || subtle.ConstantTimeCompare([]byte(tok), []byte(u.cfg.Token)) != 1 {
+		http.Error(w, "wrong token", http.StatusUnauthorized)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: tokenCookie, Value: tok, Path: "/ui", HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil})
+	http.Redirect(w, r, "/ui/", http.StatusSeeOther)
+}
+
+// ---------------------------------------------------------------- overview
+
+type vmView struct {
+	vmm.Meta
+	Container  string           `json:"container_state"`
+	QEMU       string           `json:"qemu_state,omitempty"`
+	Display    bool             `json:"display"`
+	Debugging  bool             `json:"debugging,omitempty"`
+	KD         bool             `json:"kd,omitempty"`
+	Stats      *dockerapi.Stats `json:"stats,omitempty"`
+	LastEvent  int64            `json:"last_event_seq"`
+	SerialSize int64            `json:"serial_bytes"`
+}
+
+type hostView struct {
+	CPUs      int     `json:"cpus"`
+	Load1     float64 `json:"load1"`
+	MemTotal  uint64  `json:"mem_total"`
+	MemAvail  uint64  `json:"mem_available"`
+	DiskTotal uint64  `json:"disk_total"`
+	DiskFree  uint64  `json:"disk_free"`
+}
+
+type overviewOut struct {
+	Time   time.Time      `json:"time"`
+	Host   hostView       `json:"host"`
+	VMs    []vmView       `json:"vms"`
+	Builds []build.Status `json:"builds"`
+}
+
+func (u *ui) overview(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	vms := u.cfg.Manager.List()
+	out := overviewOut{Time: time.Now().UTC(), Host: hostInfo(u.cfg.Root), VMs: make([]vmView, len(vms))}
+	var wg sync.WaitGroup
+	for i, vm := range vms {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out.VMs[i] = u.vmView(ctx, vm)
+		}()
+	}
+	wg.Wait()
+	sort.Slice(out.VMs, func(i, j int) bool { return out.VMs[i].CreatedAt.After(out.VMs[j].CreatedAt) })
+	builds := u.cfg.Builder.List()
+	sort.Slice(builds, func(i, j int) bool { return builds[i].StartedAt.After(builds[j].StartedAt) })
+	for i := range builds {
+		builds[i].LogTail = ""
+	}
+	out.Builds = builds[:min(len(builds), 15)]
+	writeJSON(w, out)
+}
+
+func (u *ui) vmView(ctx context.Context, vm *vmm.VM) vmView {
+	v := vmView{Meta: vm.Meta, Display: vm.VNCSocket() != "", Debugging: vm.Debugging(),
+		KD: vm.KDStatus().Attached, LastEvent: vm.Events.Last()}
+	if c, err := vm.Console(); err == nil {
+		v.SerialSize = c.End()
+	}
+	if cs, err := u.cfg.Docker.Inspect(ctx, vm.ContainerID); err == nil {
+		v.Container = cs.Status
+	} else {
+		v.Container = "unknown"
+	}
+	if q, err := vm.QMP(); err == nil {
+		var s struct {
+			Status string `json:"status"`
+		}
+		qctx, cancel := context.WithTimeout(ctx, time.Second)
+		if q.Execute(qctx, "query-status", nil, &s) == nil {
+			v.QEMU = s.Status
+		}
+		cancel()
+	}
+	if v.Container == "running" {
+		v.Stats = u.stats.get(ctx, u.cfg.Docker, vm.ContainerID)
+	}
+	return v
+}
+
+// statsCache keeps the last stats of each container: Docker takes about a
+// second per sample, so a page refresh shows the previous sample while a
+// new one is fetched.
+type statsCache struct {
+	mu   sync.Mutex
+	last map[string]*dockerapi.Stats
+	busy map[string]bool
+}
+
+func (c *statsCache) get(ctx context.Context, d *dockerapi.Client, id string) *dockerapi.Stats {
+	c.mu.Lock()
+	if c.last == nil {
+		c.last, c.busy = map[string]*dockerapi.Stats{}, map[string]bool{}
+	}
+	prev, busy := c.last[id], c.busy[id]
+	if !busy {
+		c.busy[id] = true
+	}
+	c.mu.Unlock()
+	if busy {
+		return prev
+	}
+	fetch := func() *dockerapi.Stats {
+		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		st, _ := d.Stats(sctx, id)
+		c.mu.Lock()
+		if st != nil {
+			c.last[id] = st
+		}
+		c.busy[id] = false
+		c.mu.Unlock()
+		return st
+	}
+	if prev != nil {
+		go fetch()
+		return prev
+	}
+	return fetch()
+}
+
+func hostInfo(root string) hostView {
+	h := hostView{CPUs: numCPU()}
+	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
+		if f := strings.Fields(string(b)); len(f) > 0 {
+			h.Load1, _ = strconv.ParseFloat(f[0], 64)
+		}
+	}
+	if f, err := os.Open("/proc/meminfo"); err == nil {
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			k, v, _ := strings.Cut(sc.Text(), ":")
+			n, _ := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(v), " kB"), 10, 64)
+			switch k {
+			case "MemTotal":
+				h.MemTotal = n << 10
+			case "MemAvailable":
+				h.MemAvail = n << 10
+			}
+		}
+		f.Close()
+	}
+	var st syscall.Statfs_t
+	if syscall.Statfs(root, &st) == nil {
+		h.DiskTotal = st.Blocks * uint64(st.Bsize)
+		h.DiskFree = st.Bavail * uint64(st.Bsize)
+	}
+	return h
+}
+
+// numCPU counts the host's CPUs from /proc/cpuinfo (runtime.NumCPU reports
+// the server process's affinity instead).
+func numCPU() int {
+	b, err := os.ReadFile("/proc/cpuinfo")
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, l := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(l, "processor") {
+			n++
+		}
+	}
+	return n
+}
+
+// ---------------------------------------------------------------- streams
+
+// sse prepares a Server-Sent Events response.
+func sse(w http.ResponseWriter) (func(event string, data any) error, bool) {
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return nil, false
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	fl.Flush()
+	return func(event string, data any) error {
+		b, err := json.Marshal(data)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b); err != nil {
+			return err
+		}
+		fl.Flush()
+		return nil
+	}, true
+}
+
+// keepalive is how often idle streams send a comment, so proxies keep them.
+const keepalive = 20 * time.Second
+
+func (u *ui) activityStream(w http.ResponseWriter, r *http.Request) {
+	if u.cfg.Activity == nil {
+		http.Error(w, "no activity log", http.StatusNotFound)
+		return
+	}
+	ch, cancel := u.cfg.Activity.Subscribe()
+	defer cancel()
+	send, ok := sse(w)
+	if !ok {
+		return
+	}
+	if send("backlog", u.cfg.Activity.Recent(200)) != nil {
+		return
+	}
+	tick := time.NewTicker(keepalive)
+	defer tick.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case c := <-ch:
+			if send("call", c) != nil {
+				return
+			}
+		case <-tick.C:
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+		}
+	}
+}
+
+func (u *ui) getVM(w http.ResponseWriter, r *http.Request) *vmm.VM {
+	vm, err := u.cfg.Manager.Get(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return nil
+	}
+	return vm
+}
+
+// serialStream sends the console's output, cleaned of terminal escapes:
+// the last 64 KiB first, then as it arrives.
+func (u *ui) serialStream(w http.ResponseWriter, r *http.Request) {
+	vm := u.getVM(w, r)
+	if vm == nil {
+		return
+	}
+	con, err := vm.Console()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	send, ok := sse(w)
+	if !ok {
+		return
+	}
+	cursor := int64(-1)
+	if c, err := strconv.ParseInt(r.URL.Query().Get("cursor"), 10, 64); err == nil {
+		cursor = c
+	}
+	for {
+		data, next, _, more := con.Read(cursor, 64<<10)
+		if cursor < 0 || len(data) > 0 {
+			if send("output", map[string]any{"text": serial.Clean(string(data)), "cursor": next}) != nil {
+				return
+			}
+		}
+		cursor = next
+		if more {
+			continue
+		}
+		wctx, cancel := context.WithTimeout(r.Context(), keepalive)
+		err := con.Wait(wctx, cursor)
+		cancel()
+		if r.Context().Err() != nil {
+			return
+		}
+		if errors.Is(err, net.ErrClosed) {
+			_ = send("closed", map[string]any{})
+			return
+		}
+		if err != nil { // keepalive
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+		}
+	}
+}
+
+func (u *ui) serialSend(w http.ResponseWriter, r *http.Request) {
+	vm := u.getVM(w, r)
+	if vm == nil {
+		return
+	}
+	var in struct {
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	con, err := vm.Console()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	err = con.Write([]byte(in.Text))
+	u.record("serial_send", vm.ID, map[string]any{"text": in.Text}, err)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
+func (u *ui) eventStream(w http.ResponseWriter, r *http.Request) {
+	vm := u.getVM(w, r)
+	if vm == nil {
+		return
+	}
+	send, ok := sse(w)
+	if !ok {
+		return
+	}
+	after := vm.Events.Last() - 100
+	for {
+		wctx, cancel := context.WithTimeout(r.Context(), keepalive)
+		evs := vm.Events.Wait(wctx, after, nil)
+		cancel()
+		if r.Context().Err() != nil {
+			return
+		}
+		if len(evs) == 0 {
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			continue
+		}
+		if send("events", evs) != nil {
+			return
+		}
+		after = evs[len(evs)-1].Seq
+	}
+}
+
+// ---------------------------------------------------------------- actions
+
+func (u *ui) screen(w http.ResponseWriter, r *http.Request) {
+	png, err := u.cfg.Manager.Screenshot(r.Context(), r.PathValue("id"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(png)
+}
+
+// record puts something a person did in the UI into the activity feed,
+// next to the agents' tool calls (session "web-ui").
+func (u *ui) record(what, vmID string, args any, err error) {
+	if u.cfg.Activity == nil {
+		return
+	}
+	id := u.cfg.Activity.Start("ui:"+what, "web-ui", vmID, args)
+	u.cfg.Activity.Finish(id, "", err)
+}
+
+func (u *ui) action(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var in struct {
+		Action string `json:"action"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&in); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var err error
+	defer func() { u.record(in.Action, id, nil, err) }()
+	if in.Action == "destroy" {
+		if err = u.cfg.Manager.Destroy(r.Context(), id); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		u.cfg.Log.Info("web UI: VM destroyed", "vm", id)
+		writeJSON(w, map[string]bool{"ok": true})
+		return
+	}
+	cmd, ok := map[string]string{"pause": "stop", "resume": "cont", "reset": "system_reset"}[in.Action]
+	if !ok {
+		err = errors.New("unknown action")
+		http.Error(w, "unknown action "+in.Action, http.StatusBadRequest)
+		return
+	}
+	vm, err := u.cfg.Manager.Get(id)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	q, err := vm.QMP()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	if err = q.Execute(r.Context(), cmd, nil, nil); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	u.cfg.Log.Info("web UI action", "vm", id, "action", in.Action)
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
+// vnc proxies a WebSocket to QEMU's VNC WebSocket, which speaks RFB over
+// binary frames itself: noVNC connects to it directly.
+func (u *ui) vnc(w http.ResponseWriter, r *http.Request) {
+	vm := u.getVM(w, r)
+	if vm == nil {
+		return
+	}
+	sock := vm.VNCSocket()
+	if sock == "" {
+		http.Error(w, "this VM has no VNC WebSocket (created before the web UI, or a record/replay VM)", http.StatusNotFound)
+		return
+	}
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.URL.Scheme, pr.Out.URL.Host, pr.Out.URL.Path, pr.Out.URL.RawQuery = "http", "qemu", "/", ""
+			pr.Out.Host = "qemu"
+			pr.Out.Header.Del("Cookie")
+			pr.Out.Header.Del("Authorization")
+		},
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return unixsock.Dial(ctx, sock)
+			},
+			DisableKeepAlives: true,
+		},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			http.Error(w, "vnc: "+err.Error(), http.StatusBadGateway)
+		},
+	}
+	rp.ServeHTTP(w, r)
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(v)
+}

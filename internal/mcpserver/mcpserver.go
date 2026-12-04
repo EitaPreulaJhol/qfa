@@ -14,6 +14,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"qfa/internal/activity"
 	"qfa/internal/audit"
 	"qfa/internal/build"
 	"qfa/internal/events"
@@ -89,6 +90,9 @@ type Server struct {
 	bld   *build.Builder
 	audit *audit.Log
 	srv   *mcp.Server
+	// Activity, if set, receives every tool call as it starts and ends
+	// (the web UI's live view).
+	Activity *activity.Log
 }
 
 // New builds the MCP server with all tools registered.
@@ -114,11 +118,24 @@ func (s *Server) MCP() *mcp.Server { return s.srv }
 func addTool[In, Out any](s *Server, t *mcp.Tool, h mcp.ToolHandlerFor[In, Out]) {
 	mcp.AddTool(s.srv, t, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, Out, error) {
 		start := time.Now()
-		res, out, err := h(ctx, req, in)
-		e := audit.Entry{Time: start.UTC(), Tool: t.Name, Args: redact(in), OK: err == nil, DurationMS: time.Since(start).Milliseconds()}
+		args := redact(in)
+		session := ""
 		if req != nil && req.Session != nil {
-			e.Session = req.Session.ID()
+			session = req.Session.ID()
 		}
+		var callID int64
+		if s.Activity != nil {
+			vmID := ""
+			if m, ok := args.(map[string]any); ok {
+				vmID, _ = m["vm_id"].(string)
+			}
+			callID = s.Activity.Start(t.Name, session, vmID, args)
+		}
+		res, out, err := h(ctx, req, in)
+		if s.Activity != nil {
+			s.Activity.Finish(callID, activityOutput(out), err)
+		}
+		e := audit.Entry{Time: start.UTC(), Tool: t.Name, Session: session, Args: args, OK: err == nil, DurationMS: time.Since(start).Milliseconds()}
 		if err != nil {
 			e.Error = err.Error()
 		}
@@ -146,6 +163,47 @@ func redact(in any) any {
 		}
 	}
 	return m
+}
+
+// activityOutput is a tool's result for the activity view: JSON with long
+// strings shortened, capped at 4 KiB.
+func activityOutput(out any) string {
+	b, err := json.Marshal(shorten(out, 0))
+	if err != nil || string(b) == "null" {
+		return ""
+	}
+	if len(b) > 4<<10 {
+		return string(b[:4<<10]) + "…"
+	}
+	return string(b)
+}
+
+// shorten walks a JSON-like value cutting strings over 1 KiB.
+func shorten(v any, depth int) any {
+	if depth == 0 {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil
+		}
+		if json.Unmarshal(b, &v) != nil {
+			return nil
+		}
+	}
+	switch x := v.(type) {
+	case string:
+		if len(x) > 1<<10 {
+			return x[:1<<10] + fmt.Sprintf("… <%d bytes>", len(x))
+		}
+	case map[string]any:
+		for k, e := range x {
+			x[k] = shorten(e, depth+1)
+		}
+	case []any:
+		for i, e := range x {
+			x[i] = shorten(e, depth+1)
+		}
+	}
+	return v
 }
 
 func capInt(v, def, max int) int {

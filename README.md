@@ -26,6 +26,8 @@ make up                                   # builds images; starts qfa-server + d
 claude mcp add --transport http qfa http://127.0.0.1:7700/mcp
 ```
 
+Open <http://127.0.0.1:7700/> to watch and drive the VMs (see [Web UI](#web-ui)).
+
 CLI (built with `make build`):
 
 ```sh
@@ -36,6 +38,35 @@ bin/qfa call snapshot_create '{"vm_id":"<id>","name":"pre-load"}'
 bin/qfa call events_wait '{"vm_id":"<id>","types":["crash"],"timeout_s":60}'
 bin/qfa call snapshot_restore '{"vm_id":"<id>","name":"pre-load"}'
 ```
+
+### Web UI
+
+`http://127.0.0.1:7700/ui/` (the server's own port) shows what the VMs and
+the agents working with them are doing:
+
+- **VMs:** each VM's state (running, paused, guest-panicked, record/replay,
+  gdb or kd attached), and its CPU and memory use. The header shows host
+  load, memory and free disk under `QFA_ROOT`.
+- **Display:** live, through noVNC. QEMU serves VNC on unix sockets in the
+  VM's run dir (`vnc.sock` for plain RFB, `vnc-ws.sock` as a WebSocket), and
+  the UI proxies the WebSocket. It opens view-only; untick that to type and
+  click, or send Ctrl+Alt+Del. VMs created before this feature show a
+  screenshot every 3 s. Record/replay VMs have no display.
+- **Serial console:** streamed live, with a line input and Ctrl-C.
+- **Events:** crashes, oopses, lifecycle and debugger events, as they happen.
+- **Actions:** pause, resume, reset, screenshot, and destroy (after
+  confirmation).
+- **Agent activity:** every MCP tool call as it starts and finishes, with
+  its arguments, result (shortened) and duration. It can be filtered to the
+  selected VM. Actions taken in the UI appear there too, as `ui:<action>`
+  in session `web-ui`.
+
+Access: the UI accepts requests addressed to `localhost` or a loopback
+address, or to a name listed in `QFA_UI_HOSTS` (comma-separated, for a
+reverse proxy or tunnel). Anything else is refused, which stops a hostile
+page from reaching it through DNS rebinding. Actions and the display
+WebSocket must also be same-origin. When `QFA_TOKEN` is set, the UI asks
+for it once and keeps it in an HttpOnly, SameSite=Strict cookie.
 
 ### Parallel forks
 
@@ -458,6 +489,7 @@ with real VMs, taking tens of minutes. `RUN=` selects scenarios:
 | `TestLinux` | `QFA_E2E_KERNEL` (or `QFA_E2E_LINUX_SRC`, built with preset `kasan`) | fork, gdb, `linux_dump` + drgn, `mem_analyze` |
 | `TestWindows` | the `windows-11-dbg` image | WDM crash + kd, Driver Verifier, INF install, KMDF PnP, `mem_analyze` |
 | `TestCoverage` | `QFA_E2E_FUZZ_KERNEL` (a build with preset `fuzz`) | `cov_run` on a module's init |
+| `TestWebUI` | `QFA_E2E_KERNEL` | overview, display WebSocket, console stream, activity feed, Host check |
 | `TestReplay` | `QFA_E2E_RR=1` and `QFA_E2E_KERNEL` (about 30 minutes) | record, replay to the fault, `reverse-stepi`, `reverse-continue` |
 
 ```sh

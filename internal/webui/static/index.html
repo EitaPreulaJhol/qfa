@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>qfa</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%232563eb'/%3E%3Ctext x='8' y='12' font-size='10' text-anchor='middle' fill='white' font-family='sans-serif'%3Eq%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header class="top">
+  <h1>qfa <span class="sub">QEMU for Agents</span></h1>
+  <div id="host" class="meters" aria-label="Host usage"></div>
+  <span id="conn" class="conn" role="status"></span>
+</header>
+
+<main class="layout">
+  <nav class="panel vms" aria-labelledby="vms-h">
+    <h2 id="vms-h">VMs</h2>
+    <ul id="vm-list" class="vm-list"></ul>
+    <h2>Builds</h2>
+    <ul id="build-list" class="build-list"></ul>
+  </nav>
+
+  <section class="panel detail" id="detail" aria-live="polite">
+    <p class="empty">Select a VM.</p>
+  </section>
+
+  <aside class="panel activity" aria-labelledby="act-h">
+    <div class="row">
+      <h2 id="act-h">Agent activity</h2>
+      <label class="small"><input type="checkbox" id="act-filter"> selected VM only</label>
+    </div>
+    <ol id="activity" class="activity-list" reversed></ol>
+  </aside>
+</main>
+
+<template id="detail-tpl">
+  <div class="detail-head">
+    <div>
+      <h2 class="vm-title"></h2>
+      <p class="vm-meta"></p>
+    </div>
+    <div class="actions">
+      <button data-action="pause">Pause</button>
+      <button data-action="resume">Resume</button>
+      <button data-action="reset">Reset</button>
+      <a class="button" data-screenshot target="_blank" rel="noopener">Screenshot</a>
+      <button data-action="destroy" class="danger">Destroy</button>
+    </div>
+  </div>
+
+  <section class="display-box">
+    <div class="row">
+      <h3>Display</h3>
+      <div class="display-controls">
+        <label class="small"><input type="checkbox" data-viewonly checked> view only</label>
+        <button data-cad class="small-btn">Ctrl+Alt+Del</button>
+      </div>
+    </div>
+    <div class="screen" data-screen></div>
+    <p class="note" data-display-note></p>
+  </section>
+
+  <div class="split">
+    <section class="console-box">
+      <h3>Serial console</h3>
+      <pre class="console" data-console tabindex="0"></pre>
+      <form class="console-input" data-console-form>
+        <input name="text" autocomplete="off" spellcheck="false" placeholder="type a line, Enter sends it" aria-label="Serial input">
+        <button>Send</button>
+        <button type="button" data-ctrlc class="small-btn">Ctrl-C</button>
+      </form>
+    </section>
+    <section class="events-box">
+      <h3>Events</h3>
+      <ol class="events" data-events reversed></ol>
+    </section>
+  </div>
+</template>
+
+<dialog id="confirm">
+  <form method="dialog">
+    <p id="confirm-text"></p>
+    <div class="actions">
+      <button value="cancel" autofocus>Cancel</button>
+      <button value="ok" class="danger">Destroy</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>

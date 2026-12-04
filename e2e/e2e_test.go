@@ -12,6 +12,7 @@
 //	QFA_E2E_KERNEL    reuse this kernel build instead of building QFA_E2E_LINUX_SRC
 //	QFA_E2E_LINUX_SRC Linux source tree inside a workspace (built with preset kasan)
 //	QFA_E2E_FUZZ_KERNEL a kernel build with preset fuzz, for TestCoverage
+//	(TestWebUI uses QFA_E2E_KERNEL too)
 //	QFA_E2E_RR=1      also run TestReplay (record/replay under TCG: ~30 min)
 package e2e
 
@@ -19,6 +20,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -411,4 +414,62 @@ func TestReplay(t *testing.T) {
 	must(t, "reverse-continue", str(out, "stop", "frame", "func"), `^qfa_hello_init$`)
 	out = call(t, "dbg_command", obj{"vm_id": rp, "command": "p boom"})
 	must(t, "boom", str(out, "output"), `= 1`)
+}
+
+// TestWebUI: the overview lists a new VM with a live display, the VNC
+// WebSocket upgrades, the console streams, and the activity feed has the
+// tool calls.
+func TestWebUI(t *testing.T) {
+	kernel := os.Getenv("QFA_E2E_KERNEL")
+	if kernel == "" || !hasImage(t, "debian12-dbg") {
+		t.Skip("set QFA_E2E_KERNEL")
+	}
+	base := strings.TrimSuffix(os.Getenv("QFA_URL"), "/mcp")
+	if base == "" {
+		base = "http://127.0.0.1:7700"
+	}
+	vm := createVM(t, obj{"image": "debian12-dbg", "kernel": kernel, "name": "e2e-ui", "wait_for_serial": ":~# $"})
+	shell(t, vm, "echo webui-marker")
+
+	get := func(path string, hdr map[string]string, limit int64) (*http.Response, string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		t.Cleanup(cancel)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		if limit == 0 { // an upgraded connection: its body is the connection
+			return resp, ""
+		}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
+		return resp, string(b)
+	}
+
+	_, body := get("/ui/api/overview", nil, 1<<20)
+	must(t, "overview lists the VM with a display", body, `"id":"`+vm+`"[^}]*"display":true`)
+
+	resp, _ := get("/ui/vnc/"+vm, map[string]string{"Upgrade": "websocket", "Connection": "Upgrade",
+		"Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Protocol": "binary"}, 0)
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Errorf("VNC WebSocket: status %d", resp.StatusCode)
+	}
+
+	_, body = get("/ui/api/vms/"+vm+"/serial", nil, 64<<10)
+	must(t, "serial stream", body, `event: output`)
+	_, body = get("/ui/api/activity", nil, 256<<10)
+	must(t, "activity feed", body, `"tool":"vm_create"`)
+
+	req, _ := http.NewRequest(http.MethodGet, base+"/ui/api/overview", nil)
+	req.Host = "evil.example"
+	if r, err := http.DefaultClient.Do(req); err != nil || r.StatusCode != http.StatusForbidden {
+		t.Errorf("foreign Host header should be refused: %v %v", err, r)
+	} else {
+		r.Body.Close()
+	}
 }

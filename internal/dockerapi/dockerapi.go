@@ -234,6 +234,51 @@ func (c *Client) Inspect(ctx context.Context, id string) (*State, error) {
 	return &out.State, nil
 }
 
+// Stats is a container's resource use.
+type Stats struct {
+	CPUPercent float64 `json:"cpu_percent"` // of one CPU: 250 = two and a half CPUs busy
+	MemBytes   uint64  `json:"mem_bytes"`   // without the page cache
+	MemLimit   uint64  `json:"mem_limit"`
+}
+
+// Stats samples a running container's CPU and memory use (Docker takes two
+// samples about a second apart).
+func (c *Client) Stats(ctx context.Context, id string) (*Stats, error) {
+	var raw struct {
+		CPU struct {
+			Usage struct {
+				Total uint64 `json:"total_usage"`
+			} `json:"cpu_usage"`
+			System uint64 `json:"system_cpu_usage"`
+			Online uint64 `json:"online_cpus"`
+		} `json:"cpu_stats"`
+		PreCPU struct {
+			Usage struct {
+				Total uint64 `json:"total_usage"`
+			} `json:"cpu_usage"`
+			System uint64 `json:"system_cpu_usage"`
+		} `json:"precpu_stats"`
+		Mem struct {
+			Usage uint64            `json:"usage"`
+			Limit uint64            `json:"limit"`
+			Stats map[string]uint64 `json:"stats"`
+		} `json:"memory_stats"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/containers/"+id+"/stats?stream=false", nil, &raw); err != nil {
+		return nil, err
+	}
+	st := &Stats{MemBytes: raw.Mem.Usage, MemLimit: raw.Mem.Limit}
+	if cache, ok := raw.Mem.Stats["inactive_file"]; ok && cache < st.MemBytes {
+		st.MemBytes -= cache
+	}
+	cpu := float64(raw.CPU.Usage.Total) - float64(raw.PreCPU.Usage.Total)
+	sys := float64(raw.CPU.System) - float64(raw.PreCPU.System)
+	if cpu > 0 && sys > 0 {
+		st.CPUPercent = cpu / sys * float64(max(raw.CPU.Online, 1)) * 100
+	}
+	return st, nil
+}
+
 // Summary is an entry of a container listing.
 type Summary struct {
 	ID     string            `json:"Id"`

@@ -22,6 +22,9 @@ services:
       QFA_DOCKER_HOST: tcp://docker-proxy:2375
       QFA_QEMU_IMAGE: ${QFA_QEMU_IMAGE:-qemux/qemu:latest}
       QFA_TOKEN: ${QFA_TOKEN:-}
+      # Extra host names the web UI (/ui/) answers to besides localhost,
+      # e.g. behind a reverse proxy (comma-separated).
+      QFA_UI_HOSTS: ${QFA_UI_HOSTS:-}
       # Host directories holding kernel/module sources (colon-separated).
       # Build containers bind-mount them read-only; qfa-server never reads them.
       QFA_WORKSPACES: ${QFA_WORKSPACES:-}

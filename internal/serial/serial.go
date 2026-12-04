@@ -128,6 +128,27 @@ func (c *Console) Read(cursor int64, maxBytes int) (data []byte, next int64, dro
 	return data, cursor + n, dropped, more
 }
 
+// Wait blocks until output past cursor exists, the connection ends or ctx
+// ends.
+func (c *Console) Wait(ctx context.Context, cursor int64) error {
+	for {
+		c.mu.Lock()
+		end := c.base + int64(len(c.buf))
+		notify := c.notify
+		c.mu.Unlock()
+		if end > cursor {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.done:
+			return net.ErrClosed
+		case <-notify:
+		}
+	}
+}
+
 // WaitFor waits until re matches the output received after cursor. It
 // returns the matched output (cursor..end of match) and the new cursor.
 func (c *Console) WaitFor(ctx context.Context, cursor int64, re *regexp.Regexp) (string, int64, error) {
@@ -193,7 +214,7 @@ func (c *Console) Done() <-chan struct{} { return c.done }
 // Close closes the connection.
 func (c *Console) Close() error { return c.conn.Close() }
 
-var ansi = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][A-Z0-9]|\x1b[=>]`)
+var ansi = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b[()][A-Z0-9]|\x1b[=>]`)
 
 // Clean strips terminal escape sequences and carriage returns.
 func Clean(s string) string {

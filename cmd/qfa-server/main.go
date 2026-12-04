@@ -21,6 +21,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"qfa/internal/activity"
 	"qfa/internal/audit"
 	"qfa/internal/build"
 	"qfa/internal/dockerapi"
@@ -28,6 +29,7 @@ import (
 	"qfa/internal/symcache"
 	"qfa/internal/unixsock"
 	"qfa/internal/vmm"
+	"qfa/internal/webui"
 )
 
 func env(k, def string) string {
@@ -132,6 +134,8 @@ func main() {
 		publish(st) // builds from before the cache existed
 	}
 	srv := mcpserver.New(mgr, bld, al)
+	act := activity.New(500)
+	srv.Activity = act
 
 	if *stdio {
 		if err := srv.MCP().Run(ctx, &mcp.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {
@@ -144,6 +148,19 @@ func main() {
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", requireToken(os.Getenv("QFA_TOKEN"),
 		mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv.MCP() }, nil)))
+	novnc := "/usr/share/novnc"
+	if _, err := os.Stat(filepath.Join(novnc, "core", "rfb.js")); err != nil {
+		novnc = ""
+	}
+	var uiHosts []string
+	for _, h := range strings.Split(os.Getenv("QFA_UI_HOSTS"), ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			uiHosts = append(uiHosts, h)
+		}
+	}
+	mux.Handle("/ui/", webui.Handler(webui.Config{Manager: mgr, Builder: bld, Activity: act, Docker: dc,
+		Root: *root, NoVNC: novnc, Token: os.Getenv("QFA_TOKEN"), Hosts: uiHosts, Log: log}))
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/ui/", http.StatusSeeOther) })
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
 
 	hs := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
@@ -153,7 +170,7 @@ func main() {
 		defer cancel()
 		_ = hs.Shutdown(sctx)
 	}()
-	log.Info("qfa-server listening", "addr", *addr, "root", *root, "mcp", "/mcp", "auth", os.Getenv("QFA_TOKEN") != "")
+	log.Info("qfa-server listening", "addr", *addr, "root", *root, "mcp", "/mcp", "ui", "/ui/", "auth", os.Getenv("QFA_TOKEN") != "")
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("http", "err", err)
 		os.Exit(1)

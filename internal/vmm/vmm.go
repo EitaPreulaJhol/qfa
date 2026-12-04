@@ -362,8 +362,14 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		"CPU_FLAGS": "-invtsc",
 		"QMP":       runInGuest + "/qmp.sock",
 		"QGA":       runInGuest + "/qga.sock",
-		"SERIAL":    "unix:" + runInGuest + "/serial.sock,server=on,wait=off",
-		"ARGUMENTS": "-gdb unix:" + runInGuest + "/gdb.sock,server=on,wait=off -device pvpanic -action panic=pause",
+		// The display: qemux's own (VNC + its web page inside the
+		// container) is off, the VGA stays, and QEMU serves VNC on unix
+		// sockets in the run dir: plain RFB (vnc.sock, for a VNC client)
+		// and a WebSocket (vnc-ws.sock) that the web UI proxies to noVNC.
+		"DISPLAY": "disabled",
+		"SERIAL":  "unix:" + runInGuest + "/serial.sock,server=on,wait=off",
+		"ARGUMENTS": "-gdb unix:" + runInGuest + "/gdb.sock,server=on,wait=off -device pvpanic -action panic=pause" +
+			" -vnc unix:" + runInGuest + "/vnc.sock,websocket=unix:" + runInGuest + "/" + vncSocket,
 	}
 	if o.Network == "none" {
 		env["NETWORK"] = "N"
@@ -677,6 +683,19 @@ func (m *Manager) Status(ctx context.Context, id string) (*Status, error) {
 }
 
 // ---------------------------------------------------------------- accessors
+
+// vncSocket is QEMU's VNC WebSocket in a VM's run dir.
+const vncSocket = "vnc-ws.sock"
+
+// VNCSocket returns the host path of the VM's VNC WebSocket, or "" when it
+// has none (VMs created before qfa set it up, record/replay VMs).
+func (vm *VM) VNCSocket() string {
+	p := filepath.Join(vm.RunDir(), vncSocket)
+	if st, err := os.Stat(p); err != nil || st.Mode()&os.ModeSocket == 0 {
+		return ""
+	}
+	return p
+}
 
 // ErrNotAttached means the VM has no live QEMU connection.
 var ErrNotAttached = errors.New("VM is not running or qfa lost its connection to QEMU")
