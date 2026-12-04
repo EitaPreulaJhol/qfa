@@ -38,6 +38,8 @@ Typical loop:
     On a crash the VM is paused (panic=pause) so its state can be inspected.
  6. snapshot_restore "pre-load" to try the next hypothesis in seconds, without rebooting.
  7. vm_destroy when done.
+ A hung or wedged guest: vm_reset (hard reset button) or vm_reboot (orderly, through the guest
+ agent); vm_stop powers a VM off keeping its disk (force=true kills it), vm_start boots it again.
  vm_fork clones a VM's current state into up to 8 VMs continuing from the same instant: try
  several hypotheses in parallel instead of restoring in series.
  mem_analyze runs Volatility 3 over a memory dump (hidden processes/drivers, hooks, handles).
@@ -255,6 +257,83 @@ type vmListOut struct {
 	VMs []vmm.Meta `json:"vms"`
 }
 
+// bootWait is how a lifecycle tool waits for the guest after (re)booting.
+type bootWait struct {
+	WaitFor   string `json:"wait_for_serial,omitempty" jsonschema:"optional regex; return only after it appears on the serial console after the boot (e.g. 'login:')"`
+	WaitAgent bool   `json:"wait_for_agent,omitempty" jsonschema:"return only once the guest agent answers (guest_exec works then); for guests without a serial prompt, such as Windows"`
+	WaitSecs  int    `json:"wait_timeout_s,omitempty" jsonschema:"timeout for wait_for_serial and wait_for_agent (default 180, at most 1800)"`
+}
+
+type startIn struct {
+	VMID string `json:"vm_id" jsonschema:"VM id"`
+	bootWait
+}
+
+type stopIn struct {
+	VMID  string `json:"vm_id" jsonschema:"VM id"`
+	Force bool   `json:"force,omitempty" jsonschema:"kill at once instead of asking the guest to shut down (a hung guest)"`
+}
+
+type rebootIn struct {
+	VMID     string `json:"vm_id" jsonschema:"VM id"`
+	TimeoutS int    `json:"timeout_s,omitempty" jsonschema:"how long the guest may take to shut down before QEMU sees the reset (default 180, at most 1800)"`
+	bootWait
+}
+
+type lifecycleOut struct {
+	OK          bool          `json:"ok"`
+	Message     string        `json:"message,omitempty"`
+	Event       *events.Event `json:"event,omitempty"`
+	SerialSeen  string        `json:"serial_output,omitempty"`
+	WaitTimeout bool          `json:"wait_timed_out,omitempty"`
+}
+
+// waitBoot applies w to a VM that is booting, with serial output read from
+// cursor on.
+func waitBoot(ctx context.Context, vm *vmm.VM, cursor int64, w bootWait, out *lifecycleOut) error {
+	var re *regexp.Regexp
+	if w.WaitFor != "" {
+		var err error
+		if re, err = regexp.Compile(w.WaitFor); err != nil {
+			return fmt.Errorf("wait_for_serial: %w", err)
+		}
+	}
+	if re == nil && !w.WaitAgent {
+		return nil
+	}
+	wctx, cancel := context.WithTimeout(ctx, time.Duration(capInt(w.WaitSecs, 180, 1800))*time.Second)
+	defer cancel()
+	if re != nil {
+		con, err := vm.Console()
+		if err != nil {
+			return err
+		}
+		text, _, err := con.WaitFor(wctx, cursor, re)
+		out.SerialSeen = tail(text, 4096)
+		if err != nil {
+			out.WaitTimeout = true
+			return nil
+		}
+	}
+	if w.WaitAgent {
+		for {
+			pctx, pcancel := context.WithTimeout(wctx, 10*time.Second)
+			err := vm.QGA().Ping(pctx)
+			pcancel()
+			if err == nil {
+				break
+			}
+			select {
+			case <-wctx.Done():
+				out.WaitTimeout = true
+				return nil
+			case <-time.After(3 * time.Second):
+			}
+		}
+	}
+	return nil
+}
+
 type okOut struct {
 	OK      bool   `json:"ok"`
 	Message string `json:"message,omitempty"`
@@ -466,6 +545,70 @@ func (s *Server) register() {
 				return nil, okOut{}, err
 			}
 			return nil, okOut{OK: true}, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "vm_start", Description: "Boot a stopped VM again (stopped by vm_stop, from the web UI, or exited on its own): a cold boot from its disk, with the same disk, firmware variables and snapshots. Record/replay VMs cannot be restarted.", Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false)}},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in startIn) (*mcp.CallToolResult, lifecycleOut, error) {
+			if err := s.mgr.Start(ctx, in.VMID); err != nil {
+				return nil, lifecycleOut{}, err
+			}
+			out := lifecycleOut{OK: true, Message: "VM started (cold boot)"}
+			vm, err := s.mgr.Get(in.VMID)
+			if err != nil {
+				return nil, out, err
+			}
+			return nil, out, waitBoot(ctx, vm, 0, in.bootWait, &out)
+		})
+
+	addTool(s, &mcp.Tool{Name: "vm_stop", Description: "Power a VM off and keep it (disk, snapshots) for vm_start. By default the guest is asked to shut down (ACPI) and killed after 30 s; force kills it at once, like pulling the plug. Use force for a hung guest.", Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)}},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in stopIn) (*mcp.CallToolResult, okOut, error) {
+			if err := s.mgr.Stop(ctx, in.VMID, in.Force); err != nil {
+				return nil, okOut{}, err
+			}
+			msg := "VM stopped; vm_start boots it again"
+			if in.Force {
+				msg = "VM killed; vm_start boots it again"
+			}
+			return nil, okOut{OK: true, Message: msg}, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "vm_reset", Description: "Hard reset, like the machine's reset button: QEMU restarts the machine at once without the guest's knowledge (unwritten data is lost; the disk is kept). Works on a hung or panicked guest; a paused VM runs again afterwards. For an orderly reboot use vm_reboot.", Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)}},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in startIn) (*mcp.CallToolResult, lifecycleOut, error) {
+			vm, err := s.mgr.Get(in.VMID)
+			if err != nil {
+				return nil, lifecycleOut{}, err
+			}
+			var cursor int64
+			if con, err := vm.Console(); err == nil {
+				cursor = con.End()
+			}
+			if err := s.mgr.Reset(ctx, in.VMID); err != nil {
+				return nil, lifecycleOut{}, err
+			}
+			out := lifecycleOut{OK: true, Message: "VM reset"}
+			return nil, out, waitBoot(ctx, vm, cursor, in.bootWait, &out)
+		})
+
+	addTool(s, &mcp.Tool{Name: "vm_reboot", Description: "Orderly reboot: asks the guest, through its guest agent, to reboot itself (services stop, disks are flushed), and returns once QEMU sees the machine reset (and, optionally, the guest is up again). Needs a running guest agent; otherwise use vm_reset.", Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false)}},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in rebootIn) (*mcp.CallToolResult, lifecycleOut, error) {
+			vm, err := s.mgr.Get(in.VMID)
+			if err != nil {
+				return nil, lifecycleOut{}, err
+			}
+			var cursor int64
+			if con, err := vm.Console(); err == nil {
+				cursor = con.End()
+			}
+			res, err := s.mgr.Reboot(ctx, in.VMID, time.Duration(capInt(in.TimeoutS, 180, 1800))*time.Second)
+			if err != nil {
+				return nil, lifecycleOut{}, err
+			}
+			out := lifecycleOut{OK: true, Message: "guest rebooted", Event: &res.Event}
+			if res.Event.Type == "shutdown" {
+				out.Message = "the guest powered off instead of rebooting; vm_start boots it again"
+				return nil, out, nil
+			}
+			return nil, out, waitBoot(ctx, vm, cursor, in.bootWait, &out)
 		})
 
 	addTool(s, &mcp.Tool{Name: "snapshot_create", Description: "Save the full VM state (RAM, CPU, devices, disk) under a name. Takes a few seconds; the guest pauses meanwhile."},

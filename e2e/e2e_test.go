@@ -510,3 +510,47 @@ func TestWebUI(t *testing.T) {
 		r.Body.Close()
 	}
 }
+
+// TestLifecycle reboots, resets, stops and starts a VM through the MCP
+// tools; after each the guest must be back with a fresh uptime.
+func TestLifecycle(t *testing.T) {
+	kernel := os.Getenv("QFA_E2E_KERNEL")
+	if kernel == "" || !hasImage(t, "debian12-dbg") {
+		t.Skip("set QFA_E2E_KERNEL")
+	}
+	vm := createVM(t, obj{"image": "debian12-dbg", "kernel": kernel, "name": "e2e-lifecycle", "wait_for_serial": ":~# $"})
+	uptime := func() float64 {
+		t.Helper()
+		var up float64
+		fmt.Sscan(shell(t, vm, "cut -d' ' -f1 /proc/uptime"), &up)
+		return up
+	}
+	waitUp := obj{"vm_id": vm, "wait_for_agent": true, "wait_timeout_s": 300}
+	booted := func(what string, out obj) {
+		t.Helper()
+		if b, _ := out["wait_timed_out"].(bool); b {
+			t.Fatalf("%s: guest agent not back: %v", what, out)
+		}
+		if up := uptime(); up > 120 {
+			t.Fatalf("%s: uptime %.0fs, the guest did not boot again", what, up)
+		}
+	}
+	time.Sleep(5 * time.Second)
+	shell(t, vm, "sync")
+
+	out := call(t, "vm_reboot", obj{"vm_id": vm, "wait_for_serial": ":~# $", "wait_for_agent": true, "wait_timeout_s": 300})
+	must(t, "vm_reboot event", str(out, "event"), `"type":"reset"`)
+	booted("vm_reboot", out)
+
+	booted("vm_reset", call(t, "vm_reset", waitUp))
+
+	call(t, "vm_stop", obj{"vm_id": vm, "force": true})
+	must(t, "status after vm_stop", str(call(t, "vm_status", obj{"vm_id": vm})), `"container_state":"exited"`)
+	booted("vm_start after force stop", call(t, "vm_start", waitUp))
+
+	call(t, "vm_stop", obj{"vm_id": vm})
+	if _, err := callE(t, "vm_reset", obj{"vm_id": vm}, true); err == nil {
+		t.Errorf("vm_reset of a stopped VM should fail")
+	}
+	booted("vm_start after stop", call(t, "vm_start", waitUp))
+}

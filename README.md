@@ -39,6 +39,24 @@ bin/qfa call events_wait '{"vm_id":"<id>","types":["crash"],"timeout_s":60}'
 bin/qfa call snapshot_restore '{"vm_id":"<id>","name":"pre-load"}'
 ```
 
+### VM lifecycle
+
+Besides `vm_create` and `vm_destroy`, agents can power-cycle a VM without
+losing it:
+
+| Tool | What it does |
+|---|---|
+| `vm_reboot` | Orderly reboot: the guest agent asks the guest to reboot (services stop, disks flush); returns when QEMU sees the reset. Needs a running guest agent. |
+| `vm_reset` | The reset button: QEMU restarts the machine at once, without the guest's knowledge. Works on a hung or panicked guest; a paused VM runs again. |
+| `vm_stop` | Powers the VM off (ACPI, killed after 30 s; `force` kills it at once) and keeps its disk and snapshots. |
+| `vm_start` | Boots a stopped VM again from its disk (a cold boot). |
+
+`vm_start`, `vm_reset` and `vm_reboot` can wait for the guest to be back:
+`wait_for_serial` (a regex such as `login:`) or `wait_for_agent` (for
+guests without a serial prompt, such as Windows). Record/replay VMs cannot
+be restarted, and a replay cannot be reset or rebooted. The web UI has the
+same actions.
+
 ### Web UI
 
 `http://127.0.0.1:7700/ui/` (the server's own port) shows what the VMs and

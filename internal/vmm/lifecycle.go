@@ -14,6 +14,7 @@ import (
 
 	"qfa/internal/dockerapi"
 	"qfa/internal/events"
+	"qfa/internal/qga"
 	"qfa/internal/serial"
 )
 
@@ -85,6 +86,85 @@ func (m *Manager) Stop(ctx context.Context, id string, force bool) error {
 	vm.closeConns()
 	vm.Events.Publish(events.Event{Class: events.ClassLifecycle, Type: "stopped", Source: "qfa", Detail: how + " stop"})
 	return nil
+}
+
+// Reset is the reset button: QEMU resets the machine at once, without the
+// guest's knowledge (unwritten data is lost; the disk is kept). A paused VM
+// (a panic kept for inspection, a debugger stop) runs again afterwards.
+func (m *Manager) Reset(ctx context.Context, id string) error {
+	vm, err := m.Get(id)
+	if err != nil {
+		return err
+	}
+	if vm.RR == "replay" {
+		return errors.New("a replay VM cannot be reset: it only repeats its recording")
+	}
+	q, err := vm.QMP()
+	if err != nil {
+		return err
+	}
+	if err := q.Execute(ctx, "system_reset", nil, nil); err != nil {
+		return err
+	}
+	var st struct {
+		Running bool `json:"running"`
+	}
+	if err := q.Execute(ctx, "query-status", nil, &st); err != nil {
+		return err
+	}
+	if !st.Running {
+		return q.Execute(ctx, "cont", nil, nil)
+	}
+	return nil
+}
+
+// RebootResult says how a guest reboot went.
+type RebootResult struct {
+	Event events.Event `json:"event"` // the QEMU reset (or shutdown) event
+}
+
+// Reboot asks the guest to reboot itself through its guest agent (an
+// orderly reboot: services stop, disks are flushed) and waits up to timeout
+// for QEMU to see the machine reset. Without a guest agent it fails: Reset
+// is the hard alternative.
+func (m *Manager) Reboot(ctx context.Context, id string, timeout time.Duration) (*RebootResult, error) {
+	vm, err := m.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	if vm.RR == "replay" {
+		return nil, errors.New("a replay VM cannot be rebooted: it only repeats its recording")
+	}
+	if _, err := vm.QMP(); err != nil {
+		return nil, err
+	}
+	agent := vm.QGA()
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	err = agent.Ping(pctx)
+	cancel()
+	if err != nil {
+		return nil, fmt.Errorf("guest agent not answering (%w): the guest cannot be asked to reboot; vm_reset resets the machine instead", err)
+	}
+	after := vm.Events.Last()
+	// guest-shutdown sends no reply on success: the agent goes away with
+	// the guest. Only an error reply from the agent means it refused.
+	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	err = agent.Call(sctx, "guest-shutdown", map[string]any{"mode": "reboot"}, nil)
+	cancel()
+	var qerr *qga.Error
+	if errors.As(err, &qerr) {
+		return nil, fmt.Errorf("guest refused to reboot: %w", err)
+	}
+	wctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	evs := vm.Events.Wait(wctx, after, []string{"reset", "shutdown"})
+	if len(evs) == 0 {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("the guest accepted the reboot but QEMU saw no reset within %s: it may still be shutting down (see serial_read), or hung (vm_reset)", timeout)
+	}
+	return &RebootResult{Event: evs[0]}, nil
 }
 
 // Leftover is something under qfa's control that no VM owns any more: a VM

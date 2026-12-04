@@ -122,6 +122,10 @@ Princípio: **toda saída tem limite de tokens** (`max_bytes`, paginação com `
 |---|---|---|
 | `vm_create` | `image`, `profile` (cpu/ram), `kernel?` (Linux boot direto), `network` (`none`\|`session`) | Retorna `vm_id` e os endpoints |
 | `vm_destroy` | `vm_id` | |
+| `vm_start` | `vm_id`, `wait_for_serial?`, `wait_for_agent?` | Boot a frio de uma VM parada, a partir do disco |
+| `vm_stop` | `vm_id`, `force?` | Desliga (ACPI, kill após 30 s; `force` mata na hora) e mantém o disco |
+| `vm_reset` | `vm_id`, `wait_for_serial?`, `wait_for_agent?` | Botão de reset (QMP `system_reset`); retoma uma VM pausada |
+| `vm_reboot` | `vm_id`, `timeout_s?`, `wait_for_serial?`, `wait_for_agent?` | Reboot ordenado via guest agent; espera o reset no QEMU |
 | `vm_status` | `vm_id` | Estado do QEMU, uptime, último evento |
 | `vm_list_images` | — | Catálogo de imagens douradas |
 
