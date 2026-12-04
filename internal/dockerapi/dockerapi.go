@@ -178,6 +178,16 @@ func (c *Client) PullIfMissing(ctx context.Context, image string) error {
 	return c.do(ctx, http.MethodPost, "/images/create?fromImage="+url.QueryEscape(ref)+"&tag="+url.QueryEscape(tag), nil, &sink)
 }
 
+// ImageExists reports whether an image is present locally.
+func (c *Client) ImageExists(ctx context.Context, image string) (bool, error) {
+	var info map[string]any
+	err := c.do(ctx, http.MethodGet, "/images/"+url.PathEscape(image)+"/json", nil, &info)
+	if IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // Start starts a container.
 func (c *Client) Start(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodPost, "/containers/"+id+"/start", nil, nil)

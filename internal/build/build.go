@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"qfa/internal/dockerapi"
@@ -43,7 +44,17 @@ type Config struct {
 	// Tool is a host path of a qfa-server binary, mounted into the Windows
 	// build container for "mkcat" (driver package catalogs).
 	Tool string
+	// MaxRunning is how many builds run at once (0: no limit); the others
+	// wait in state "queued".
+	MaxRunning int
+	// MinFreeGiB: a build does not start when QFA_ROOT's filesystem has
+	// less than this plus buildNeedGiB free.
+	MinFreeGiB int64
 }
+
+// buildNeedGiB is roughly what a build writes (a kernel's object directory
+// grows by a few GiB on a first build).
+const buildNeedGiB = 5
 
 // Status describes a build.
 type Status struct {
@@ -54,7 +65,7 @@ type Status struct {
 	Src         string            `json:"src"`
 	Preset      string            `json:"preset,omitempty"`
 	Kernel      string            `json:"kernel_build,omitempty"`
-	State       string            `json:"state"` // running | succeeded | failed
+	State       string            `json:"state"` // queued | running | succeeded | failed
 	ExitCode    int               `json:"exit_code"`
 	Error       string            `json:"error,omitempty"`
 	StartedAt   time.Time         `json:"started_at"`
@@ -79,6 +90,7 @@ type Builder struct {
 	mu      sync.Mutex
 	builds  map[string]*entry
 	objBusy map[string]string // obj dir -> running build id
+	slots   chan struct{}     // MaxRunning tokens (nil: no limit)
 }
 
 // New returns a Builder and loads finished builds from disk.
@@ -87,12 +99,15 @@ func New(cfg Config) *Builder {
 		cfg.Log = slog.Default()
 	}
 	b := &Builder{cfg: cfg, builds: map[string]*entry{}, objBusy: map[string]string{}}
+	if cfg.MaxRunning > 0 {
+		b.slots = make(chan struct{}, cfg.MaxRunning)
+	}
 	for _, kind := range []string{"kernels", "modules", "windrivers", "qemu"} {
 		dirs, _ := filepath.Glob(filepath.Join(cfg.Root, "artifacts", kind, "*", "status.json"))
 		for _, f := range dirs {
 			var st Status
 			if raw, err := os.ReadFile(f); err == nil && json.Unmarshal(raw, &st) == nil {
-				if st.State == "running" { // server died mid-build
+				if st.State == "running" || st.State == "queued" { // server died mid-build
 					st.State, st.Error = "failed", "qfa-server restarted during the build"
 				}
 				e := &entry{st: st, doneCh: make(chan struct{})}
@@ -171,8 +186,10 @@ var Presets = map[string][]string{
 
 // baseline makes kernels debuggable and bootable on qfa VMs.
 var baseline = []string{
-	// device_add: PCIe hot-plug into qfa's spare root ports.
-	"CONFIG_HOTPLUG_PCI=y", "CONFIG_HOTPLUG_PCI_PCIE=y",
+	// device_add: PCIe hot-plug into qfa's spare root ports. QEMU's q35
+	// hands hot-plug to ACPI (_OSC denies native PCIe hot-plug), so the
+	// ACPI driver is the one that sees devices arrive.
+	"CONFIG_HOTPLUG_PCI=y", "CONFIG_HOTPLUG_PCI_PCIE=y", "CONFIG_HOTPLUG_PCI_ACPI=y",
 	"CONFIG_DEBUG_KERNEL=y", "CONFIG_DEBUG_INFO_DWARF5=y", "CONFIG_DEBUG_INFO_NONE=n",
 	"CONFIG_DEBUG_INFO_REDUCED=n", "CONFIG_GDB_SCRIPTS=y", "CONFIG_FRAME_POINTER=y",
 	"CONFIG_RANDOMIZE_BASE=n", "CONFIG_MAGIC_SYSRQ=y", "CONFIG_KALLSYMS_ALL=y",
@@ -476,7 +493,7 @@ func (b *Builder) start(ctx context.Context, kind, image string, st Status, scri
 		return nil, fmt.Errorf("build image %s: %w (build it with `make build-images`)", image, err)
 	}
 	st.ID = newID()
-	st.State = "running"
+	st.State = "queued"
 	st.StartedAt = time.Now().UTC()
 	st.ArtifactDir = filepath.Join(b.cfg.Root, "artifacts", kind, st.ID)
 	if err := os.MkdirAll(st.ArtifactDir, 0o755); err != nil {
@@ -493,16 +510,6 @@ func (b *Builder) start(ctx context.Context, kind, image string, st Status, scri
 			NetworkMode: "none",
 		},
 	}
-	cid, err := b.cfg.Docker.Create(ctx, "qfa-build-"+st.ID, spec)
-	if err != nil {
-		_ = os.RemoveAll(st.ArtifactDir)
-		return nil, err
-	}
-	if err := b.cfg.Docker.Start(ctx, cid); err != nil {
-		_ = b.cfg.Docker.Remove(context.WithoutCancel(ctx), cid)
-		_ = os.RemoveAll(st.ArtifactDir)
-		return nil, err
-	}
 	e := &entry{st: st, doneCh: make(chan struct{})}
 	b.mu.Lock()
 	b.builds[st.ID] = e
@@ -511,11 +518,93 @@ func (b *Builder) start(ctx context.Context, kind, image string, st Status, scri
 	}
 	b.mu.Unlock()
 	b.save(e)
-	go b.finish(e, cid, lockObj)
+	go b.run(e, spec, lockObj)
 	cp := e.st
 	return &cp, nil
 }
 
+// run waits for a build slot, then starts the build's container and waits
+// for it.
+func (b *Builder) run(e *entry, spec dockerapi.ContainerSpec, lockObj string) {
+	if b.slots != nil {
+		b.slots <- struct{}{}
+		defer func() { <-b.slots }()
+	}
+	ctx := context.Background()
+	e.mu.Lock()
+	id := e.st.ID
+	e.st.State, e.st.StartedAt = "running", time.Now().UTC()
+	e.mu.Unlock()
+	b.save(e)
+	fail := func(err error) {
+		now := time.Now().UTC()
+		e.mu.Lock()
+		e.st.State, e.st.Error, e.st.FinishedAt = "failed", err.Error(), &now
+		e.mu.Unlock()
+		b.save(e)
+		b.mu.Lock()
+		if lockObj != "" {
+			delete(b.objBusy, lockObj)
+		}
+		b.mu.Unlock()
+		close(e.doneCh)
+		b.cfg.Log.Warn("build failed to start", "build", id, "err", err)
+	}
+	if err := b.checkDisk(); err != nil {
+		fail(err)
+		return
+	}
+	cid, err := b.cfg.Docker.Create(ctx, "qfa-build-"+id, spec)
+	if err != nil {
+		fail(err)
+		return
+	}
+	if err := b.cfg.Docker.Start(ctx, cid); err != nil {
+		_ = b.cfg.Docker.Remove(ctx, cid)
+		fail(err)
+		return
+	}
+	b.finish(e, cid, lockObj)
+}
+
+// checkDisk refuses to start a build that could fill QFA_ROOT's filesystem.
+func (b *Builder) checkDisk() error {
+	if b.cfg.MinFreeGiB <= 0 {
+		return nil
+	}
+	var st syscall.Statfs_t
+	if syscall.Statfs(b.cfg.Root, &st) != nil {
+		return nil
+	}
+	free := int64(st.Bavail) * int64(st.Bsize)
+	if free < (b.cfg.MinFreeGiB+buildNeedGiB)<<30 {
+		return fmt.Errorf("not enough disk to build: %.1f GiB free; a build needs ~%d GiB and qfa keeps %d GiB free (QFA_MIN_FREE_GIB). Free space with gc",
+			float64(free)/(1<<30), buildNeedGiB, b.cfg.MinFreeGiB)
+	}
+	return nil
+}
+
+// Running counts the builds running and queued.
+func (b *Builder) Running() (running, queued int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, e := range b.builds {
+		e.mu.Lock()
+		switch e.st.State {
+		case "running":
+			running++
+		case "queued":
+			queued++
+		}
+		e.mu.Unlock()
+	}
+	return
+}
+
+// MaxRunning is the configured limit of simultaneous builds (0: none).
+func (b *Builder) MaxRunning() int { return b.cfg.MaxRunning }
+
+// finish waits for a started build's container and records the outcome.
 func (b *Builder) finish(e *entry, cid, lockObj string) {
 	ctx := context.Background()
 	code, err := b.cfg.Docker.Wait(ctx, cid)
@@ -748,4 +837,35 @@ func (b *Builder) StartQemu(ctx context.Context, o QemuOptions) (*Status, error)
 	env := []string{"SRC=" + src, "PATCHES=" + strings.Join(dirs, " "), "OUT=/out", "OBJ=/obj", "JOBS=" + fmt.Sprint(o.Jobs), "RECONFIGURE=" + reconf}
 	script := "set -o pipefail; qfa-build-qemu 2>&1 | tee /out/build.log"
 	return b.start(ctx, "qemu", b.cfg.QemuImage, st, script, env, mounts, obj)
+}
+
+// Remove deletes a finished build and its artifacts (gc).
+func (b *Builder) Remove(id string) error {
+	if !idRe.MatchString(id) {
+		return fmt.Errorf("invalid build id %q", id)
+	}
+	b.mu.Lock()
+	e, ok := b.builds[id]
+	if !ok {
+		b.mu.Unlock()
+		return fmt.Errorf("no build %q", id)
+	}
+	e.mu.Lock()
+	state, dir := e.st.State, e.st.ArtifactDir
+	e.mu.Unlock()
+	if state == "running" || state == "queued" {
+		b.mu.Unlock()
+		return fmt.Errorf("build %s is %s", id, state)
+	}
+	delete(b.builds, id)
+	b.mu.Unlock()
+	return os.RemoveAll(dir)
+}
+
+// ObjBusy reports whether a build is using (or waiting for) obj.
+func (b *Builder) ObjBusy(obj string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, busy := b.objBusy[filepath.Clean(obj)]
+	return busy
 }

@@ -53,52 +53,14 @@ type auditEntry struct {
 	DurationMS int64           `json:"duration_ms"`
 }
 
-// Build reads the audit log at auditPath for the calls about vm (by vm_id,
-// and the vm_create that made it) and merges them with its events.
-func Build(auditPath string, meta vmm.Meta, evs []events.Event) (*Timeline, error) {
+// Build reads the audit log files (oldest first, see audit.Files) for the
+// calls about vm (by vm_id, and the vm_create that made it) and merges them
+// with its events.
+func Build(auditFiles []string, meta vmm.Meta, evs []events.Event) (*Timeline, error) {
 	t := &Timeline{VM: meta, Generated: time.Now().UTC(), Tools: map[string]int{}, Items: []Item{}}
 	sessions := map[string]bool{}
-	if f, err := os.Open(auditPath); err == nil {
-		defer f.Close()
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 1<<20), 16<<20)
-		for sc.Scan() {
-			line := sc.Bytes()
-			// Cheap filter before decoding: the VM's id appears in the line.
-			if !strings.Contains(string(line), meta.ID) && !strings.Contains(string(line), `"vm_create"`) {
-				continue
-			}
-			var e auditEntry
-			if json.Unmarshal(line, &e) != nil {
-				continue
-			}
-			var args map[string]any
-			_ = json.Unmarshal(e.Args, &args)
-			mine := false
-			for _, k := range []string{"vm_id", "debugger_vm_id", "source_vm_id", "target_vm_id"} {
-				mine = mine || args[k] == meta.ID
-			}
-			// The vm_create that made this VM: just before its creation,
-			// with its name (vm_create's arguments do not hold the id).
-			if e.Tool == "vm_create" && !mine {
-				d := meta.CreatedAt.Sub(e.Time)
-				name, _ := args["name"].(string)
-				mine = d >= -2*time.Second && d <= 10*time.Minute && name == meta.Name && e.Time.Add(time.Duration(e.DurationMS)*time.Millisecond).After(meta.CreatedAt.Add(-2*time.Second))
-			}
-			if !mine || e.Time.Before(meta.CreatedAt.Add(-10*time.Minute)) {
-				continue
-			}
-			it := Item{Time: e.Time, Kind: "call", Name: e.Tool, Summary: summarizeArgs(args), Error: e.Error, DurationMS: e.DurationMS, Session: e.Session}
-			t.Items = append(t.Items, it)
-			t.Calls++
-			t.Tools[e.Tool]++
-			if !e.OK || e.Error != "" {
-				t.Errors++
-			}
-			if e.Session != "" {
-				sessions[e.Session] = true
-			}
-		}
+	for _, p := range auditFiles {
+		t.readAudit(p, meta, sessions)
 	}
 	for _, e := range evs {
 		it := Item{Time: e.Time, Kind: "event", Name: e.Type, Class: e.Class, Summary: e.Detail}
@@ -117,6 +79,54 @@ func Build(auditPath string, meta vmm.Meta, evs []events.Event) (*Timeline, erro
 	}
 	sort.Strings(t.Sessions)
 	return t, nil
+}
+
+// readAudit adds the calls about the VM in one audit file.
+func (t *Timeline) readAudit(path string, meta vmm.Meta, sessions map[string]bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 16<<20)
+	for sc.Scan() {
+		line := sc.Bytes()
+		// Cheap filter before decoding: the VM's id appears in the line.
+		if !strings.Contains(string(line), meta.ID) && !strings.Contains(string(line), `"vm_create"`) {
+			continue
+		}
+		var e auditEntry
+		if json.Unmarshal(line, &e) != nil {
+			continue
+		}
+		var args map[string]any
+		_ = json.Unmarshal(e.Args, &args)
+		mine := false
+		for _, k := range []string{"vm_id", "debugger_vm_id", "source_vm_id", "target_vm_id"} {
+			mine = mine || args[k] == meta.ID
+		}
+		// The vm_create that made this VM: just before its creation,
+		// with its name (vm_create's arguments do not hold the id).
+		if e.Tool == "vm_create" && !mine {
+			d := meta.CreatedAt.Sub(e.Time)
+			name, _ := args["name"].(string)
+			mine = d >= -2*time.Second && d <= 10*time.Minute && name == meta.Name && e.Time.Add(time.Duration(e.DurationMS)*time.Millisecond).After(meta.CreatedAt.Add(-2*time.Second))
+		}
+		if !mine || e.Time.Before(meta.CreatedAt.Add(-10*time.Minute)) {
+			continue
+		}
+		it := Item{Time: e.Time, Kind: "call", Name: e.Tool, Summary: summarizeArgs(args), Error: e.Error, DurationMS: e.DurationMS, Session: e.Session}
+		t.Items = append(t.Items, it)
+		t.Calls++
+		t.Tools[e.Tool]++
+		if !e.OK || e.Error != "" {
+			t.Errors++
+		}
+		if e.Session != "" {
+			sessions[e.Session] = true
+		}
+	}
 }
 
 // summarizeArgs renders a call's arguments on one line, without the VM id

@@ -66,6 +66,13 @@ func (m *Manager) Fork(ctx context.Context, id string, o ForkOptions) (*ForkResu
 		// QEMU refuses device state for devices it does not have.
 		return nil, fmt.Errorf("VM has %d hot-added device(s) (device_list); device_del them first", len(devs))
 	}
+	// All the clones must fit before the source is paused and saved.
+	if err := m.precheck(src.RAM, src.CPUs, o.Count); err != nil {
+		return nil, err
+	}
+	if err := m.checkDisk(src.ramBytes(), "the fork's memory state"); err != nil {
+		return nil, err
+	}
 	if src.kdSession() != nil {
 		return nil, errors.New("kd is attached; kd_detach first")
 	}

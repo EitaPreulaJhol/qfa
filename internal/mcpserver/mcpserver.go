@@ -21,6 +21,7 @@ import (
 	"qfa/internal/bisect"
 	"qfa/internal/build"
 	"qfa/internal/events"
+	"qfa/internal/gc"
 	"qfa/internal/serial"
 	"qfa/internal/timeline"
 	"qfa/internal/vmm"
@@ -33,7 +34,10 @@ const instructions = `qfa (QEMU for Agents) runs disposable QEMU/KVM virtual mac
 Linux and Windows kernel and driver work.
 
 Typical loop:
- 1. vm_list_images, then vm_create (network "none" by default; the VM is isolated).
+ 1. vm_list_images, then vm_create (network "none" by default: no network; "isolated" gives
+    internet access only). VMs expire (ttl; vm_ttl extends or pins them), and qfa enforces
+    RAM/vCPU/VM/disk limits: on "quota exceeded", system_status shows what is in use; stop or
+    destroy VMs you no longer need, and gc frees disk from old builds.
  2. Wait for boot with serial_send (expect a login prompt) or events_wait.
  3. snapshot_create "clean" once the guest is ready, and again right before loading
     untrusted/experimental code ("pre-load").
@@ -113,6 +117,9 @@ type Server struct {
 	// Activity, if set, receives every tool call as it starts and ends
 	// (the web UI's live view).
 	Activity *activity.Log
+	// GC, if set, serves the gc tool; GCAge is its default older_than.
+	GC    *gc.Collector
+	GCAge time.Duration
 }
 
 // New builds the MCP server with all tools registered.
@@ -130,6 +137,7 @@ func New(mgr *vmm.Manager, bld *build.Builder, bis *bisect.Bisector, al *audit.L
 	s.registerKD()
 	s.registerWin()
 	s.registerBisect()
+	s.registerOps()
 	return s
 }
 
@@ -255,7 +263,7 @@ type createIn struct {
 	Name         string `json:"name,omitempty" jsonschema:"free-form label for humans"`
 	RAM          string `json:"ram,omitempty" jsonschema:"guest RAM, e.g. 4G (default 4G)"`
 	CPUs         int    `json:"cpus,omitempty" jsonschema:"vCPUs (default 2)"`
-	Network      string `json:"network,omitempty" jsonschema:"none (default, fully isolated) or nat (outbound internet)"`
+	Network      string `json:"network,omitempty" jsonschema:"none (default: no network at all), isolated (internet only: the host, the LAN and private addresses are unreachable; for downloads in untrusted guests) or nat (unfiltered outbound access, including the host's network)"`
 	DiskGiB      int    `json:"disk_gib,omitempty" jsonschema:"disk size in GiB (default: base image size)"`
 	Kernel       string `json:"kernel,omitempty" jsonschema:"optional kernel build id (from build_linux_kernel) to boot directly instead of the image's own kernel"`
 	Append       string `json:"kernel_append,omitempty" jsonschema:"extra kernel command line for kernel boots (console=ttyS0, root= and nokaslr are already set)"`
@@ -266,6 +274,8 @@ type createIn struct {
 	HotplugPorts int    `json:"hotplug_ports,omitempty" jsonschema:"spare PCIe root ports for device_add (default 4, max 8; -1: none)"`
 	WaitFor      string `json:"wait_for_serial,omitempty" jsonschema:"optional regex; return only after it appears on the serial console (e.g. 'login:')"`
 	WaitSecs     int    `json:"wait_timeout_s,omitempty" jsonschema:"timeout for wait_for_serial (default 180)"`
+	TTL          string `json:"ttl,omitempty" jsonschema:"lifetime, e.g. 2h or 3d (default: the server's, see system_status); none: no expiry. An expired VM is stopped, then destroyed after a grace period; vm_ttl extends it"`
+	Pinned       bool   `json:"pinned,omitempty" jsonschema:"never expire (for long-lived VMs a human relies on)"`
 }
 
 type createOut struct {
@@ -643,7 +653,11 @@ func (s *Server) register() {
 					return nil, createOut{}, fmt.Errorf("wait_for_serial: %w", err)
 				}
 			}
-			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, Record: in.Record, QemuBuild: in.QemuBuild, HotplugPorts: in.HotplugPorts})
+			ttl, err := parseTTL(in.TTL)
+			if err != nil {
+				return nil, createOut{}, err
+			}
+			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{TTL: ttl, Pinned: in.Pinned, Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, Record: in.Record, QemuBuild: in.QemuBuild, HotplugPorts: in.HotplugPorts})
 			if err != nil {
 				return nil, createOut{}, err
 			}
@@ -775,7 +789,7 @@ func (s *Server) register() {
 			if err != nil {
 				return nil, timelineOut{}, err
 			}
-			tl, err := timeline.Build(filepath.Join(s.mgr.Root(), "audit.jsonl"), vm.Meta, vm.Events.Since(0, nil))
+			tl, err := timeline.Build(audit.Files(filepath.Join(s.mgr.Root(), "audit.jsonl")), vm.Meta, vm.Events.Since(0, nil))
 			if err != nil {
 				return nil, timelineOut{}, err
 			}

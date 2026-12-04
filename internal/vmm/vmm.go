@@ -51,6 +51,8 @@ type Config struct {
 	// SymCache serves symbols to kd in debugger VMs (nil: kd uses
 	// Microsoft's symbol server directly).
 	SymCache *symcache.Cache
+	// Limits bound the VMs' resources and lifetime.
+	Limits Limits
 }
 
 // Image is a base disk VMs boot from (Root/images/<name>.qcow2 plus an
@@ -97,6 +99,10 @@ type Meta struct {
 	RR        string    `json:"rr,omitempty"`
 	ReplayOf  string    `json:"replay_of,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+	// ExpiresAt: past it the VM is stopped, and destroyed after the grace
+	// period (Limits.TTLGrace), unless Pinned.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	Pinned    bool       `json:"pinned,omitempty"`
 }
 
 // VM is a running (or recovered) VM.
@@ -117,6 +123,8 @@ type VM struct {
 	log      *slog.Logger
 	// lifecycle serializes Start, Stop and Destroy of this VM.
 	lifecycle sync.Mutex
+	// expiredStop: the janitor stopped this VM when it expired.
+	expiredStop bool
 }
 
 // Manager owns all VMs.
@@ -129,6 +137,8 @@ type Manager struct {
 	creating map[string]bool
 	// sigs counts crash signatures (crash_report).
 	sigs sigBook
+	// reserved holds the resources of VMs being created or started.
+	reserved map[string]reservation
 }
 
 // New returns a Manager. Call Recover to reattach to VMs that survived a
@@ -148,7 +158,7 @@ func New(cfg Config) (*Manager, error) {
 	if err := ensureBaseLink(cfg.Root); err != nil {
 		cfg.Log.Warn("cannot link /base to the images dir; image_create_from_vm will not work", "err", err)
 	}
-	return &Manager{cfg: cfg, vms: map[string]*VM{}, creating: map[string]bool{}}, nil
+	return &Manager{cfg: cfg, vms: map[string]*VM{}, creating: map[string]bool{}, reserved: map[string]reservation{}}, nil
 }
 
 var idRe = regexp.MustCompile(`^[0-9a-f]{8}$`)
@@ -219,7 +229,7 @@ type CreateOptions struct {
 	Name    string
 	RAM     string // e.g. "4G"
 	CPUs    int
-	Network string // "none" (default) or "nat"
+	Network string // "none" (default), "nat" or "isolated" (internet only)
 	DiskGiB int    // 0 = size of the base image
 	// Kernel boots a kernel built by build_linux_kernel directly (QEMU
 	// -kernel), using the image's disk as root filesystem.
@@ -242,6 +252,10 @@ type CreateOptions struct {
 	// HotplugPorts is the number of spare PCIe root ports for device_add:
 	// 0 = the default (4), -1 = none (clones of VMs made before them).
 	HotplugPorts int
+	// TTL is the VM's lifetime (0: the default, Limits.DefaultTTL;
+	// negative: none). Pinned VMs never expire.
+	TTL    time.Duration
+	Pinned bool
 
 	kernelCmdline string      // full kernel command line (clones repeat their source's)
 	fork          *forkSpec   // set by Fork
@@ -298,9 +312,9 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	switch o.Network {
 	case "":
 		o.Network = "none"
-	case "none", "nat":
+	case "none", "nat", "isolated":
 	default:
-		return nil, fmt.Errorf("network must be \"none\" or \"nat\"")
+		return nil, fmt.Errorf("network must be \"none\", \"nat\" or \"isolated\"")
 	}
 	if o.HvSyndbg && (img.OS != "windows" || o.NoHyperV) {
 		return nil, fmt.Errorf("hv_syndbg needs a Windows image and the Hyper-V enlightenments (not no_hyperv)")
@@ -325,8 +339,18 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	if o.DiskGiB < baseGiB {
 		o.DiskGiB = baseGiB
 	}
+	// A new overlay starts small; a fork's state file is linked, not
+	// copied; a replay copies the recorded disk.
+	if err := m.checkDisk(1<<30, "a new VM"); err != nil {
+		return nil, err
+	}
 
 	id := newID()
+	release, err := m.admit(id, o.RAM, o.CPUs, true)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	m.mu.Lock()
 	m.creating[id] = true
 	m.mu.Unlock()
@@ -395,8 +419,14 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		"ARGUMENTS": "-gdb unix:" + runInGuest + "/gdb.sock,server=on,wait=off -device pvpanic -action panic=pause" +
 			" -vnc unix:" + runInGuest + "/vnc.sock,websocket=unix:" + runInGuest + "/" + vncSocket,
 	}
-	if o.Network == "none" {
+	var entry []string
+	switch o.Network {
+	case "none":
 		env["NETWORK"] = "N"
+	case "isolated":
+		// The container's firewall cuts the guest off from the host and
+		// private networks before qemux sets up the guest's NAT.
+		entry = isolatedEntrypoint()
 	}
 	if o.HotplugPorts == 0 {
 		o.HotplugPorts = 4
@@ -470,7 +500,6 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		return nil, fmt.Errorf("pull %s: %w", cimg, err)
 	}
 	stop := 5
-	var entry []string
 	if rrMode != "" {
 		entry = rrCommand(rrMode, o)
 	}
@@ -505,14 +534,27 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 			ID: id, Name: o.Name, Image: img.Name, OS: img.OS, ContainerID: cid, ContainerName: cname,
 			RAM: o.RAM, CPUs: o.CPUs, Network: o.Network, DiskGiB: o.DiskGiB, CreatedAt: time.Now().UTC(),
 			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg, QemuBuild: o.QemuBuild, HotplugPorts: max(o.HotplugPorts, 0),
-			RR: rrMode, ReplayOf: replayOf(o),
+			RR: rrMode, ReplayOf: replayOf(o), Pinned: o.Pinned,
 		},
-		Events: events.NewLog(1000),
-		dir:    dir,
-		log:    m.cfg.Log.With("vm", id),
+		dir: dir,
+		log: m.cfg.Log.With("vm", id),
+	}
+	ttl := o.TTL
+	if ttl == 0 {
+		ttl = m.cfg.Limits.DefaultTTL
+	}
+	if ttl > 0 {
+		t := vm.CreatedAt.Add(ttl).Truncate(time.Second)
+		vm.ExpiresAt = &t
+	}
+	if vm.Events, err = events.Open(filepath.Join(dir, eventsFile), eventsKept); err != nil {
+		_ = m.cfg.Docker.Remove(context.WithoutCancel(ctx), cid)
+		cleanup()
+		return nil, err
 	}
 	fail := func(err error) (*VM, error) {
 		_ = m.cfg.Docker.Remove(context.WithoutCancel(ctx), cid)
+		vm.Events.Close()
 		cleanup()
 		return nil, err
 	}
@@ -543,6 +585,13 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	vm.Events.Publish(events.Event{Class: events.ClassLifecycle, Type: "created", Source: "qfa"})
 	return vm, nil
 }
+
+// eventsFile is the VM's persisted event log (in its directory), keeping
+// eventsKept events.
+const (
+	eventsFile = "events.jsonl"
+	eventsKept = 1000
+)
 
 // Dir is the VM's directory on the host.
 func (vm *VM) Dir() string { return vm.dir }
@@ -620,9 +669,13 @@ func (m *Manager) Recover(ctx context.Context) {
 			m.cfg.Log.Warn("recover: no metadata, skipping", "vm", id, "err", err)
 			continue
 		}
-		vm := &VM{Events: events.NewLog(1000), dir: dir, log: m.cfg.Log.With("vm", id)}
+		vm := &VM{dir: dir, log: m.cfg.Log.With("vm", id)}
 		if err := json.Unmarshal(b, &vm.Meta); err != nil {
 			continue
+		}
+		if vm.Events, err = events.Open(filepath.Join(dir, eventsFile), eventsKept); err != nil {
+			m.cfg.Log.Warn("recover: events log", "vm", id, "err", err)
+			vm.Events = events.NewLog(eventsKept)
 		}
 		if s.State == "running" {
 			if err := m.attach(ctx, vm, 15*time.Second); err != nil {
@@ -680,6 +733,7 @@ func (m *Manager) Destroy(ctx context.Context, id string) error {
 	m.mu.Lock()
 	delete(m.vms, id)
 	m.mu.Unlock()
+	vm.Events.Close()
 	return os.RemoveAll(filepath.Join(m.cfg.Root, "vms", id))
 }
 

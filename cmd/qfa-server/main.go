@@ -26,6 +26,7 @@ import (
 	"qfa/internal/bisect"
 	"qfa/internal/build"
 	"qfa/internal/dockerapi"
+	"qfa/internal/gc"
 	"qfa/internal/mcpserver"
 	"qfa/internal/symcache"
 	"qfa/internal/unixsock"
@@ -51,6 +52,10 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "pehash" {
 		os.Exit(pehashMain(os.Args[2:]))
+	}
+	// Docker's HEALTHCHECK: the server's /healthz (no curl in the image).
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		os.Exit(healthcheck(env("QFA_ADDR", ":7700")))
 	}
 	// Runs in a sidecar container sharing a Windows VM's network namespace
 	// (see internal/syndbg): QEMU hv-syndbg UDP <-> unix socket.
@@ -95,12 +100,20 @@ func main() {
 		*symDir = filepath.Join(*root, "symcache")
 	}
 	syms := symcache.New(*symDir, *symUpstream)
-	mgr, err := vmm.New(vmm.Config{Root: *root, QemuImage: *qemuImage, Docker: dc, Log: log, SymCache: syms})
+	lim, gcAge, gcEvery, maxBuilds, err := limitsFromEnv()
+	if err != nil {
+		log.Error("limits", "err", err)
+		os.Exit(1)
+	}
+	mgr, err := vmm.New(vmm.Config{Root: *root, QemuImage: *qemuImage, Docker: dc, Log: log, SymCache: syms, Limits: lim})
 	if err != nil {
 		log.Error("vmm", "err", err)
 		os.Exit(1)
 	}
 	mgr.Recover(ctx)
+	log.Info("limits", "max_vms", lim.MaxVMs, "max_ram_mib", lim.MaxRAMMiB, "max_cpus", lim.MaxCPUs, "max_builds", maxBuilds,
+		"min_free_gib", lim.MinFreeGiB, "default_ttl", lim.DefaultTTL, "ttl_grace", lim.TTLGrace, "gc_age", gcAge, "gc_interval", gcEvery)
+	go mgr.Janitor(ctx, time.Minute)
 
 	al, err := audit.Open(filepath.Join(*root, "audit.jsonl"))
 	if err != nil {
@@ -130,7 +143,8 @@ func main() {
 	if err != nil {
 		log.Warn("no build tool copy; Windows driver packages (INF + catalog) disabled", "err", err)
 	}
-	bld := build.New(build.Config{Root: *root, Image: *buildImage, WinImage: *winBuildImage, QemuImage: env("QFA_QEMU_BUILD_IMAGE", "qfa/build-qemu:dev"), Docker: dc, Workspaces: ws, Log: log, OnSuccess: publish, Tool: tool})
+	bld := build.New(build.Config{Root: *root, Image: *buildImage, WinImage: *winBuildImage, QemuImage: env("QFA_QEMU_BUILD_IMAGE", "qfa/build-qemu:dev"), Docker: dc, Workspaces: ws, Log: log, OnSuccess: publish, Tool: tool,
+		MaxRunning: maxBuilds, MinFreeGiB: lim.MinFreeGiB})
 	for _, st := range bld.List() {
 		publish(st) // builds from before the cache existed
 	}
@@ -138,6 +152,12 @@ func main() {
 	srv := mcpserver.New(mgr, bld, bis, al)
 	act := activity.New(500)
 	srv.Activity = act
+	col := &gc.Collector{Root: *root, Bld: bld, Bis: bis, Mgr: mgr, Log: log}
+	srv.GC, srv.GCAge = col, gcAge
+	if gcAge > 0 && gcEvery > 0 {
+		// Automatic cleanup, and sooner when the disk runs low.
+		go col.Loop(ctx, gcEvery, uint64(2*lim.MinFreeGiB)<<30, gc.Options{OlderThan: gcAge})
+	}
 
 	if *stdio {
 		if err := srv.MCP().Run(ctx, &mcp.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {
@@ -160,10 +180,10 @@ func main() {
 			uiHosts = append(uiHosts, h)
 		}
 	}
-	mux.Handle("/ui/", webui.Handler(webui.Config{Manager: mgr, Builder: bld, Activity: act, Docker: dc,
+	mux.Handle("/ui/", webui.Handler(webui.Config{Manager: mgr, Builder: bld, Activity: act, Docker: dc, GC: col, GCAge: gcAge, System: func() any { return srv.SystemStatus() },
 		Root: *root, NoVNC: novnc, Token: os.Getenv("QFA_TOKEN"), Hosts: uiHosts, Log: log}))
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/ui/", http.StatusSeeOther) })
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+	mux.HandleFunc("/healthz", healthz(dc, *root, *qemuImage, lim.MinFreeGiB))
 
 	hs := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {

@@ -754,3 +754,81 @@ func TestDebugTools(t *testing.T) {
 		}
 	})
 }
+
+// TestOps covers the guard rails: resource limits, VM lifetimes, the
+// isolated network, cleanup and the health check. ~6 minutes (a VM is left
+// to expire).
+func TestOps(t *testing.T) {
+	if !hasImage(t, "debian12-dbg") {
+		t.Skip("needs the debian12-dbg image")
+	}
+	sys := call(t, "system_status", obj{})
+	must(t, "limits", fmt.Sprint(sys["max_ram_mib"], " ", sys["min_free_gib"]), `^\d+ \d+$`)
+
+	t.Run("quota", func(t *testing.T) {
+		_, err := callE(t, "vm_create", obj{"image": "debian12-dbg", "ram": "100000G"}, true)
+		if err == nil {
+			t.Fatal("a 100000G VM was created")
+		}
+		must(t, "quota error", err.Error(), `quota exceeded: .*QFA_MAX_RAM_MIB`)
+	})
+
+	t.Run("healthz", func(t *testing.T) {
+		base := strings.TrimSuffix(os.Getenv("QFA_URL"), "/mcp")
+		if base == "" {
+			base = "http://127.0.0.1:7700"
+		}
+		resp, err := http.Get(base + "/healthz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("healthz %d: %s", resp.StatusCode, b)
+		}
+		must(t, "checks", string(b), `^\{"checks":\[\{"name":"docker","ok":true\}.*\],"ok":true\}`)
+	})
+
+	t.Run("gc_dry_run", func(t *testing.T) {
+		out := call(t, "gc", obj{"older_than": "3650d"})
+		must(t, "dry run", fmt.Sprint(out["dry_run"], " ", str(out, "removed")), `^true \[\]$`)
+	})
+
+	t.Run("isolated_and_ttl", func(t *testing.T) {
+		vm := createVM(t, obj{"image": "debian12-dbg", "name": "e2e-isolated", "network": "isolated", "ttl": "4m", "wait_for_serial": "login: $"})
+		st := call(t, "vm_status", obj{"vm_id": vm})
+		must(t, "expiry", str(st, "expires_at"), `^20\d\d-`)
+		// /dev/tcp connects; refused destinations answer "No route to host".
+		probe := `r() { timeout 8 bash -c "exec 3<>/dev/tcp/$1/$2" 2>&1 | sed 's/.*: //' | tail -1; echo "rc=${PIPESTATUS[0]}"; }
+echo "dns=$(getent hosts deb.debian.org | awk '{print $1; exit}')"
+echo "internet=$(r 1.1.1.1 443 | tr '\n' ' ')"
+echo "dockerhost=$(r 172.17.0.1 7700 | tr '\n' ' ')"
+echo "lan=$(r 192.168.0.1 80 | tr '\n' ' ')"`
+		var out string
+		for i := 0; i < 30; i++ { // the guest agent comes up after the login prompt
+			res, err := callE(t, "guest_exec", obj{"vm_id": vm, "path": "/bin/bash", "args": []string{"-c", probe}, "timeout_s": 60}, true)
+			if err == nil {
+				out = str(res, "stdout")
+				break
+			}
+			time.Sleep(2 * time.Second)
+		}
+		t.Logf("probe:\n%s", out)
+		must(t, "DNS resolves", out, `dns=\S+`)
+		must(t, "internet reachable", out, `internet=rc=0`)
+		must(t, "host blocked", out, `dockerhost=No route to host rc=1`)
+		must(t, "LAN blocked", out, `lan=No route to host rc=1`)
+
+		after := lastSeq(t, vm)
+		ev := call(t, "events_wait", obj{"vm_id": vm, "types": []string{"expired"}, "after_seq": after, "timeout_s": 330})
+		must(t, "expired event", str(ev, "events"), `destroyed at .*"type":"expired"`)
+		must(t, "stopped", str(call(t, "vm_status", obj{"vm_id": vm})), `"container_state":"exited"`)
+		if _, err := callE(t, "vm_start", obj{"vm_id": vm}, true); err == nil || !strings.Contains(err.Error(), "vm_ttl") {
+			t.Errorf("vm_start of an expired VM: %v", err)
+		}
+		must(t, "pinned", str(call(t, "vm_ttl", obj{"vm_id": vm, "pinned": true})), `"pinned":true`)
+		call(t, "vm_start", obj{"vm_id": vm})
+		must(t, "timeline", str(call(t, "session_timeline", obj{"vm_id": vm}), "markdown"), "`expired`[\\s\\S]*`vm_ttl`[\\s\\S]*`lease`")
+	})
+}

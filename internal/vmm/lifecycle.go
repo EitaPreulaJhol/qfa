@@ -49,6 +49,14 @@ func (m *Manager) Start(ctx context.Context, id string) error {
 	if st.Running {
 		return fmt.Errorf("VM is already running")
 	}
+	if l := vm.lease(); !l.Pinned && l.ExpiresAt != nil && time.Now().After(*l.ExpiresAt) {
+		return fmt.Errorf("the VM expired at %s and is due for deletion; give it more time with vm_ttl first", l.ExpiresAt.Format(time.RFC3339))
+	}
+	release, err := m.admit(vm.ID, vm.RAM, vm.CPUs, false)
+	if err != nil {
+		return err
+	}
+	defer release()
 	vm.closeConns()
 	if err := m.cfg.Docker.Start(ctx, vm.ContainerID); err != nil {
 		return err

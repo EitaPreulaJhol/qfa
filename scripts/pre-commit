@@ -1,0 +1,11 @@
+#!/bin/sh
+# Git pre-commit hook (make hooks): gofmt and go vet, in Docker like every
+# other build step. The unit tests run in CI (make check) and take longer.
+# Skip once with: git commit --no-verify
+set -e
+cd "$(git rev-parse --show-toplevel)"
+if ! git diff --cached --name-only --diff-filter=ACM | grep -q '\.go$'; then
+	exit 0
+fi
+make -s fmt-check
+make -s vet

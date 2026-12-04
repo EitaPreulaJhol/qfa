@@ -1,0 +1,17 @@
+# Formatting, vet and unit tests, through the same Docker-based make targets
+# used locally. The end-to-end suite (make e2e) needs KVM and real VM images
+# and runs by hand.
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: .cache
+          key: go-${{ hashFiles('go.sum') }}
+      - run: make check

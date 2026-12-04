@@ -621,3 +621,30 @@ func shellWords(ws []string) string {
 func newID() string {
 	return fmt.Sprintf("%08x", uint32(time.Now().UnixNano()^int64(os.Getpid())<<16))
 }
+
+// Remove deletes a finished bisection: its status and its copy of the
+// source tree (gc).
+func (b *Bisector) Remove(id string) error {
+	if !idRe.MatchString(id) {
+		return fmt.Errorf("invalid bisection id %q", id)
+	}
+	b.mu.Lock()
+	r, ok := b.runs[id]
+	if ok {
+		r.mu.Lock()
+		running := r.st.State == "running"
+		r.mu.Unlock()
+		if running {
+			b.mu.Unlock()
+			return fmt.Errorf("bisection %s is running", id)
+		}
+		delete(b.runs, id)
+	}
+	b.mu.Unlock()
+	return os.RemoveAll(filepath.Join(b.root, "bisect", id))
+}
+
+// Dir is where a bisection keeps its work tree.
+func (b *Bisector) Dir(id string) string { return filepath.Join(b.root, "bisect", id) }
+
+var idRe = regexp.MustCompile(`^[0-9a-f]{8}$`)

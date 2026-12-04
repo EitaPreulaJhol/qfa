@@ -30,8 +30,10 @@ import (
 	"time"
 
 	"qfa/internal/activity"
+	"qfa/internal/audit"
 	"qfa/internal/build"
 	"qfa/internal/dockerapi"
+	"qfa/internal/gc"
 	"qfa/internal/serial"
 	"qfa/internal/timeline"
 	"qfa/internal/unixsock"
@@ -54,6 +56,11 @@ type Config struct {
 	// (QFA_UI_HOSTS), for reaching the UI through a proxy or tunnel.
 	Hosts []string
 	Log   *slog.Logger
+	// GC runs cleanups from the UI (GCAge: their default age); System
+	// reports limits and usage (mcpserver's system_status).
+	GC     *gc.Collector
+	GCAge  time.Duration
+	System func() any
 }
 
 type ui struct {
@@ -81,6 +88,8 @@ func Handler(cfg Config) http.Handler {
 	mux.HandleFunc("GET /ui/api/vms/{id}/timeline", u.timeline)
 	mux.HandleFunc("POST /ui/api/vms/{id}/action", u.action)
 	mux.HandleFunc("GET /ui/api/leftovers", u.leftovers)
+	mux.HandleFunc("GET /ui/api/gc", u.gcRun)
+	mux.HandleFunc("POST /ui/api/gc", u.gcRun)
 	mux.HandleFunc("POST /ui/api/leftovers/{kind}/{id}/remove", u.removeLeftover)
 	mux.HandleFunc("GET /ui/vnc/{id}", u.vnc)
 	mux.HandleFunc("GET /ui/login", u.loginForm)
@@ -260,6 +269,7 @@ type hostView struct {
 type overviewOut struct {
 	Time   time.Time      `json:"time"`
 	Host   hostView       `json:"host"`
+	System any            `json:"system,omitempty"`
 	VMs    []vmView       `json:"vms"`
 	Builds []build.Status `json:"builds"`
 }
@@ -269,6 +279,9 @@ func (u *ui) overview(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	vms := u.cfg.Manager.List()
 	out := overviewOut{Time: time.Now().UTC(), Host: hostInfo(u.cfg.Root), VMs: make([]vmView, len(vms))}
+	if u.cfg.System != nil {
+		out.System = u.cfg.System()
+	}
 	var wg sync.WaitGroup
 	for i, vm := range vms {
 		wg.Add(1)
@@ -471,7 +484,7 @@ func (u *ui) timeline(w http.ResponseWriter, r *http.Request) {
 	if vm == nil {
 		return
 	}
-	tl, err := timeline.Build(filepath.Join(u.cfg.Root, "audit.jsonl"), vm.Meta, vm.Events.Since(0, nil))
+	tl, err := timeline.Build(audit.Files(filepath.Join(u.cfg.Root, "audit.jsonl")), vm.Meta, vm.Events.Since(0, nil))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -641,6 +654,7 @@ func (u *ui) action(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var in struct {
 		Action string `json:"action"`
+		TTL    string `json:"ttl,omitempty"` // action "ttl": e.g. 24h, 3d, none
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&in); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -648,6 +662,34 @@ func (u *ui) action(w http.ResponseWriter, r *http.Request) {
 	}
 	var err error
 	defer func() { u.record(in.Action, id, nil, err) }()
+	switch in.Action {
+	case "pin", "unpin", "ttl":
+		var ttl *time.Duration
+		var pin *bool
+		if in.Action == "ttl" {
+			var d time.Duration
+			if strings.EqualFold(in.TTL, "none") {
+				d = -1
+			} else if d, err = vmm.ParseDuration(in.TTL); err != nil || d < time.Minute {
+				if err == nil {
+					err = errors.New("ttl must be at least a minute")
+				}
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			ttl = &d
+		} else {
+			p := in.Action == "pin"
+			pin = &p
+		}
+		var meta vmm.Meta
+		if meta, err = u.cfg.Manager.SetLease(id, ttl, pin); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		writeJSON(w, meta)
+		return
+	}
 	// Lifecycle actions finish even if the browser goes away: an interrupted
 	// start would leave a running container qfa is not attached to.
 	lctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 6*time.Minute)
@@ -692,6 +734,37 @@ func (u *ui) action(w http.ResponseWriter, r *http.Request) {
 	}
 	u.cfg.Log.Info("web UI action", "vm", id, "action", in.Action)
 	writeJSON(w, map[string]bool{"ok": true})
+}
+
+// gcRun previews (GET) or runs (POST) a cleanup of old builds and
+// bisections; ?older_than= overrides the server's age.
+func (u *ui) gcRun(w http.ResponseWriter, r *http.Request) {
+	if u.cfg.GC == nil {
+		http.Error(w, "gc is not configured", http.StatusNotFound)
+		return
+	}
+	age := u.cfg.GCAge
+	if s := r.URL.Query().Get("older_than"); s != "" {
+		d, err := vmm.ParseDuration(s)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		age = d
+	}
+	if age <= 0 {
+		age = 7 * 24 * time.Hour
+	}
+	dry := r.Method != http.MethodPost
+	rep, err := u.cfg.GC.Run(r.Context(), gc.Options{OlderThan: age, DryRun: dry})
+	if !dry {
+		u.record("gc", "", map[string]any{"older_than": age.String()}, err)
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, rep)
 }
 
 // leftovers lists VM containers and disks no VM owns, for pruning.

@@ -119,6 +119,9 @@ func (m *Manager) SaveSnapshot(ctx context.Context, id, name string, overwrite b
 	if err != nil {
 		return 0, err
 	}
+	if err := m.checkDisk(vm.ramBytes(), "the snapshot's memory state"); err != nil {
+		return 0, err
+	}
 	exists, err := m.hasSnapshot(ctx, id, name)
 	if err != nil {
 		return 0, err

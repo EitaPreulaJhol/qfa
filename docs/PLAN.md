@@ -478,9 +478,19 @@ Validado de ponta a ponta via MCP:
   - falhas de alocações `__GFP_NOWARN` não aparecem no dmesg. O sweep lê o `fail-nth` de volta na mesma tarefa (0 = injetado);
   - o `dash` não faz aritmética com endereços acima de 2^63 (`Illegal number: 0xffffffffa0000000`): o fim do módulo é somado nos 32 bits de baixo.
 - **ftrace (`trace_run`):** com `funcgraph-proc` as colunas mudam; o resumo em awk pega a duração e a função nos dois últimos campos separados por `|`, e tira o sufixo `[módulo]`.
-- **Hot-plug (`device_add`):** 4 `pcie-root-port` no slot 0x1c de toda VM nova; o guest Linux precisa de `CONFIG_HOTPLUG_PCI_PCIE` (o defconfig + kvm_guest.config não tem; entrou no baseline). Discos ganham um qcow2 próprio via `blockdev-add`; `DEVICE_DELETED` vira evento e o `device_del` espera por ele.
+- **Hot-plug (`device_add`):** 4 `pcie-root-port` no slot 0x1c de toda VM nova; o guest Linux precisa de `CONFIG_HOTPLUG_PCI_ACPI` (o q35 do QEMU entrega o hot-plug à ACPI: o `_OSC` nega o nativo, e só `CONFIG_HOTPLUG_PCI_PCIE` não basta) — o defconfig + kvm_guest.config não tem; entrou no baseline. Discos ganham um qcow2 próprio via `blockdev-add`; `DEVICE_DELETED` vira evento e o `device_del` espera por ele.
 - **`mem_diff` e `net_capture`:** leitura via `memsave`/`pmemsave`; entre snapshots, o estado atual vai para um snapshot temporário e volta no fim. A captura é um `filter-dump` no netdev (`object-add`/`object-del`), com decodificador pcap próprio (`internal/pcap`).
 - **Linha do tempo (`session_timeline`, botão Timeline na UI):** chamadas do audit log (por `vm_id`, mais o `vm_create` pelo nome e horário) + eventos da VM, em Markdown, HTML autocontido (CSP sem scripts) ou JSON.
+
+### Marco 11 (2026-12-04): pronto para uso contínuo
+- **Limites (`QFA_MAX_VMS`, `QFA_MAX_RAM_MIB`, `QFA_MAX_CPUS`, `QFA_MAX_BUILDS`, `QFA_MIN_FREE_GIB`):** RAM e vCPUs contam as VMs com QMP vivo mais reservas das que estão sendo criadas ou iniciadas, tomadas sob o lock do Manager (dois `vm_create` simultâneos não passam juntos). O `vm_fork`/`repro_run` checa todos os clones antes de pausar a origem. Snapshots, estado de fork e dumps pedem espaço igual à RAM da VM. Builds acima do limite ficam `queued`.
+- **TTL:** `expires_at` e `pinned` no `vm.json`; um janitor por minuto para a VM expirada (evento `expired`) e a destrói depois da carência. VMs antigas não têm TTL. `vm_start` recusa VM expirada até um `vm_ttl`.
+- **`gc`:** apaga builds e bisects antigos e os diretórios de objetos órfãos; mantém o que VMs usam, os kernels de módulos mantidos e o build mais recente de cada árvore + config. Diretórios de VM sem VM só são reportados (a remoção fica com a seção Leftovers da UI). Roda a cada 6 h e quando o disco cai abaixo de 2x o piso.
+- **Eventos persistentes:** `vms/<id>/events.jsonl`, compactado ao passar de 4x 1000 linhas; a sequência continua após reinício. O audit log roda em 64 MiB (3 arquivos).
+- **Rede `isolated`:** entrypoint da VM troca para um script que instala `QFA_ISOLATE` em OUTPUT e FORWARD (só na interface de saída do contêiner, para não quebrar DHCP/DNS do dnsmasq do qemux na bridge do guest) e faz `exec /run/entry.sh`. Lições:
+  - o resolver do Docker é o do host (aqui, um IP da LAN): DNS para ele passa só na porta 53;
+  - `REJECT` padrão vira "Connection refused" no guest, indistinguível de porta fechada; com `icmp-admin-prohibited` o guest vê "No route to host".
+- **Operação:** `/healthz` com checks (Docker, imagem da VM, `QFA_ROOT` gravável, piso de disco) e `qfa-server healthcheck` como HEALTHCHECK do compose; `make check`/`make hooks`; CI em `.github/workflows/ci.yml`.
 
 ---
 

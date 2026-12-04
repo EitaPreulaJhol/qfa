@@ -57,6 +57,55 @@ guests without a serial prompt, such as Windows). Record/replay VMs cannot
 be restarted, and a replay cannot be reset or rebooted. The web UI has the
 same actions.
 
+### Networks
+
+`vm_create network=` picks what the guest can reach:
+
+| Network | The guest reaches |
+|---|---|
+| `none` (default) | nothing: no NIC |
+| `isolated` | the internet only. A firewall in the VM's container rejects the host, the LAN and every private, link-local, CGNAT and multicast range (the guest sees "No route to host"); DNS goes only to the container's resolvers. For downloads in guests running untrusted code. |
+| `nat` | anything the host can reach, the host's own services and the LAN included |
+
+The `isolated` rules are installed before QEMU starts and fail closed: if
+they cannot be, the VM is not created. A host with a public address on its
+own interface is reachable through that address; put such hosts behind
+their own firewall.
+
+### Limits, lifetimes and cleanup
+
+qfa refuses work that would overload the host, with an error naming what
+is in use and what to stop (`system_status` shows the same):
+
+| Variable | Default | Limits |
+|---|---|---|
+| `QFA_MAX_VMS` | 16 | VMs, running or stopped |
+| `QFA_MAX_RAM_MIB` | 75% of the host's RAM | RAM of running VMs (`vm_create`, `vm_start`, all the clones of a `vm_fork` or `repro_run` up front) |
+| `QFA_MAX_CPUS` | 2x the host's CPUs | vCPUs of running VMs |
+| `QFA_MAX_BUILDS` | 2 | builds running at once; more wait in state `queued` |
+| `QFA_MIN_FREE_GIB` | 20 | free space kept on `QFA_ROOT`'s filesystem: VMs, snapshots, fork states, memory dumps (sized as the VM's RAM) and builds (~5 GiB) are refused below it |
+
+`0` disables a limit. VMs expire: after `QFA_DEFAULT_TTL` (24h) a VM is
+stopped (event `expired`), and `QFA_TTL_GRACE` (24h) later destroyed.
+`vm_create ttl=` sets another lifetime (`none`: no expiry), `vm_ttl`
+extends it or pins the VM (pinned VMs never expire); in the web UI, **Keep**
+and **+24 h** on a VM's page. VMs created before lifetimes existed have
+none.
+
+`gc` frees disk: builds (kernels, modules, drivers, QEMU) and bisections
+finished more than `older_than` ago (default `QFA_GC_AGE`, 7d), and object
+directories no remaining build uses. It keeps builds a VM boots or runs
+on, modules' kernels, running work, and the latest successful build of
+each source tree and configuration. It is a dry run unless
+`dry_run=false`. The server runs it every `QFA_GC_INTERVAL` (6h) and when
+free space drops below twice the floor (`QFA_GC_AGE=off` disables that);
+the web UI's **Clean up old builds…** previews and runs it. VM directories
+without a VM are only reported (they are listed under Leftovers).
+
+The compose file's health check calls `qfa-server healthcheck`, which asks
+`/healthz`: Docker through the proxy, the VM image, `QFA_ROOT` writable and
+above the free-space floor (HTTP 503 and the failing check otherwise).
+
 ### Web UI
 
 `http://127.0.0.1:7700/ui/` (the server's own port) shows what the VMs and
@@ -614,8 +663,9 @@ into a running VM (`edu` and `pci-testdev` test devices, `nvme`,
 `vm_create` `hotplug_ports` sets 1-8, or -1 for none);
 `device_del` unplugs it and waits for the guest to let go (a timeout means
 the driver's remove path is stuck, or the guest ignored the request);
-`device_list` lists them. Linux guests need `CONFIG_HOTPLUG_PCI_PCIE`
-(distro kernels, and qfa's baseline for kernels built from now on).
+`device_list` lists them. Linux guests need `CONFIG_HOTPLUG_PCI_ACPI`
+(QEMU's q35 signals hot-plug through ACPI, not natively): distro kernels
+have it, and so do qfa kernels built from now on.
 Hot-added devices are VM state: unplug them before forking or restoring a
 snapshot taken without them.
 
@@ -638,9 +688,10 @@ otherwise `action` `start` and `stop`. The pcap opens in Wireshark.
 UI, `/ui/api/vms/<id>/timeline?format=html|md|json`) exports what happened
 to a VM for a human: every agent tool call about it, from the audit log,
 with arguments, duration and errors, and its events (crashes, reboots,
-snapshots, devices) in time order. Events are kept in memory, so they
-cover the time since the server last started; calls come from the audit
-log and survive restarts.
+snapshots, devices) in time order. Both survive server restarts: each VM
+keeps its last 1000 events in `vms/<id>/events.jsonl` (sequence numbers
+continue, so `events_wait` cursors stay valid), and the audit log rotates
+at 64 MiB (`audit.jsonl.1` to `.3`), which the timeline reads too.
 
 ### Code coverage and fuzzing support (KCOV)
 
@@ -683,6 +734,8 @@ command line, `qemu-guest-agent`, and the `pvpanic` driver.
 ```sh
 make test     # go test -race in golang:1.25
 make vet
+make check    # gofmt, vet and tests: what CI (.github/workflows/ci.yml) runs
+make hooks    # pre-commit hook: gofmt and vet before each commit
 make build    # bin/qfa-server, bin/qfa
 ```
 
@@ -700,6 +753,7 @@ with real VMs, taking tens of minutes. `RUN=` selects scenarios:
 | `TestLifecycle` | `QFA_E2E_KERNEL` | `vm_stop`/`vm_start`, `vm_reset`, `vm_reboot` |
 | `TestBisect` | `QFA_E2E_BISECT_SRC` (a repository made by `scripts/make-bisect-repo.sh`) | `kernel_bisect` finding the commit that introduces a crash |
 | `TestQemuBuild` | `QFA_E2E_KERNEL` | `build_qemu` with qfa's patches, a VM on the result |
+| `TestOps` | the `debian12-dbg` image (about 6 minutes) | quota errors, `/healthz`, `gc` dry run, the `isolated` network (internet yes, host and LAN no), a VM expiring and `vm_ttl` |
 | `TestReplay` | `QFA_E2E_RR=1` and `QFA_E2E_KERNEL` (about 30 minutes) | record, replay to the fault, `reverse-stepi`, `reverse-continue` |
 
 ```sh

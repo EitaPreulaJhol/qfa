@@ -43,3 +43,30 @@ func TestWaitTimeout(t *testing.T) {
 		t.Fatalf("Wait = %+v", got)
 	}
 }
+
+func TestPersist(t *testing.T) {
+	path := t.TempDir() + "/events.jsonl"
+	l, err := Open(path, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ { // past compactFactor*max: the file is compacted
+		l.Publish(Event{Class: ClassInfo, Type: "e", Data: map[string]any{"i": i}})
+	}
+	l.Close()
+	l2, err := Open(path, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Close()
+	all := l2.Since(0, nil)
+	if len(all) != 3 || all[0].Seq != 18 || all[2].Seq != 20 || l2.Last() != 20 {
+		t.Fatalf("reloaded = %+v", all)
+	}
+	if e := l2.Publish(Event{Type: "next"}); e.Seq != 21 {
+		t.Fatalf("seq after reload = %d", e.Seq)
+	}
+	if l2.written > compactFactor*3+1 {
+		t.Fatalf("file not compacted: %d lines", l2.written)
+	}
+}

@@ -5,7 +5,7 @@ DOCKER_GO = docker run --rm -u $$(id -u):$$(id -g) -e HOME=/tmp \
 	-v $(CURDIR):/w -w /w $(GO_IMAGE)
 COMPOSE = docker compose -f deploy/docker-compose.yml --env-file deploy/.env
 
-.PHONY: build winhelper test vet fmt tidy image build-images up down logs e2e
+.PHONY: build winhelper test vet fmt fmt-check check hooks tidy image build-images up down logs e2e
 
 WINHELPER = internal/winhelper/qfa-winhelper.exe
 
@@ -29,6 +29,18 @@ e2e:
 
 fmt:
 	$(DOCKER_GO) gofmt -w cmd internal e2e
+
+# Fails listing the files gofmt would change.
+fmt-check:
+	@out=$$($(DOCKER_GO) gofmt -l cmd internal e2e); \
+	if [ -n "$$out" ]; then echo "gofmt needed (make fmt):"; echo "$$out"; exit 1; fi
+
+# What CI runs: formatting, vet and the unit tests (race detector on).
+check: fmt-check vet test
+
+# Runs fmt-check and vet before every commit (scripts/pre-commit).
+hooks:
+	ln -sf ../../scripts/pre-commit .git/hooks/pre-commit
 
 tidy:
 	$(DOCKER_GO) go mod tidy

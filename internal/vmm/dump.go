@@ -142,6 +142,9 @@ func (m *Manager) dumpGuest(ctx context.Context, vm *VM, format, ext string) (st
 	if err != nil {
 		return "", 0, 0, err
 	}
+	if err := m.checkDisk(vm.ramBytes(), "the memory dump"); err != nil {
+		return "", 0, 0, err
+	}
 	dir := filepath.Join(vm.RunDir(), "dumps")
 	_ = os.RemoveAll(dir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {

@@ -34,6 +34,24 @@ services:
       # Windows symbols: kd in debugger VMs fetches through qfa-server, which
       # keeps them in $QFA_ROOT/symcache. "off" serves only what is cached.
       QFA_SYM_UPSTREAM: ${QFA_SYM_UPSTREAM:-https://msdl.microsoft.com/download/symbols}
+      # Limits, VM lifetime and cleanup (see .env.example; empty: defaults).
+      QFA_MAX_VMS: ${QFA_MAX_VMS:-}
+      QFA_MAX_RAM_MIB: ${QFA_MAX_RAM_MIB:-}
+      QFA_MAX_CPUS: ${QFA_MAX_CPUS:-}
+      QFA_MAX_BUILDS: ${QFA_MAX_BUILDS:-}
+      QFA_MIN_FREE_GIB: ${QFA_MIN_FREE_GIB:-}
+      QFA_DEFAULT_TTL: ${QFA_DEFAULT_TTL:-}
+      QFA_TTL_GRACE: ${QFA_TTL_GRACE:-}
+      QFA_GC_AGE: ${QFA_GC_AGE:-}
+      QFA_GC_INTERVAL: ${QFA_GC_INTERVAL:-}
+    # /healthz: Docker through the proxy, the VM image, QFA_ROOT writable
+    # and above the free-space floor.
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/qfa-server", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
     volumes:
       - ${QFA_ROOT}:${QFA_ROOT}
     depends_on: [docker-proxy]

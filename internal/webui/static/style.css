@@ -616,3 +616,7 @@ input[type="checkbox"] { accent-color: var(--dl-accent); margin: 0; }
 @media (max-width: 52rem) {
   .dl-theme__text { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
+
+/* Host section: the cleanup button and what automatic cleanup does. */
+.dl-host-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin-block-start: 0.75rem; }
+.dl-host-actions .muted { color: var(--dl-text-muted); }

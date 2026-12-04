@@ -3,7 +3,11 @@
 package events
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
+	"os"
 	"sync"
 	"time"
 )
@@ -35,10 +39,86 @@ type Log struct {
 	seq    int64
 	events []Event
 	notify chan struct{}
+
+	// Persistence (Open): every event is appended to path as a JSON line;
+	// the file is rewritten with the kept events when it grows past
+	// compactFactor times max lines.
+	path    string
+	f       *os.File
+	written int
 }
 
-// NewLog returns a log keeping at most max events.
+const compactFactor = 4
+
+// NewLog returns an in-memory log keeping at most max events.
 func NewLog(max int) *Log { return &Log{max: max, notify: make(chan struct{})} }
+
+// Open returns a log persisted at path (JSON lines), loaded with the last
+// max events already there; sequence numbers continue after them, so
+// cursors stay valid across server restarts. A damaged line is skipped.
+func Open(path string, max int) (*Log, error) {
+	l := NewLog(max)
+	l.path = path
+	if f, err := os.Open(path); err == nil {
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 64<<10), 4<<20)
+		for sc.Scan() {
+			var e Event
+			if json.Unmarshal(sc.Bytes(), &e) != nil || e.Seq <= l.seq {
+				continue
+			}
+			l.seq = e.Seq
+			l.events = append(l.events, e)
+			l.written++
+			if len(l.events) > 2*max {
+				l.events = append([]Event(nil), l.events[len(l.events)-max:]...)
+			}
+		}
+		f.Close()
+		if len(l.events) > max {
+			l.events = append([]Event(nil), l.events[len(l.events)-max:]...)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	l.f = f
+	if l.written > compactFactor*max {
+		l.compact()
+	}
+	return l, nil
+}
+
+// compact rewrites the file with the kept events (l.mu held).
+func (l *Log) compact() {
+	tmp := l.path + ".tmp"
+	var buf bytes.Buffer
+	for _, e := range l.events {
+		b, _ := json.Marshal(e)
+		buf.Write(append(b, '\n'))
+	}
+	if os.WriteFile(tmp, buf.Bytes(), 0o644) != nil || os.Rename(tmp, l.path) != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	f, err := os.OpenFile(l.path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	l.f.Close()
+	l.f, l.written = f, len(l.events)
+}
+
+// Close closes the log's file (a persisted log keeps working in memory).
+func (l *Log) Close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.f != nil {
+		l.f.Close()
+		l.f = nil
+	}
+}
 
 // Publish appends an event and wakes waiters.
 func (l *Log) Publish(e Event) Event {
@@ -51,6 +131,15 @@ func (l *Log) Publish(e Event) Event {
 	l.events = append(l.events, e)
 	if len(l.events) > l.max {
 		l.events = append([]Event(nil), l.events[len(l.events)-l.max:]...)
+	}
+	if l.f != nil {
+		if b, err := json.Marshal(e); err == nil {
+			_, _ = l.f.Write(append(b, '\n'))
+			l.written++
+			if l.written > compactFactor*l.max {
+				l.compact()
+			}
+		}
 	}
 	old := l.notify
 	l.notify = make(chan struct{})

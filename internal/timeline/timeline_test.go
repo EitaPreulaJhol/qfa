@@ -27,7 +27,7 @@ func TestBuild(t *testing.T) {
 	}
 	meta := vmm.Meta{ID: "abc12345", Name: "web", Image: "debian12-dbg", CreatedAt: created}
 	evs := []events.Event{{Time: created.Add(90 * time.Second), Type: "kernel_oops", Class: events.ClassCrash, Detail: "BUG: <oops>"}}
-	tl, err := Build(audit, meta, evs)
+	tl, err := Build([]string{audit}, meta, evs)
 	if err != nil {
 		t.Fatal(err)
 	}

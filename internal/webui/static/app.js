@@ -62,7 +62,19 @@ const vmStopped = (v) => Boolean(v.container_state) && !['running', 'restarting'
 // progress): no QEMU state to show, nor a display or console to open.
 const vmStarting = (v) => !vmStopped(v) && !v.qemu_state;
 const vmState = (v) => (vmStopped(v) ? 'stopped' : vmStarting(v) ? 'starting' : v.qemu_state || v.container_state || 'unknown');
-const vmFlags = (v) => [v.rr, v.fork_of && 'fork', v.debugging && 'gdb', v.kd && 'kd'].filter(Boolean).map((f) => el('span', { class: 'dl-flag', text: f }));
+const vmExpired = (v) => !v.pinned && v.expires_at && new Date(v.expires_at) <= new Date();
+const vmFlags = (v) => [v.rr, v.fork_of && 'fork', v.debugging && 'gdb', v.kd && 'kd', v.pinned && 'pinned', vmExpired(v) && 'expired']
+  .filter(Boolean).map((f) => el('span', { class: 'dl-flag', text: f }));
+// "in 3 h", "5 min ago"
+const RTF = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+const fmtRel = (t) => {
+  const s = (new Date(t) - Date.now()) / 1000;
+  const [n, unit] = Math.abs(s) < 3600 ? [s / 60, 'minute'] : Math.abs(s) < 172800 ? [s / 3600, 'hour'] : [s / 86400, 'day'];
+  return RTF.format(Math.round(n), unit);
+};
+// A VM's lifetime for the summary line.
+const fmtExpiry = (v) => (v.pinned ? 'never (pinned)' : !v.expires_at ? 'never'
+  : `${fmtDateTime(v.expires_at)} (${fmtRel(v.expires_at)})${vmExpired(v) ? ', stopped and due for deletion' : ''}`);
 
 // ------------------------------------------------------------------ VM actions
 
@@ -361,7 +373,10 @@ function overviewPage(box) {
 
   const host = section('Host');
   const usage = el('div', { class: 'dl-usage' });
-  host.body.append(usage);
+  const gcBtn = el('button', { type: 'button', class: 'dl-btn dl-btn--small' }, icon('trash'), 'Clean up old builds…');
+  const gcNote = el('span', { class: 'muted' });
+  gcBtn.addEventListener('click', () => cleanup(gcBtn));
+  host.body.append(usage, el('div', { class: 'dl-host-actions' }, gcBtn, gcNote));
 
   const vms = section('Virtual machines', { flush: true });
   const vg = grid('Virtual machines', [
@@ -465,8 +480,17 @@ function overviewPage(box) {
     usage.replaceChildren(
       ...row('CPU load', h.load1, h.cpus, `${h.load1.toFixed(2)} of ${h.cpus} CPUs (VMs: ${vmCPU.toFixed(0)}%)`),
       ...row('Memory', memUsed, h.mem_total, `${fmtBytes(memUsed)} of ${fmtBytes(h.mem_total)} (VMs: ${fmtBytes(vmMem)})`),
-      ...row('Disk (QFA_ROOT)', h.disk_total - h.disk_free, h.disk_total, `${fmtBytes(h.disk_free)} free of ${fmtBytes(h.disk_total)}`),
+      ...row('Disk (QFA_ROOT)', h.disk_total - h.disk_free, h.disk_total, `${fmtBytes(h.disk_free)} free of ${fmtBytes(h.disk_total)}`
+        + (o.system?.min_free_gib ? ` (qfa keeps ${o.system.min_free_gib} GiB free)` : '')),
+      ...quotaRows(o.system, row),
     );
+    const sys = o.system;
+    const lastGC = sys?.last_gc;
+    gcNote.textContent = [
+      sys?.gc_age ? `Automatic: builds and bisections older than ${sys.gc_age}.` : 'Automatic cleanup is off.',
+      lastGC ? `Last: ${fmtDateTime(lastGC.time)}, ${lastGC.removed.length} removed, ${fmtBytes(lastGC.bytes)} freed.` : '',
+      sys?.default_ttl ? `New VMs expire after ${sys.default_ttl} (then ${sys.ttl_grace || 'no'} grace before deletion) unless pinned.` : '',
+    ].filter(Boolean).join(' ');
 
     vms.title.textContent = `Virtual machines (${o.vms.length})`;
     for (const id of [...selected]) if (!o.vms.some((v) => v.id === id)) selected.delete(id);
@@ -500,6 +524,47 @@ function overviewPage(box) {
   return { key: 'home', update, cleanup: () => clearInterval(leftTimer) };
 }
 
+// The limits (system_status) as usage rows; a limit of 0 is "no limit".
+function quotaRows(sys, row) {
+  if (!sys) return [];
+  // Without a limit there is nothing to fill: the meter's cell stays empty.
+  const r = (label, n, max, text) => (max ? row(label, n, max, text)
+    : [el('span', { class: 'dl-usage__label', text: `${label}:` }), el('span'), el('span', { text: `${text} (no limit)` })]);
+  return [
+    ...r('VMs', sys.vms, sys.max_vms, `${sys.vms}${sys.max_vms ? ` of ${sys.max_vms}` : ''} (${sys.running_vms} running)`),
+    ...r('Running RAM', sys.running_ram_mib, sys.max_ram_mib, `${fmtBytes(sys.running_ram_mib * 2 ** 20)}${sys.max_ram_mib ? ` of ${fmtBytes(sys.max_ram_mib * 2 ** 20)}` : ''}`),
+    ...r('Running vCPUs', sys.running_cpus, sys.max_cpus, `${sys.running_cpus}${sys.max_cpus ? ` of ${sys.max_cpus}` : ''}`),
+    ...r('Builds', sys.builds_running, sys.max_builds, `${sys.builds_running} running${sys.max_builds ? ` of ${sys.max_builds}` : ''}, ${sys.builds_queued} queued`),
+  ];
+}
+
+// cleanup previews a gc run, confirms it with the list, and runs it.
+async function cleanup(btn) {
+  btn.disabled = true;
+  try {
+    const plan = await api('/ui/api/gc');
+    if (!plan.removed.length) {
+      message('info', `Nothing to clean up: no build or bisection older than ${plan.older_than} that qfa can remove.`
+        + (plan.orphan_vm_dirs?.length ? ` ${plan.orphan_vm_dirs.length} VM director(ies) without a VM are listed under Leftovers.` : ''));
+      return;
+    }
+    const top = plan.removed.slice(0, 6).map((it) => `${it.kind} ${it.id} (${fmtBytes(it.bytes)})`).join(', ');
+    const more = plan.removed.length > 6 ? ` and ${plan.removed.length - 6} more` : '';
+    const text = `Remove ${plan.removed.length} item(s) older than ${plan.older_than}, freeing ${fmtBytes(plan.bytes)}: ${top}${more}? `
+      + 'Builds a VM uses, running work and the latest build of each source tree are kept. This cannot be undone.';
+    if (!(await confirmDialog('Clean up old builds', text, 'Remove'))) return;
+    message('info', 'Cleaning up…');
+    const done = await api('/ui/api/gc', { method: 'POST', body: {} });
+    message(done.errors?.length ? 'error' : 'info', `Removed ${done.removed.length} item(s), freed ${fmtBytes(done.bytes)}.`
+      + (done.errors?.length ? ` Errors: ${done.errors.join('; ')}` : ''));
+    refresh();
+  } catch (e) {
+    message('error', `Clean up: ${e.message}`);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 function buildGrid(wide) {
   return grid('Builds', [
     { label: 'Build' }, { label: 'Kind' }, { label: 'Name' }, { label: 'Status' }, { label: 'Started' }, { label: 'Duration', cls: 'num' },
@@ -513,7 +578,7 @@ function fillBuilds(g, builds, total, wide) {
     cell('Name', b.name || b.preset || '—'),
     cell('Status', status(b.state, TONES[b.state] ?? 'blue')),
     cell('Started', b.started_at ? fmtDateTime(b.started_at) : '—'),
-    cell('Duration', b.state === 'running' ? 'running' : `${Math.round(b.duration_s)} s`, 'num'),
+    cell('Duration', b.state === 'running' || b.state === 'queued' ? b.state : `${Math.round(b.duration_s)} s`, 'num'),
     ...(wide ? [cell('Kernel', b.kernel_build || '—', 'mono'), cell('Source', b.src, 'mono muted'), cell('Error', b.error || '', 'wrap')] : []),
   )) : [emptyRow(g, 'No builds yet.')]));
   g.foot.replaceChildren(el('span', { text: showing(builds.length, total) }));
@@ -642,10 +707,36 @@ function vmPage(box, id) {
   const shot = el('a', { class: 'hpsm-toolbar__action', href: `${base}/screen`, target: '_blank', rel: 'noopener' }, icon('picture'), 'Screenshot');
   const timeline = el('a', { class: 'hpsm-toolbar__action', href: `${base}/timeline`, target: '_blank', rel: 'noopener',
     title: 'The session as a report: agent tool calls and VM events in order (also ?format=md or json)' }, icon('history'), 'Timeline');
+  const pin = el('button', { type: 'button', class: 'hpsm-toolbar__action', 'aria-pressed': 'false',
+    title: 'A pinned VM never expires' }, icon('pin'), 'Keep');
+  const extend = el('button', { type: 'button', class: 'hpsm-toolbar__action', title: 'Push the expiry 24 hours later' }, icon('history'), '+24 h');
+  const lease = async (body, what) => {
+    pin.disabled = extend.disabled = true;
+    try {
+      await api(`${base}/action`, { method: 'POST', body });
+      message('info', `${vmLabel(vmByID(id) || { id })}: ${what}.`);
+      await refresh();
+    } catch (e) {
+      message('error', `${what}: ${e.message}`);
+    } finally {
+      pin.disabled = extend.disabled = false;
+    }
+  };
+  pin.addEventListener('click', () => {
+    const on = pin.getAttribute('aria-pressed') !== 'true';
+    lease({ action: on ? 'pin' : 'unpin' }, on ? 'pinned, it never expires' : 'unpinned');
+  });
+  extend.addEventListener('click', () => {
+    const v = vmByID(id);
+    if (!v?.expires_at) return;
+    const left = Math.max(0, (new Date(v.expires_at) - Date.now()) / 60000);
+    lease({ action: 'ttl', ttl: `${Math.ceil(left) + 24 * 60}m` }, 'expiry pushed back 24 hours');
+  });
   const info = el('span', { class: 'hpsm-toolbar__info' });
   const toolbar = el('div', { class: 'hpsm-toolbar', role: 'group', 'aria-label': 'VM actions' },
     start, stop, kill, el('span', { class: 'hpsm-toolbar__divider' }), pause, resume, reset,
-    el('span', { class: 'hpsm-toolbar__divider' }), shot, timeline, el('span', { class: 'hpsm-toolbar__divider' }), destroy, info);
+    el('span', { class: 'hpsm-toolbar__divider' }), shot, timeline, el('span', { class: 'hpsm-toolbar__divider' }), pin, extend,
+    el('span', { class: 'hpsm-toolbar__divider' }), destroy, info);
   let pending = false;
   const setButtons = (v) => {
     for (const [k, b] of Object.entries(buttons)) b.disabled = pending || !allowed(v, k);
@@ -713,6 +804,8 @@ function vmPage(box, id) {
     const st = vmState(v);
     setButtons(v);
     setLive(v);
+    pin.setAttribute('aria-pressed', String(Boolean(v.pinned)));
+    extend.hidden = v.pinned || !v.expires_at;
     info.textContent = o ? `Updated ${fmtTime(o.time)}` : '';
     const s = v.stats;
     const item = (label, value) => el('span', {}, el('span', { class: 'dl-summary__label', text: `${label}: ` }), value);
@@ -723,6 +816,7 @@ function vmPage(box, id) {
       item('CPU', s ? `${s.cpu_percent.toFixed(0)}%` : '—'),
       item('Memory', s ? `${fmtBytes(s.mem_bytes)} of ${fmtBytes(s.mem_limit)}` : '—'),
       item('Network', v.network === 'none' ? 'none' : v.network || '—'),
+      item('Expires', fmtExpiry(v)),
       ...(v.rr || v.fork_of || v.debugging || v.kd ? [item('Flags', vmFlags(v))] : []),
     );
   };
