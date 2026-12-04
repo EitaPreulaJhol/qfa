@@ -42,7 +42,19 @@ bin/qfa call snapshot_restore '{"vm_id":"<id>","name":"pre-load"}'
 ### Web UI
 
 `http://127.0.0.1:7700/ui/` (the server's own port) shows what the VMs and
-the agents working with them are doing:
+the agents working with them are doing. It follows DeepLook's visual model
+(the HP Service Manager look): a blue top bar with host usage and a "Go to"
+field (Ctrl+K), a navigator tree (Overview, Virtual machines, Agent activity,
+Builds), document tabs for the open pages, and record pages built from
+collapsible sections and grids. The pages:
+
+- **Overview:** host usage bars, the VMs and the latest builds.
+- **VM:** actions, a summary line, then the display, serial console,
+  events and the VM's own tool calls.
+- **Agent activity:** every tool call, filterable by tool, VM and errors.
+- **Builds:** every build, with kernel, source and error.
+
+In detail:
 
 - **VMs:** each VM's state (running, paused, guest-panicked, record/replay,
   gdb or kd attached), and its CPU and memory use. The header shows host
@@ -57,8 +69,8 @@ the agents working with them are doing:
 - **Actions:** pause, resume, reset, screenshot, and destroy (after
   confirmation).
 - **Agent activity:** every MCP tool call as it starts and finishes, with
-  its arguments, result (shortened) and duration. It can be filtered to the
-  selected VM. Actions taken in the UI appear there too, as `ui:<action>`
+  its arguments, result (shortened) and duration. Each VM page lists its
+  own calls. Actions taken in the UI appear there too, as `ui:<action>`
   in session `web-ui`.
 
 Access: the UI accepts requests addressed to `localhost` or a loopback
@@ -498,3 +510,10 @@ with real VMs, taking tens of minutes. `RUN=` selects scenarios:
 ```sh
 QFA_E2E_KERNEL=<build> make e2e RUN=TestLinux
 ```
+
+## Credits
+
+The web UI's icons (`internal/webui/static/icons`) come from the **Silk**
+icons by Mark James ([FamFamFam](http://www.famfamfam.com/lab/icons/silk/)),
+licensed under [Creative Commons Attribution 2.5](https://creativecommons.org/licenses/by/2.5/),
+in the SVG versions DeepLook uses.
