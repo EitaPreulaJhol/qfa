@@ -112,6 +112,8 @@ type VM struct {
 	// serves as a debugger VM.
 	kdHelper string
 	log      *slog.Logger
+	// lifecycle serializes Start, Stop and Destroy of this VM.
+	lifecycle sync.Mutex
 }
 
 // Manager owns all VMs.
@@ -119,6 +121,9 @@ type Manager struct {
 	cfg Config
 	mu  sync.Mutex
 	vms map[string]*VM
+	// creating holds the IDs of VMs being created: their directories exist
+	// before they are listed, and must not look like leftovers.
+	creating map[string]bool
 }
 
 // New returns a Manager. Call Recover to reattach to VMs that survived a
@@ -138,7 +143,7 @@ func New(cfg Config) (*Manager, error) {
 	if err := ensureBaseLink(cfg.Root); err != nil {
 		cfg.Log.Warn("cannot link /base to the images dir; image_create_from_vm will not work", "err", err)
 	}
-	return &Manager{cfg: cfg, vms: map[string]*VM{}}, nil
+	return &Manager{cfg: cfg, vms: map[string]*VM{}, creating: map[string]bool{}}, nil
 }
 
 var idRe = regexp.MustCompile(`^[0-9a-f]{8}$`)
@@ -311,6 +316,14 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	}
 
 	id := newID()
+	m.mu.Lock()
+	m.creating[id] = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.creating, id)
+		m.mu.Unlock()
+	}()
 	dir := filepath.Join(m.cfg.Root, "vms", id)
 	for _, d := range []string{"disk", "run"} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o777); err != nil {
@@ -611,6 +624,10 @@ func (m *Manager) Destroy(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	if !vm.lifecycle.TryLock() {
+		return ErrBusy
+	}
+	defer vm.lifecycle.Unlock()
 	vm.closeConns()
 	if err := m.cfg.Docker.Remove(ctx, vm.ContainerID); err != nil {
 		return err

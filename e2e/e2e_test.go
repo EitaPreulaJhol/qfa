@@ -465,6 +465,43 @@ func TestWebUI(t *testing.T) {
 	_, body = get("/ui/api/activity", nil, 256<<10)
 	must(t, "activity feed", body, `"tool":"vm_create"`)
 
+	// Stop and start from the UI: the VM boots again from its disk, and qfa
+	// is attached to it again (console and QMP).
+	action := func(name string, wait time.Duration) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, base+"/ui/api/vms/"+vm+"/action", strings.NewReader(`{"action":"`+name+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", base)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d %s", name, resp.StatusCode, b)
+		}
+	}
+	action("stop", 90*time.Second)
+	_, body = get("/ui/api/overview", nil, 1<<20)
+	must(t, "stopped VM", body, `"id":"`+vm+`"[^}]*"container_state":"exited"`)
+	action("start", 6*time.Minute)
+	_, body = get("/ui/api/overview", nil, 1<<20)
+	must(t, "started VM", body, `"id":"`+vm+`"[^}]*"container_state":"running","qemu_state":"running"`)
+	deadline := time.Now().Add(5 * time.Minute)
+	for {
+		out, err := callE(t, "guest_exec", obj{"vm_id": vm, "shell": "echo after-restart", "timeout_s": 20}, true)
+		if err == nil && strings.Contains(str(out, "stdout"), "after-restart") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the guest agent did not answer within 5 minutes of the restart: %v", err)
+		}
+		time.Sleep(5 * time.Second)
+	}
+
 	req, _ := http.NewRequest(http.MethodGet, base+"/ui/api/overview", nil)
 	req.Host = "evil.example"
 	if r, err := http.DefaultClient.Do(req); err != nil || r.StatusCode != http.StatusForbidden {

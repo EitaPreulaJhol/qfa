@@ -67,12 +67,22 @@ In detail:
   click, or send Ctrl+Alt+Del. VMs created before this feature show a
   screenshot every 3 s. Record/replay VMs have no display.
 - **Serial console:** streamed live, with a line input and Ctrl-C.
+- **Starting VMs:** while a VM's container runs but qfa is not attached
+  to QEMU yet, it shows as *starting*, and the display and console open
+  when QEMU answers.
 - **Stopped VMs:** a VM whose container is not running shows as *stopped*:
   its page says so, and the display, serial console and VM actions are off
   (Destroy stays). They come back on their own when the VM runs again.
 - **Events:** crashes, oopses, lifecycle and debugger events, as they happen.
-- **Actions:** pause, resume, reset, screenshot, and destroy (after
-  confirmation).
+- **Actions:** start, stop, force stop, pause, resume, reset, screenshot
+  and destroy; stop, force stop and destroy ask first. *Stop* asks the guest
+  to shut down and kills it after 30 s; *force stop* kills it at once (a hung
+  guest, or an agent stuck on it). Both keep the disk, and *start* boots the
+  VM again from it (a cold boot; record/replay VMs cannot be restarted). On
+  the Overview, VMs can be selected for the same actions in bulk.
+- **Leftovers (pruning):** the Overview lists VM containers qfa has no
+  metadata for, and VM directories (disks) with no container, with their
+  size; each can be removed after confirmation.
 - **Agent activity:** every MCP tool call as it starts and finishes, with
   its arguments, result (shortened) and duration. Each VM page lists its
   own calls. Actions taken in the UI appear there too, as `ui:<action>`
@@ -509,7 +519,7 @@ with real VMs, taking tens of minutes. `RUN=` selects scenarios:
 | `TestLinux` | `QFA_E2E_KERNEL` (or `QFA_E2E_LINUX_SRC`, built with preset `kasan`) | fork, gdb, `linux_dump` + drgn, `mem_analyze` |
 | `TestWindows` | the `windows-11-dbg` image | WDM crash + kd, Driver Verifier, INF install, KMDF PnP, `mem_analyze` |
 | `TestCoverage` | `QFA_E2E_FUZZ_KERNEL` (a build with preset `fuzz`) | `cov_run` on a module's init |
-| `TestWebUI` | `QFA_E2E_KERNEL` | overview, display WebSocket, console stream, activity feed, Host check |
+| `TestWebUI` | `QFA_E2E_KERNEL` | overview, display WebSocket, console stream, activity feed, stop and start, Host check |
 | `TestReplay` | `QFA_E2E_RR=1` and `QFA_E2E_KERNEL` (about 30 minutes) | record, replay to the fault, `reverse-stepi`, `reverse-continue` |
 
 ```sh

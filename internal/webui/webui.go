@@ -77,6 +77,8 @@ func Handler(cfg Config) http.Handler {
 	mux.HandleFunc("POST /ui/api/vms/{id}/serial", u.serialSend)
 	mux.HandleFunc("GET /ui/api/vms/{id}/events", u.eventStream)
 	mux.HandleFunc("POST /ui/api/vms/{id}/action", u.action)
+	mux.HandleFunc("GET /ui/api/leftovers", u.leftovers)
+	mux.HandleFunc("POST /ui/api/leftovers/{kind}/{id}/remove", u.removeLeftover)
 	mux.HandleFunc("GET /ui/vnc/{id}", u.vnc)
 	mux.HandleFunc("GET /ui/login", u.loginForm)
 	mux.HandleFunc("POST /ui/login", u.login)
@@ -610,12 +612,25 @@ func (u *ui) action(w http.ResponseWriter, r *http.Request) {
 	}
 	var err error
 	defer func() { u.record(in.Action, id, nil, err) }()
-	if in.Action == "destroy" {
-		if err = u.cfg.Manager.Destroy(r.Context(), id); err != nil {
+	// Lifecycle actions finish even if the browser goes away: an interrupted
+	// start would leave a running container qfa is not attached to.
+	lctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 6*time.Minute)
+	defer cancel()
+	switch in.Action {
+	case "destroy":
+		err = u.cfg.Manager.Destroy(lctx, id)
+	case "start":
+		err = u.cfg.Manager.Start(lctx, id)
+	case "stop", "kill":
+		err = u.cfg.Manager.Stop(lctx, id, in.Action == "kill")
+	}
+	switch in.Action {
+	case "destroy", "start", "stop", "kill":
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
-		u.cfg.Log.Info("web UI: VM destroyed", "vm", id)
+		u.cfg.Log.Info("web UI lifecycle action", "vm", id, "action", in.Action)
 		writeJSON(w, map[string]bool{"ok": true})
 		return
 	}
@@ -640,6 +655,31 @@ func (u *ui) action(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u.cfg.Log.Info("web UI action", "vm", id, "action", in.Action)
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
+// leftovers lists VM containers and disks no VM owns, for pruning.
+func (u *ui) leftovers(w http.ResponseWriter, r *http.Request) {
+	list, err := u.cfg.Manager.Leftovers(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if list == nil {
+		list = []vmm.Leftover{}
+	}
+	writeJSON(w, list)
+}
+
+func (u *ui) removeLeftover(w http.ResponseWriter, r *http.Request) {
+	kind, id := r.PathValue("kind"), r.PathValue("id")
+	err := u.cfg.Manager.RemoveLeftover(r.Context(), kind, id)
+	u.record("prune-"+kind, id, nil, err)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	u.cfg.Log.Info("web UI: leftover removed", "kind", kind, "id", id)
 	writeJSON(w, map[string]bool{"ok": true})
 }
 

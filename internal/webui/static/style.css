@@ -474,6 +474,16 @@ input[type="checkbox"] { accent-color: var(--dl-accent); margin: 0; }
 @media (prefers-reduced-motion: reduce) { .hpsm-grid tr.is-new > * { animation: none; } }
 .hpsm-grid__empty td { color: var(--dl-text-muted); white-space: normal; }
 
+/* selection column and DeepLook's mass-update bar */
+.hpsm-grid .hpsm-grid-check { inline-size: 1.75rem; padding-inline: 0.5rem; text-align: center; vertical-align: middle; }
+.hpsm-grid-check input { margin: 0; vertical-align: middle; cursor: pointer; }
+.hpsm-bulkbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.375rem 0.5rem;
+  padding: 0.3rem 0.5rem; background: var(--dl-info-bg); border-block-end: 1px solid var(--dl-info-border);
+}
+.hpsm-bulkbar__count { color: var(--dl-section-title); margin-inline-end: 0.5rem; }
+.dl-btn img { display: block; }
+
 /* expandable call rows */
 .dl-expand {
   display: inline-flex; align-items: center; gap: 0.3rem; padding: 0; border: 0; background: none;

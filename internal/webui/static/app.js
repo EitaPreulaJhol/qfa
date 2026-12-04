@@ -49,7 +49,7 @@ async function api(path, opts = {}) {
 
 const TONES = {
   running: 'green', ok: 'green', succeeded: 'green',
-  stopped: 'gray', paused: 'orange', inmigrate: 'orange', prelaunch: 'orange', suspended: 'orange', restarting: 'orange',
+  stopped: 'gray', starting: 'blue', paused: 'orange', inmigrate: 'orange', prelaunch: 'orange', suspended: 'orange', restarting: 'orange',
   'guest-panicked': 'red', 'internal-error': 'red', shutdown: 'red', exited: 'red', dead: 'red', failed: 'red', error: 'red', crash: 'red',
 };
 const status = (text, tone = TONES[text] ?? 'gray') => el('span', { class: `hpsm-status hpsm-status--${tone}` },
@@ -58,8 +58,72 @@ const bullet = (tone) => el('span', { class: `hpsm-status hpsm-status--${tone}` 
 
 // A VM whose container is not running is "stopped", whatever QEMU last said.
 const vmStopped = (v) => Boolean(v.container_state) && !['running', 'restarting'].includes(v.container_state);
-const vmState = (v) => (vmStopped(v) ? 'stopped' : v.qemu_state || v.container_state || 'unknown');
+// Its container runs but qfa is not attached to QEMU yet (a start in
+// progress): no QEMU state to show, nor a display or console to open.
+const vmStarting = (v) => !vmStopped(v) && !v.qemu_state;
+const vmState = (v) => (vmStopped(v) ? 'stopped' : vmStarting(v) ? 'starting' : v.qemu_state || v.container_state || 'unknown');
 const vmFlags = (v) => [v.rr, v.fork_of && 'fork', v.debugging && 'gdb', v.kd && 'kd'].filter(Boolean).map((f) => el('span', { class: 'dl-flag', text: f }));
+
+// ------------------------------------------------------------------ VM actions
+
+// The VM actions, which of them a VM allows now, and their confirmations.
+const ACTIONS = {
+  start: { label: 'Start', icon: 'start', busy: 'Starting', done: 'started' },
+  stop: {
+    label: 'Stop', icon: 'stop', busy: 'Stopping', done: 'stopped',
+    confirm: { title: 'Stop VM', ok: 'Stop', text: (n) => `Stop ${n}? The guest is asked to shut down and is killed after 30 s if it has not. The disk is kept: Start boots it again.` },
+  },
+  kill: {
+    label: 'Force stop', icon: 'kill', busy: 'Killing', done: 'killed', danger: true,
+    confirm: { title: 'Force stop VM', ok: 'Force stop', text: (n) => `Kill ${n} now? Like pulling the plug: what the guest has not written to its disk is lost. The disk is kept: Start boots it again.` },
+  },
+  pause: { label: 'Pause', icon: 'pause', busy: 'Pausing', done: 'paused' },
+  resume: { label: 'Resume', icon: 'play', busy: 'Resuming', done: 'resumed' },
+  reset: { label: 'Reset', icon: 'refresh', busy: 'Resetting', done: 'reset' },
+  destroy: {
+    label: 'Destroy', icon: 'trash', busy: 'Destroying', done: 'destroyed', danger: true,
+    confirm: { title: 'Destroy VM', ok: 'Destroy', text: (n) => `Destroy ${n}? The container, its disk overlay and snapshots are deleted. This cannot be undone.` },
+  },
+};
+const allowed = (v, action) => {
+  const st = vmState(v);
+  switch (action) {
+    case 'start': return st === 'stopped' && !v.rr;
+    case 'stop': case 'kill': return st !== 'stopped';
+    case 'pause': return st === 'running';
+    case 'resume': return st === 'paused' || st === 'guest-panicked';
+    case 'reset': return st !== 'stopped' && st !== 'starting';
+    default: return true;
+  }
+};
+const vmLabel = (v) => (v.name ? `VM ${v.name} (${v.id})` : `VM ${v.id}`);
+
+// runAction posts one action, with progress and outcome in the message bar.
+async function runAction(v, action) {
+  const a = ACTIONS[action];
+  const slow = ['start', 'stop', 'destroy'].includes(action);
+  if (slow) message('info', `${a.busy} ${vmLabel(v)}…${action === 'start' ? ' (a cold boot: up to a few minutes)' : ''}`);
+  try {
+    await api(`/ui/api/vms/${encodeURIComponent(v.id)}/action`, { method: 'POST', body: { action } });
+    message('info', `${vmLabel(v)}: ${a.done}.`);
+    return true;
+  } catch (e) {
+    message('error', `${a.label} ${vmLabel(v)}: ${e.message}`);
+    return false;
+  }
+}
+
+// vmActions confirms (once, for all of vms) and runs action on each.
+async function vmActions(vms, action) {
+  const a = ACTIONS[action];
+  if (!vms.length) return;
+  if (a.confirm) {
+    const names = vms.length === 1 ? vmLabel(vms[0]) : `these ${vms.length} VMs (${vms.map((v) => v.name || v.id).join(', ')})`;
+    if (!(await confirmDialog(a.confirm.title, a.confirm.text(names), a.confirm.ok))) return;
+  }
+  for (const v of vms) await runAction(v, action);
+  refresh();
+}
 
 // ------------------------------------------------------------------ building blocks
 
@@ -301,15 +365,91 @@ function overviewPage(box) {
 
   const vms = section('Virtual machines', { flush: true });
   const vg = grid('Virtual machines', [
-    { label: 'Name' }, { label: 'ID' }, { label: 'Image' }, { label: 'Status' }, { label: 'vCPU', cls: 'num' },
+    { label: 'Select', cls: 'hpsm-grid-check' }, { label: 'Name' }, { label: 'ID' }, { label: 'Image' }, { label: 'Status' }, { label: 'vCPU', cls: 'num' },
     { label: 'RAM' }, { label: 'CPU', cls: 'num' }, { label: 'Memory', cls: 'num' }, { label: 'Flags' }]);
-  vms.body.append(vg.wrap, vg.foot);
+  // Selection for bulk actions (DeepLook's mass-update bar).
+  const selected = new Set();
+  const all = el('input', { type: 'checkbox', 'aria-label': 'Select all VMs' });
+  vg.wrap.querySelector('th').replaceChildren(all);
+  const count = el('span', { class: 'hpsm-bulkbar__count' });
+  const bulkButtons = ['start', 'stop', 'kill', 'destroy'].map((k) => {
+    const b = el('button', { type: 'button', class: `dl-btn dl-btn--small${ACTIONS[k].danger ? ' dl-btn--danger' : ''}`, 'data-bulk': k }, icon(ACTIONS[k].icon), ACTIONS[k].label);
+    b.addEventListener('click', async () => {
+      const targets = (state.overview?.vms ?? []).filter((v) => selected.has(v.id) && allowed(v, k));
+      for (const x of bulkButtons) x.disabled = true;
+      try { await vmActions(targets, k); } finally { renderSelection(); }
+      loadLeftovers();
+    });
+    return b;
+  });
+  const bulk = el('div', { class: 'hpsm-bulkbar', role: 'group', 'aria-label': 'Selected VMs', hidden: true }, count, ...bulkButtons,
+    el('button', { type: 'button', class: 'dl-btn dl-btn--small', onclick: () => { selected.clear(); update(state.overview); } }, 'Clear selection'));
+  const renderSelection = () => {
+    const list = (state.overview?.vms ?? []).filter((v) => selected.has(v.id));
+    bulk.hidden = !list.length;
+    count.textContent = `${list.length} selected:`;
+    for (const b of bulkButtons) {
+      const n = list.filter((v) => allowed(v, b.dataset.bulk)).length;
+      b.disabled = !n;
+      b.lastChild.textContent = n && n < list.length ? `${ACTIONS[b.dataset.bulk].label} (${n})` : ACTIONS[b.dataset.bulk].label;
+    }
+    const total = state.overview?.vms.length ?? 0;
+    all.checked = total > 0 && list.length === total;
+    all.indeterminate = list.length > 0 && list.length < total;
+  };
+  all.addEventListener('change', () => {
+    for (const v of state.overview?.vms ?? []) if (all.checked) selected.add(v.id); else selected.delete(v.id);
+    update(state.overview);
+  });
+  vms.body.append(bulk, vg.wrap, vg.foot);
+
+  // Leftovers: VM containers and disks that no VM owns, to prune by hand.
+  const left = section('Leftovers', { flush: true });
+  const lg = grid('Leftovers', [{ label: 'Kind' }, { label: 'ID' }, { label: 'Name' }, { label: 'Image' }, { label: 'State or size' },
+    { label: 'Created' }, { label: 'Note' }, { label: 'Action' }]);
+  left.body.append(lg.wrap, lg.foot);
+  const loadLeftovers = async () => {
+    let list;
+    try { list = await api('/ui/api/leftovers'); } catch (e) { lg.foot.replaceChildren(el('span', { text: `Cannot list leftovers: ${e.message}` })); return; }
+    left.title.textContent = `Leftovers (${list.length})`;
+    lg.tbody.replaceChildren(...(list.length ? list.map((l) => {
+      const what = l.kind === 'container' ? `container ${l.container || l.id} (${l.state})` : `the directory of VM ${l.name ? `${l.name} (${l.id})` : l.id}, ${fmtBytes(l.bytes)}`;
+      const rm = el('button', { type: 'button', class: 'dl-btn dl-btn--small dl-btn--danger' }, icon('trash'), 'Remove');
+      rm.addEventListener('click', async () => {
+        const text = l.kind === 'container'
+          ? `Remove ${what}? qfa has no metadata for it. Its VM directory, if any, is listed here afterwards.`
+          : `Delete ${what}: disk overlay, firmware variables and snapshots? This cannot be undone.`;
+        if (!(await confirmDialog('Remove leftover', text, 'Remove'))) return;
+        rm.disabled = true;
+        try {
+          await api(`/ui/api/leftovers/${l.kind}/${encodeURIComponent(l.id)}/remove`, { method: 'POST', body: {} });
+          message('info', `Removed ${what}.`);
+        } catch (e) {
+          message('error', `Remove ${what}: ${e.message}`);
+        }
+        loadLeftovers();
+        refresh();
+      });
+      return el('tr', {},
+        cell('Kind', l.kind === 'container' ? 'Container' : 'Disk'),
+        cell('ID', l.id, 'mono'),
+        cell('Name', l.container || l.name || '—'),
+        cell('Image', l.image || '—'),
+        cell('State or size', l.kind === 'container' ? status(l.state, TONES[l.state] ?? 'gray') : fmtBytes(l.bytes), l.kind === 'disk' ? 'num' : null),
+        cell('Created', l.created_at ? fmtDateTime(l.created_at) : '—'),
+        cell('Note', l.note || (l.kind === 'disk' ? 'no container: no VM uses it' : ''), 'wrap muted'),
+        cell('Action', rm));
+    }) : [emptyRow(lg, 'Nothing to prune: every VM container and disk belongs to a VM.')]));
+    lg.foot.replaceChildren(el('span', { text: `${showing(list.length)} · checked every 15 s` }));
+  };
+  loadLeftovers();
+  const leftTimer = setInterval(() => { if (!document.hidden) loadLeftovers(); }, 15000);
 
   const builds = section('Latest builds', { flush: true });
   const bg = buildGrid();
   builds.body.append(bg.wrap, bg.foot);
 
-  box.append(head.root, host.root, vms.root, builds.root);
+  box.append(head.root, host.root, vms.root, left.root, builds.root);
 
   const update = (o) => {
     if (!o) return;
@@ -329,9 +469,17 @@ function overviewPage(box) {
     );
 
     vms.title.textContent = `Virtual machines (${o.vms.length})`;
+    for (const id of [...selected]) if (!o.vms.some((v) => v.id === id)) selected.delete(id);
     vg.tbody.replaceChildren(...(o.vms.length ? o.vms.map((v) => {
       const s = v.stats;
-      return el('tr', {},
+      const pick = el('input', { type: 'checkbox', checked: selected.has(v.id), 'aria-label': `Select ${v.name || v.id}` });
+      pick.addEventListener('change', () => {
+        if (pick.checked) selected.add(v.id); else selected.delete(v.id);
+        pick.closest('tr').classList.toggle('is-selected', pick.checked);
+        renderSelection();
+      });
+      return el('tr', { class: selected.has(v.id) ? 'is-selected' : null },
+        cell('Select', pick, 'hpsm-grid-check'),
         cell('Name', el('a', { href: hashFor(`vm:${v.id}`), text: v.name || v.id })),
         cell('ID', v.id, 'mono'),
         cell('Image', v.image),
@@ -343,12 +491,13 @@ function overviewPage(box) {
         cell('Flags', vmFlags(v)));
     }) : [emptyRow(vg, 'No VMs. An agent creates them with vm_create.')]));
     vg.foot.replaceChildren(el('span', { text: showing(o.vms.length) }));
+    renderSelection();
 
     fillBuilds(bg, o.builds.slice(0, 10), o.builds.length);
     bg.foot.append(el('a', { href: '#builds', text: 'All builds' }));
   };
   update(state.overview);
-  return { key: 'home', update };
+  return { key: 'home', update, cleanup: () => clearInterval(leftTimer) };
 }
 
 function buildGrid(wide) {
@@ -488,28 +637,30 @@ function vmPage(box, id) {
   const action = (name, label, img, danger) => el('button', {
     type: 'button', class: `hpsm-toolbar__action${danger ? ' hpsm-toolbar__action--danger' : ''}`, 'data-action': name,
   }, icon(img), label);
-  const pause = action('pause', 'Pause', 'pause');
-  const resume = action('resume', 'Resume', 'play');
-  const reset = action('reset', 'Reset', 'refresh');
-  const destroy = action('destroy', 'Destroy', 'trash', true);
+  const buttons = Object.fromEntries(Object.entries(ACTIONS).map(([k, a]) => [k, action(k, a.label, a.icon, a.danger)]));
+  const { start, stop, kill, pause, resume, reset, destroy } = buttons;
   const shot = el('a', { class: 'hpsm-toolbar__action', href: `${base}/screen`, target: '_blank', rel: 'noopener' }, icon('picture'), 'Screenshot');
   const info = el('span', { class: 'hpsm-toolbar__info' });
   const toolbar = el('div', { class: 'hpsm-toolbar', role: 'group', 'aria-label': 'VM actions' },
-    pause, resume, reset, el('span', { class: 'hpsm-toolbar__divider' }), shot, el('span', { class: 'hpsm-toolbar__divider' }), destroy, info);
-  for (const b of [pause, resume, reset, destroy]) {
+    start, stop, kill, el('span', { class: 'hpsm-toolbar__divider' }), pause, resume, reset,
+    el('span', { class: 'hpsm-toolbar__divider' }), shot, el('span', { class: 'hpsm-toolbar__divider' }), destroy, info);
+  let pending = false;
+  const setButtons = (v) => {
+    for (const [k, b] of Object.entries(buttons)) b.disabled = pending || !allowed(v, k);
+    start.title = v.rr ? 'Record/replay VMs cannot be restarted: create a new one.' : '';
+  };
+  for (const [k, b] of Object.entries(buttons)) {
     b.addEventListener('click', async () => {
-      const name = b.dataset.action;
       const v = vmByID(id);
-      if (name === 'destroy' && !(await confirmDialog(`Destroy VM ${v?.name || id} (${id})? Its disk overlay and snapshots are deleted.`))) return;
-      b.disabled = true;
+      if (!v) return;
+      pending = true;
+      setButtons(v);
       try {
-        await api(`${base}/action`, { method: 'POST', body: { action: name } });
-        message('info', `${name[0].toUpperCase()}${name.slice(1)}: done on VM ${v?.name || id}.`);
-      } catch (e) {
-        message('error', `${name}: ${e.message}`);
+        await vmActions([v], k);
       } finally {
-        b.disabled = false;
-        refresh();
+        pending = false;
+        const nv = vmByID(id);
+        if (nv) setButtons(nv);
       }
     });
   }
@@ -558,9 +709,7 @@ function vmPage(box, id) {
     head.s.textContent = [v.id, v.image, v.kernel_build ? `kernel ${v.kernel_build}` : null,
       v.fork_of ? `fork of ${v.fork_of}` : null, v.replay_of ? `replay of ${v.replay_of}` : null].filter(Boolean).join(' · ');
     const st = vmState(v);
-    pause.disabled = st !== 'running';
-    resume.disabled = st !== 'paused' && st !== 'guest-panicked';
-    reset.disabled = st === 'stopped';
+    setButtons(v);
     setLive(v);
     info.textContent = o ? `Updated ${fmtTime(o.time)}` : '';
     const s = v.stats;
@@ -579,40 +728,87 @@ function vmPage(box, id) {
   const MAX = 200_000;
   const openSerial = () => {
     pre.textContent = '';
-    const es = new EventSource(`${base}/serial`);
-    es.addEventListener('output', (ev) => {
-      const { text } = JSON.parse(ev.data);
-      if (!text) return;
+    let es;
+    let closed = false;
+    let retry;
+    // A booting or shutting-down guest sends hundreds of chunks a second:
+    // they are buffered and written once per frame, with the length kept in
+    // a counter, so the page lays the console out once per frame instead of
+    // once per chunk (which froze it for tens of seconds).
+    let pending = [];
+    let pendingLen = 0;
+    let shownLen = 0;
+    let frame = 0;
+    const flush = () => {
+      frame = 0;
+      if (closed || !pending.length) return;
+      let text = pending.join('');
+      pending = [];
+      pendingLen = 0;
+      if (text.length > MAX) text = text.slice(-MAX);
       const stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 8;
       pre.append(text);
-      if (pre.textContent.length > MAX) pre.textContent = pre.textContent.slice(-MAX * 0.8);
+      shownLen += text.length;
+      if (shownLen > MAX) {
+        pre.textContent = pre.textContent.slice(-Math.floor(MAX * 0.8));
+        shownLen = pre.textContent.length;
+      }
       if (stick) pre.scrollTop = pre.scrollHeight;
+    };
+    const queue = (text) => {
+      pending.push(text);
+      pendingLen += text.length;
+      if (pendingLen > 4 * MAX) { // a hidden tab gets no frames: keep the tail only
+        pending = [pending.join('').slice(-MAX)];
+        pendingLen = MAX;
+      }
+      if (!frame) frame = requestAnimationFrame(flush);
+    };
+    const open = () => {
+    es = new EventSource(`${base}/serial`);
+    // The browser does not retry an EventSource that got an HTTP error (a
+    // console not attached yet, a server restart): retry while still live.
+    es.addEventListener('error', () => {
+      if (closed || es.readyState !== EventSource.CLOSED) return;
+      retry = setTimeout(() => { if (!closed) open(); }, 3000);
     });
-    es.addEventListener('closed', () => pre.append('\n[serial connection closed]\n'));
-    return () => es.close();
+    es.addEventListener('output', (ev) => {
+      const { text } = JSON.parse(ev.data);
+      if (text) queue(text);
+    });
+    es.addEventListener('closed', () => queue('\n[serial connection closed]\n'));
+    };
+    open();
+    return () => { closed = true; clearTimeout(retry); cancelAnimationFrame(frame); es.close(); };
   };
 
   // Display and serial console run only while the VM's container runs; a
   // stopped VM gets a notice instead, and they come back when it runs again.
   let stopLive = null;
-  let shown = null; // 'live' | 'stopped'
+  let shown = null; // 'live' | 'stopped' | 'starting'
   const setLive = (v) => {
-    const stopped = vmStopped(v);
-    if (stopped && shown !== 'stopped') {
+    const mode = vmStopped(v) ? 'stopped' : vmStarting(v) ? 'starting' : 'live';
+    if (mode !== 'live' && shown !== mode) {
       stopLive?.();
       stopLive = null;
-      shown = 'stopped';
-      noticeText.textContent = `VM stopped: its container is ${v.container_state}. The display and the serial console are off until it runs again; Destroy removes it.`;
+      shown = mode;
+      const label = mode === 'stopped' ? 'VM stopped' : 'VM starting';
+      noticeText.textContent = mode === 'starting'
+        ? 'VM starting: its container runs and qfa is connecting to QEMU. The display and the serial console open as soon as it answers.'
+        : v.rr
+          ? `VM stopped: its container is ${v.container_state}. A record/replay VM cannot be restarted; Destroy removes it.`
+          : `VM stopped: its container is ${v.container_state}. The display and the serial console are off until it runs again: Start boots it from its disk; Destroy removes it.`;
+      notice.className = `hpsm-msg ${mode === 'starting' ? 'hpsm-msg--info' : 'hpsm-msg--warning'} dl-notice`;
       notice.hidden = false;
-      dstate.textContent = 'VM stopped';
-      dstate.className = 'dl-sandbox-console__state dl-sandbox-console__state--closed';
+      dstate.textContent = label;
+      dstate.className = `dl-sandbox-console__state${mode === 'stopped' ? ' dl-sandbox-console__state--closed' : ''}`;
       dmsg.textContent = '';
-      screen.replaceChildren(el('p', { text: 'VM stopped' }));
-      pre.textContent = '[VM stopped: the serial console is off]';
+      screen.replaceChildren(el('p', { text: label }));
+      pre.textContent = mode === 'stopped' ? '[VM stopped: the serial console is off]' : '[VM starting: the serial console opens when QEMU is up]';
       for (const c of [viewOnly, cad, input, sendBtn, ctrlc]) c.disabled = true;
       shot.removeAttribute('href');
       shot.setAttribute('aria-disabled', 'true');
-    } else if (!stopped && shown !== 'live') {
+    } else if (mode === 'live' && shown !== 'live') {
       shown = 'live';
       notice.hidden = true;
       for (const c of [viewOnly, cad, input, sendBtn, ctrlc]) c.disabled = false;
@@ -741,9 +937,11 @@ function openDisplay(v, { screen, dstate, dmsg, viewOnly, cad }) {
 
 // A destructive confirmation: Cancel has the focus; Esc closes without a
 // choice (returnValue '').
-function confirmDialog(text) {
+function confirmDialog(title, text, ok) {
   const d = $('#confirm');
+  $('#confirm-title').textContent = title;
   $('#confirm-text').textContent = text;
+  $('#confirm-ok').textContent = ok;
   d.returnValue = '';
   d.showModal();
   return new Promise((resolve) => d.addEventListener('close', () => {

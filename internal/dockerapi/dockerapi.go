@@ -183,6 +183,25 @@ func (c *Client) Start(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodPost, "/containers/"+id+"/start", nil, nil)
 }
 
+// Stop asks a container to stop (SIGTERM) and kills it after timeout. A
+// container that is not running is not an error.
+func (c *Client) Stop(ctx context.Context, id string, timeout time.Duration) error {
+	err := c.do(ctx, http.MethodPost, fmt.Sprintf("/containers/%s/stop?t=%d", id, int(timeout.Seconds())), nil, nil)
+	if ae, ok := err.(*APIError); ok && ae.Status == http.StatusNotModified {
+		return nil
+	}
+	return err
+}
+
+// Kill sends SIGKILL to a running container.
+func (c *Client) Kill(ctx context.Context, id string) error {
+	err := c.do(ctx, http.MethodPost, "/containers/"+id+"/kill", nil, nil)
+	if ae, ok := err.(*APIError); ok && ae.Status == http.StatusConflict && strings.Contains(ae.Message, "is not running") {
+		return nil
+	}
+	return err
+}
+
 // Wait blocks until the container exits and returns its exit code.
 func (c *Client) Wait(ctx context.Context, id string) (int, error) {
 	var out struct {
