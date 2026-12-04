@@ -1,0 +1,40 @@
+--- a/hw/i386/acpi-build.c	2026-10-28 19:57:39.000000000 +0000
++++ b/hw/i386/acpi-build.c	2026-12-01 16:46:53.270737032 +0000
+@@ -1666,6 +1666,14 @@
+     if (x86_iommu_ir_supported(iommu)) {
+         dmar_flags |= 0x1;      /* Flags: 0x1: INT_REMAP */
+     }
++    if (intel_iommu->dma_opt_in) {
++        /* Flags: 0x4: DMA_CTRL_PLATFORM_OPT_IN. Firmware sets this to tell the
++         * OS hypervisor it may take ownership of the DMA remapping hardware
++         * (VBS DMA protection / Kernel DMA Protection). Bare-metal firmware only
++         * sets it when the platform can actually enforce it, so it stays off by
++         * default; enable it per-device with -device intel-iommu,dma-opt-in=on. */
++        dmar_flags |= 0x4;
++    }
+ 
+     acpi_table_begin(&table, table_data);
+     /* Host Address Width */
+--- a/hw/i386/intel_iommu.c	2026-10-28 19:57:39.000000000 +0000
++++ b/hw/i386/intel_iommu.c	2026-12-01 16:46:48.148661647 +0000
+@@ -4187,6 +4187,7 @@
+     DEFINE_PROP_UINT8("pasid-bits", IntelIOMMUState, pasid, 0),
+     DEFINE_PROP_BOOL("svm", IntelIOMMUState, svm, false),
+     DEFINE_PROP_BOOL("stale-tm", IntelIOMMUState, stale_tm, false),
++    DEFINE_PROP_BOOL("dma-opt-in", IntelIOMMUState, dma_opt_in, false),
+     DEFINE_PROP_BOOL("fs1gp", IntelIOMMUState, fs1gp, true),
+ };
+ 
+--- a/include/hw/i386/intel_iommu.h	2026-10-28 19:57:39.000000000 +0000
++++ b/include/hw/i386/intel_iommu.h	2026-12-01 16:46:40.544549731 +0000
+@@ -274,6 +274,10 @@
+     bool fsts;                      /* RO - is first stage translation supported? */
+     bool snoop_control;             /* RO - is SNP filed supported? */
+     bool svm;                       /* RO - is SVA/SVM supported? */
++    bool dma_opt_in;                /* Set DMA_CTRL_PLATFORM_OPT_IN in the ACPI DMAR
++                                     * header so the guest hypervisor is allowed to
++                                     * take ownership of this unit. Default off,
++                                     * matching bare-metal firmware behaviour. */
+ 
+     dma_addr_t root;                /* Current root table pointer */
+     bool root_scalable;             /* Type of root table (scalable or not) */

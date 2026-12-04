@@ -31,6 +31,12 @@ type winDriverLoadIn struct {
 }
 
 func (s *Server) registerWin() {
+	addTool(s, &mcp.Tool{Name: "win_verifier", Description: "Driver Verifier on a Windows VM, beyond win_driver_load's verifier option: query the settings and the run-time counters (allocations failed on purpose, IRQL raises, per-driver pool use); set flags for one or more drivers already installed, by name (standard, special_pool, irql, pool_tracking, io, deadlock, dma, misc, ddi, low_resources, systematic_low_resources, power_delay_fuzzing, sync_delay_fuzzing, force_pending_io...) or hex; low_resources fails a share of the drivers' allocations (fault_probability, in 1/10000; pool_tags) to exercise their error paths; off. Changes take effect at boot: the VM reboots (~1 min). Violations bugcheck: events_wait crash, then kd_dump and crash_report."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in winVerifierIn) (*mcp.CallToolResult, *vmm.WinVerifierResult, error) {
+			r, err := s.mgr.WinVerifier(ctx, in.VMID, vmm.WinVerifierOptions{Action: in.Action, Drivers: in.Drivers, Flags: in.Flags, FaultProbability: in.FaultProbability, PoolTags: in.PoolTags})
+			return nil, r, err
+		})
+
 	addTool(s, &mcp.Tool{Name: "build_windows_driver", Description: "Cross-build a Windows kernel driver (x64) from C sources with clang/lld (llvm-mingw, mingw-w64 DDK headers), with a PDB for kd and a test signature. Artifacts: <name>.sys, <name>.pdb, qfa-test.crt, and a driver package: <name>.inf (the source's own .inf if there is one, else generated for a root-enumerated device Root\\<name>, with KMDF sections for kmdf builds) and <name>.cat, a catalog signed with the test certificate. WDM by default; kmdf=1.xx for a KMDF driver (public WDF headers). Load it with win_driver_load; kd finds its PDB through qfa's symbol cache, where every successful build is published."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in winDriverBuildIn) (*mcp.CallToolResult, *build.Status, error) {
 			st, err := s.bld.StartWinDriver(ctx, build.WinDriverOptions{Src: in.Src, Name: in.Name, Defines: in.Defines, Libs: in.Libs, KMDF: in.KMDF})
@@ -76,4 +82,13 @@ func (s *Server) registerWin() {
 			res, err := s.mgr.WinDriverLoad(ctx, in.VMID, opts)
 			return nil, res, err
 		})
+}
+
+type winVerifierIn struct {
+	VMID             string   `json:"vm_id" jsonschema:"Windows VM id"`
+	Action           string   `json:"action,omitempty" jsonschema:"query (default), set or off"`
+	Drivers          []string `json:"drivers,omitempty" jsonschema:"driver file names (mydrv.sys); set: the drivers to verify; off: the ones to stop verifying (default all)"`
+	Flags            string   `json:"flags,omitempty" jsonschema:"set: standard, hex flags, or comma-separated names, e.g. standard,low_resources"`
+	FaultProbability int      `json:"fault_probability,omitempty" jsonschema:"low_resources: chance per allocation, in 1/10000, that it fails (default 600 = 6%)"`
+	PoolTags         string   `json:"pool_tags,omitempty" jsonschema:"low_resources: only fail allocations with these pool tags (e.g. Qfa*)"`
 }

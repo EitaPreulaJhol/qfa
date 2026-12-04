@@ -144,6 +144,86 @@ minutes on a slow one (measured: 4 GB Windows guest, 345 s on a SATA SSD
 writing 17 MB/s). VMs with `hv_syndbg` (not migratable) or with kd attached
 cannot be forked.
 
+### Crash triage: crash_report and repro_run
+
+`crash_report` turns a crash event into what is needed to act on it:
+
+- a **title** and a stable **signature** (no addresses, task ids or
+  timestamps), so equal signatures mean the same bug, across runs and VMs;
+  `seen` counts the reports with that signature since the server started;
+- the **culprit** frame, the first one that is not part of the reporting or
+  trap machinery (`dump_stack`, `kasan_report`, `asm_exc_page_fault`...), with
+  a few **source lines** around it;
+- the **stack** resolved to `file:line`, with inlined callers (Linux:
+  `addr2line` on the kernel build's `vmlinux` and the module builds' `.ko`;
+  module sources map from the build container's `/work` back to the
+  workspace), plus KASAN's allocation and free stacks;
+- on Windows, the bugcheck code, name and parameters, and, when a kd session
+  is open (e.g. after `kd_dump`), `!analyze -v`'s failure bucket and stack.
+
+An oops followed by the panic it caused is one crash, reported where it
+started. The report is read once the kernel has finished printing it (its end
+marker, or the console going quiet).
+
+`repro_run` runs a reproducer many times from one VM state and reports the
+crash rate and the distinct signatures, for races and other intermittent bugs:
+
+```sh
+bin/qfa call repro_run '{"vm_id":"<id>","shell":"/root/stress.sh","runs":32,"parallel":4,"keep_crashed":true}'
+# -> runs 32, crashes 7, crash_rate 0.22, signatures: [{signature, count, runs, example}], kept_clone
+```
+
+The VM is forked into `parallel` clones; each saves a snapshot and restores
+it before each of its runs, so every run starts at the same instant. Outcomes
+are `crash`, `ok`, `failed` (non-zero exit), `timeout` (a hang) or `error`.
+The source VM is not touched; the clones are destroyed, except the first one
+that crashed with `keep_crashed`, left paused at its crash for inspection.
+Note that runs restored from one snapshot share the kernel's random state:
+use the clock, not `/dev/urandom`, to vary them.
+
+### Kernel bisection
+
+`kernel_bisect` finds the commit that introduced a bug, like
+`git bisect run`, with qfa's builds and VMs:
+
+```sh
+bin/qfa call kernel_bisect '{"src":"/ws/linux","good":["v6.11"],"bad":"v6.12",
+  "test":"insmod /root/mydrv.ko && /root/test.sh","module_src":"/ws/mydrv","preset":"kasan"}'
+bin/qfa call bisect_status '{"bisect_id":"<id>","wait_s":1800}'
+```
+
+Each step checks out the middle commit, builds it (incrementally: commits
+are put into qfa's own work tree, `$QFA_ROOT/bisect/<id>/src`, through a
+separate git index, rewriting only the files that changed, so the user's
+repository is only read), rebuilds `module_src` against it if given (its
+`.ko` files are copied to `/root`), boots it in a disposable VM and runs the
+test. As with `git bisect run`, exit 0 is good, 125 skips the commit and any
+other exit is bad; a crash is bad, and so is a test still running at
+`test_timeout_s` (unless `hang_is_good`). Commits that do not build or boot
+are skipped; `runs` repeats the test for intermittent bugs. The result is the
+first bad commit, or, when only skipped commits remain, the candidates.
+
+### qfa's QEMU and build_qemu
+
+VMs run on qfa's own build of QEMU, `qfa/qemu:dev`: the `qemux/qemu` image
+with `qemu-system-x86_64` rebuilt from source (`images/qemu`, QEMU 11.1.0)
+with the patches in `patches/` (applied in name order with `patch -p1`). It
+is configured like Debian's package that `qemux/qemu` ships (prefix,
+firmware path, libraries), with Debian's loadable modules built in, so it
+drops in. `make build-images` (and `make up`) rebuild it when `patches/`
+changes. Current patches:
+
+| Patch | What it does |
+|---|---|
+| `0001-intel-iommu-dma-opt-in.patch` | `-device intel-iommu,dma-opt-in=on` sets `DMA_CTRL_PLATFORM_OPT_IN` in the ACPI DMAR table, which Windows needs to use the emulated IOMMU for Kernel DMA Protection / VBS. Off by default. |
+
+Agents can change the emulator too (a device model to exercise a driver, a
+fix, instrumentation): `build_qemu` builds a QEMU source tree from a
+workspace, or without `src` the bundled version, with qfa's patches and
+optionally more patch directories, offline and incrementally; `vm_create`
+with `qemu_build` runs a VM on the result (bind-mounted over the image's
+binary; forks and replays of the VM keep it).
+
 ### Driver packages (INF + catalog)
 
 Every Windows driver build also produces a driver package: `<name>.inf` (the

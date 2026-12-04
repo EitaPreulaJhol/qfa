@@ -31,7 +31,9 @@ type Config struct {
 	Image string
 	// WinImage builds Windows drivers (see images/build-windows).
 	WinImage string
-	Docker   *dockerapi.Client
+	// QemuImage builds QEMU (images/qemu, stage "build").
+	QemuImage string
+	Docker    *dockerapi.Client
 	// Workspaces are the host directories source trees may live under.
 	Workspaces []string
 	Log        *slog.Logger
@@ -46,7 +48,7 @@ type Config struct {
 // Status describes a build.
 type Status struct {
 	ID          string            `json:"build_id"`
-	Kind        string            `json:"kind"` // kernel | module | windriver
+	Kind        string            `json:"kind"` // kernel | module | windriver | qemu
 	Name        string            `json:"name,omitempty"`
 	KMDF        string            `json:"kmdf,omitempty"`
 	Src         string            `json:"src"`
@@ -85,7 +87,7 @@ func New(cfg Config) *Builder {
 		cfg.Log = slog.Default()
 	}
 	b := &Builder{cfg: cfg, builds: map[string]*entry{}, objBusy: map[string]string{}}
-	for _, kind := range []string{"kernels", "modules", "windrivers"} {
+	for _, kind := range []string{"kernels", "modules", "windrivers", "qemu"} {
 		dirs, _ := filepath.Glob(filepath.Join(cfg.Root, "artifacts", kind, "*", "status.json"))
 		for _, f := range dirs {
 			var st Status
@@ -116,6 +118,10 @@ func (b *Builder) checkSrc(src string) (string, error) {
 		return "", fmt.Errorf("src must be an absolute host path")
 	}
 	src = filepath.Clean(src)
+	// kernel_bisect's checkouts: qfa's own copies of a workspace tree.
+	if bis := filepath.Join(b.cfg.Root, "bisect"); strings.HasPrefix(src, bis+string(filepath.Separator)) {
+		return src, nil
+	}
 	for _, w := range b.cfg.Workspaces {
 		w = filepath.Clean(w)
 		if src == w || strings.HasPrefix(src, w+string(filepath.Separator)) {
@@ -153,7 +159,14 @@ var Presets = map[string][]string{
 	"fuzz": {"CONFIG_KASAN=y", "CONFIG_KASAN_GENERIC=y", "CONFIG_KASAN_INLINE=y",
 		"CONFIG_KCOV=y", "CONFIG_KCOV_INSTRUMENT_ALL=y", "CONFIG_KCOV_ENABLE_COMPARISONS=y",
 		"CONFIG_DEBUG_FS=y", "CONFIG_FAULT_INJECTION=y", "CONFIG_FAULT_INJECTION_DEBUG_FS=y",
-		"CONFIG_FAILSLAB=y", "CONFIG_FAIL_PAGE_ALLOC=y", "CONFIG_FAULT_INJECTION_USERCOPY=y"},
+		"CONFIG_FAILSLAB=y", "CONFIG_FAIL_PAGE_ALLOC=y", "CONFIG_FAULT_INJECTION_USERCOPY=y",
+		"CONFIG_FUNCTION_ERROR_INJECTION=y", "CONFIG_FAIL_FUNCTION=y", "CONFIG_FAULT_INJECTION_STACKTRACE_FILTER=y"},
+	// faults: fault injection (fault_inject) with KASAN, which catches the
+	// memory errors that error paths tend to have.
+	"faults": {"CONFIG_KASAN=y", "CONFIG_KASAN_GENERIC=y", "CONFIG_KASAN_INLINE=y",
+		"CONFIG_DEBUG_FS=y", "CONFIG_FAULT_INJECTION=y", "CONFIG_FAULT_INJECTION_DEBUG_FS=y",
+		"CONFIG_FAILSLAB=y", "CONFIG_FAIL_PAGE_ALLOC=y", "CONFIG_FAULT_INJECTION_USERCOPY=y",
+		"CONFIG_FUNCTION_ERROR_INJECTION=y", "CONFIG_FAIL_FUNCTION=y", "CONFIG_FAULT_INJECTION_STACKTRACE_FILTER=y"},
 }
 
 // baseline makes kernels debuggable and bootable on qfa VMs.
@@ -165,6 +178,8 @@ var baseline = []string{
 	"CONFIG_PVPANIC_PCI=y", "CONFIG_VIRTIO_CONSOLE=y", "CONFIG_SCSI_VIRTIO=y", "CONFIG_EXT4_FS=y",
 	"CONFIG_VFAT_FS=y", "CONFIG_MODULES=y", "CONFIG_MODULE_UNLOAD=y", "CONFIG_DEVTMPFS=y",
 	"CONFIG_DEVTMPFS_MOUNT=y", "CONFIG_FW_CFG_SYSFS=y",
+	// ftrace (trace_run): function and function_graph tracers.
+	"CONFIG_FUNCTION_TRACER=y", "CONFIG_FUNCTION_GRAPH_TRACER=y", "CONFIG_DYNAMIC_FTRACE=y",
 }
 
 // kernelScript runs inside the build container. /obj persists between
@@ -232,7 +247,7 @@ func (b *Builder) StartKernel(ctx context.Context, o KernelOptions) (*Status, er
 	}
 	preset, ok := Presets[o.Preset]
 	if !ok {
-		return nil, fmt.Errorf("unknown preset %q (have: default, kasan, lockdep, full, fuzz)", o.Preset)
+		return nil, fmt.Errorf("unknown preset %q (have: default, kasan, lockdep, full, fuzz, faults)", o.Preset)
 	}
 	lines := append(append(append([]string{}, baseline...), preset...), o.Config...)
 	for _, l := range o.Config {
@@ -637,4 +652,98 @@ func tailFile(path string, n int, failed bool) string {
 		out = "[earlier error lines]\n" + strings.Join(errs, "\n") + "\n[last lines]\n" + out
 	}
 	return out
+}
+
+// CheckSrc makes sure src is an absolute path inside an allowed workspace.
+func (b *Builder) CheckSrc(src string) (string, error) { return b.checkSrc(src) }
+
+// Git runs a shell script with git in a throwaway build container, without
+// network: repo is mounted read-only at its own path, work read-write at its
+// own path. It returns the script's output (stdout and stderr) and exit code.
+func (b *Builder) Git(ctx context.Context, repo, work, script string) (string, int, error) {
+	if err := b.cfg.Docker.PullIfMissing(ctx, b.cfg.Image); err != nil {
+		return "", -1, fmt.Errorf("build image %s: %w (build it with `make build-images`)", b.cfg.Image, err)
+	}
+	spec := dockerapi.ContainerSpec{
+		Image: b.cfg.Image,
+		Cmd:   []string{"/bin/bash", "-c", "git config --global --add safe.directory '*'; " + script},
+		Env:   []string{"REPO=" + repo, "WORK=" + work},
+		HostConfig: dockerapi.HostConfig{
+			Mounts:      []dockerapi.Mount{dockerapi.Bind(repo, repo, true), dockerapi.Bind(work, work, false)},
+			NetworkMode: "none",
+		},
+	}
+	cid, err := b.cfg.Docker.Create(ctx, "qfa-git-"+newID(), spec)
+	if err != nil {
+		return "", -1, err
+	}
+	defer func() { _ = b.cfg.Docker.Remove(context.WithoutCancel(ctx), cid) }()
+	if err := b.cfg.Docker.Start(ctx, cid); err != nil {
+		return "", -1, err
+	}
+	code, err := b.cfg.Docker.Wait(ctx, cid)
+	if err != nil {
+		return "", -1, err
+	}
+	out, err := b.cfg.Docker.Logs(context.WithoutCancel(ctx), cid, 2000)
+	return out, code, err
+}
+
+// QemuOptions describes a QEMU build.
+type QemuOptions struct {
+	// Src is a QEMU source tree in a workspace; empty builds the version
+	// bundled in the build image (images/qemu, QEMU_VERSION).
+	Src string
+	// Patches are workspace directories of *.patch files, applied after
+	// qfa's own patches (unless NoQfaPatches).
+	Patches      []string
+	NoQfaPatches bool
+	Reconfigure  bool
+	Jobs         int
+}
+
+// StartQemu starts a QEMU build; its artifact is qemu-system-x86_64, for
+// VMs created with qemu_build.
+func (b *Builder) StartQemu(ctx context.Context, o QemuOptions) (*Status, error) {
+	if b.cfg.QemuImage == "" {
+		return nil, fmt.Errorf("no QEMU build image configured (QFA_QEMU_BUILD_IMAGE)")
+	}
+	var mounts []dockerapi.Mount
+	src := "/usr/share/qfa/qemu.tar.xz"
+	label := "bundled"
+	if o.Src != "" {
+		s, err := b.checkSrc(o.Src)
+		if err != nil {
+			return nil, err
+		}
+		src, label = s, s
+		mounts = append(mounts, dockerapi.Bind(s, s, true))
+	}
+	var dirs []string
+	if !o.NoQfaPatches {
+		dirs = append(dirs, "/usr/share/qfa/patches")
+	}
+	for _, d := range o.Patches {
+		s, err := b.checkSrc(d)
+		if err != nil {
+			return nil, fmt.Errorf("patches: %w", err)
+		}
+		dirs = append(dirs, s)
+		mounts = append(mounts, dockerapi.Bind(s, s, true))
+	}
+	if o.Jobs <= 0 {
+		o.Jobs = 8
+	}
+	// One object directory per source (incremental builds); patches change
+	// files in its copy of the source, and rsync -c keeps the rest.
+	obj := objDirFor(b.cfg.Root, "qemu:"+label, "")
+	reconf := "0"
+	if o.Reconfigure {
+		reconf = "1"
+	}
+	mounts = append(mounts, dockerapi.Bind(obj, "/obj", false))
+	st := Status{Kind: "qemu", Src: label, ObjDir: obj, Name: strings.Join(dirs, " ")}
+	env := []string{"SRC=" + src, "PATCHES=" + strings.Join(dirs, " "), "OUT=/out", "OBJ=/obj", "JOBS=" + fmt.Sprint(o.Jobs), "RECONFIGURE=" + reconf}
+	script := "set -o pipefail; qfa-build-qemu 2>&1 | tee /out/build.log"
+	return b.start(ctx, "qemu", b.cfg.QemuImage, st, script, env, mounts, obj)
 }

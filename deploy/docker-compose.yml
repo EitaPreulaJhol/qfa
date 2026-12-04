@@ -20,7 +20,7 @@ services:
     environment:
       QFA_ROOT: ${QFA_ROOT:?set QFA_ROOT in deploy/.env}
       QFA_DOCKER_HOST: tcp://docker-proxy:2375
-      QFA_QEMU_IMAGE: ${QFA_QEMU_IMAGE:-qemux/qemu:latest}
+      QFA_QEMU_IMAGE: ${QFA_QEMU_IMAGE:-qfa/qemu:dev}
       QFA_TOKEN: ${QFA_TOKEN:-}
       # Extra host names the web UI (/ui/) answers to besides localhost,
       # e.g. behind a reverse proxy (comma-separated).
@@ -30,6 +30,7 @@ services:
       QFA_WORKSPACES: ${QFA_WORKSPACES:-}
       QFA_BUILD_IMAGE: ${QFA_BUILD_IMAGE:-qfa/build-linux:dev}
       QFA_WIN_BUILD_IMAGE: ${QFA_WIN_BUILD_IMAGE:-qfa/build-windows:dev}
+      QFA_QEMU_BUILD_IMAGE: ${QFA_QEMU_BUILD_IMAGE:-qfa/build-qemu:dev}
       # Windows symbols: kd in debugger VMs fetches through qfa-server, which
       # keeps them in $QFA_ROOT/symcache. "off" serves only what is cached.
       QFA_SYM_UPSTREAM: ${QFA_SYM_UPSTREAM:-https://msdl.microsoft.com/download/symbols}

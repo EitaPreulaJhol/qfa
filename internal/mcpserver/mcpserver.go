@@ -16,6 +16,7 @@ import (
 
 	"qfa/internal/activity"
 	"qfa/internal/audit"
+	"qfa/internal/bisect"
 	"qfa/internal/build"
 	"qfa/internal/events"
 	"qfa/internal/serial"
@@ -36,12 +37,21 @@ Typical loop:
  4. Load and exercise the driver/module (guest_exec if the guest agent is up, otherwise serial_send).
  5. events_wait with types ["crash"] to catch panics, oopses, KASAN reports and bugchecks.
     On a crash the VM is paused (panic=pause) so its state can be inspected.
+    crash_report decodes it: title, stable signature (same signature = same bug), culprit
+    with source lines, stack resolved to file:line.
  6. snapshot_restore "pre-load" to try the next hypothesis in seconds, without rebooting.
  7. vm_destroy when done.
  A hung or wedged guest: vm_reset (hard reset button) or vm_reboot (orderly, through the guest
  agent); vm_stop powers a VM off keeping its disk (force=true kills it), vm_start boots it again.
  vm_fork clones a VM's current state into up to 8 VMs continuing from the same instant: try
  several hypotheses in parallel instead of restoring in series.
+ fault_inject fails allocations/copies/functions to exercise error paths (sweep: every call
+ one at a time); trace_run traces one command with ftrace and summarizes it; win_verifier
+ drives Driver Verifier (including low resources simulation).
+ kernel_bisect finds the commit that introduced a bug (build, boot, test per step).
+ build_qemu builds a patched or modified QEMU; vm_create qemu_build runs VMs on it.
+ repro_run runs a reproducer N times from the same state in parallel clones and reports the
+ crash rate and the distinct crash signatures: for races and other intermittent bugs.
  mem_analyze runs Volatility 3 over a memory dump (hidden processes/drivers, hooks, handles).
  vm_create record=true + vm_replay: deterministic re-execution of a recorded run, with
  reverse debugging in gdb (dbg_command reverse-continue / reverse-stepi).
@@ -90,6 +100,7 @@ Outputs are capped; use cursors (serial_read) and max_bytes to page through long
 type Server struct {
 	mgr   *vmm.Manager
 	bld   *build.Builder
+	bis   *bisect.Bisector
 	audit *audit.Log
 	srv   *mcp.Server
 	// Activity, if set, receives every tool call as it starts and ends
@@ -98,8 +109,8 @@ type Server struct {
 }
 
 // New builds the MCP server with all tools registered.
-func New(mgr *vmm.Manager, bld *build.Builder, al *audit.Log) *Server {
-	s := &Server{mgr: mgr, bld: bld, audit: al}
+func New(mgr *vmm.Manager, bld *build.Builder, bis *bisect.Bisector, al *audit.Log) *Server {
+	s := &Server{mgr: mgr, bld: bld, bis: bis, audit: al}
 	s.srv = mcp.NewServer(&mcp.Implementation{Name: "qfa", Title: "QEMU for Agents", Version: Version},
 		&mcp.ServerOptions{Instructions: instructions})
 	s.register()
@@ -111,6 +122,7 @@ func New(mgr *vmm.Manager, bld *build.Builder, al *audit.Log) *Server {
 	s.registerFork()
 	s.registerKD()
 	s.registerWin()
+	s.registerBisect()
 	return s
 }
 
@@ -232,19 +244,20 @@ type imagesOut struct {
 }
 
 type createIn struct {
-	Image    string `json:"image" jsonschema:"base image name from vm_list_images"`
-	Name     string `json:"name,omitempty" jsonschema:"free-form label for humans"`
-	RAM      string `json:"ram,omitempty" jsonschema:"guest RAM, e.g. 4G (default 4G)"`
-	CPUs     int    `json:"cpus,omitempty" jsonschema:"vCPUs (default 2)"`
-	Network  string `json:"network,omitempty" jsonschema:"none (default, fully isolated) or nat (outbound internet)"`
-	DiskGiB  int    `json:"disk_gib,omitempty" jsonschema:"disk size in GiB (default: base image size)"`
-	Kernel   string `json:"kernel,omitempty" jsonschema:"optional kernel build id (from build_linux_kernel) to boot directly instead of the image's own kernel"`
-	Append   string `json:"kernel_append,omitempty" jsonschema:"extra kernel command line for kernel boots (console=ttyS0, root= and nokaslr are already set)"`
-	NoHyperV bool   `json:"no_hyperv,omitempty" jsonschema:"Windows only: disable the Hyper-V enlightenments (slower guest). Required for a KDNET target (kd_configure transport=net), since with them Windows routes KDNET to a hypervisor channel QEMU does not provide"`
-	HvSyndbg bool   `json:"hv_syndbg,omitempty" jsonschema:"Windows only: add QEMU's Hyper-V synthetic debugger for kd transport syndbg (KDNET while keeping the enlightenments). QEMU cannot snapshot such a VM, so snapshot_create/restore will fail"`
-	Record   bool   `json:"record,omitempty" jsonschema:"deterministic record mode (forensic): the VM runs under TCG with an instruction counter and QEMU logs every non-deterministic input, so vm_replay can re-run exactly the same execution, with reverse debugging in gdb. Linux images booting a qfa kernel (kernel) only; no network, no snapshots; several times slower than KVM"`
-	WaitFor  string `json:"wait_for_serial,omitempty" jsonschema:"optional regex; return only after it appears on the serial console (e.g. 'login:')"`
-	WaitSecs int    `json:"wait_timeout_s,omitempty" jsonschema:"timeout for wait_for_serial (default 180)"`
+	Image     string `json:"image" jsonschema:"base image name from vm_list_images"`
+	Name      string `json:"name,omitempty" jsonschema:"free-form label for humans"`
+	RAM       string `json:"ram,omitempty" jsonschema:"guest RAM, e.g. 4G (default 4G)"`
+	CPUs      int    `json:"cpus,omitempty" jsonschema:"vCPUs (default 2)"`
+	Network   string `json:"network,omitempty" jsonschema:"none (default, fully isolated) or nat (outbound internet)"`
+	DiskGiB   int    `json:"disk_gib,omitempty" jsonschema:"disk size in GiB (default: base image size)"`
+	Kernel    string `json:"kernel,omitempty" jsonschema:"optional kernel build id (from build_linux_kernel) to boot directly instead of the image's own kernel"`
+	Append    string `json:"kernel_append,omitempty" jsonschema:"extra kernel command line for kernel boots (console=ttyS0, root= and nokaslr are already set)"`
+	NoHyperV  bool   `json:"no_hyperv,omitempty" jsonschema:"Windows only: disable the Hyper-V enlightenments (slower guest). Required for a KDNET target (kd_configure transport=net), since with them Windows routes KDNET to a hypervisor channel QEMU does not provide"`
+	HvSyndbg  bool   `json:"hv_syndbg,omitempty" jsonschema:"Windows only: add QEMU's Hyper-V synthetic debugger for kd transport syndbg (KDNET while keeping the enlightenments). QEMU cannot snapshot such a VM, so snapshot_create/restore will fail"`
+	Record    bool   `json:"record,omitempty" jsonschema:"deterministic record mode (forensic): the VM runs under TCG with an instruction counter and QEMU logs every non-deterministic input, so vm_replay can re-run exactly the same execution, with reverse debugging in gdb. Linux images booting a qfa kernel (kernel) only; no network, no snapshots; several times slower than KVM"`
+	QemuBuild string `json:"qemu_build,omitempty" jsonschema:"build_qemu build id: run the VM on that QEMU instead of qfa's"`
+	WaitFor   string `json:"wait_for_serial,omitempty" jsonschema:"optional regex; return only after it appears on the serial console (e.g. 'login:')"`
+	WaitSecs  int    `json:"wait_timeout_s,omitempty" jsonschema:"timeout for wait_for_serial (default 180)"`
 }
 
 type createOut struct {
@@ -262,6 +275,64 @@ type bootWait struct {
 	WaitFor   string `json:"wait_for_serial,omitempty" jsonschema:"optional regex; return only after it appears on the serial console after the boot (e.g. 'login:')"`
 	WaitAgent bool   `json:"wait_for_agent,omitempty" jsonschema:"return only once the guest agent answers (guest_exec works then); for guests without a serial prompt, such as Windows"`
 	WaitSecs  int    `json:"wait_timeout_s,omitempty" jsonschema:"timeout for wait_for_serial and wait_for_agent (default 180, at most 1800)"`
+}
+
+type qemuBuildIn struct {
+	Src          string   `json:"src,omitempty" jsonschema:"absolute host path of a QEMU source tree in a workspace; omit to build the version qfa ships"`
+	Patches      []string `json:"patches,omitempty" jsonschema:"workspace directories with *.patch files (git diff / diff -u, applied with patch -p1 in name order)"`
+	NoQfaPatches bool     `json:"no_qfa_patches,omitempty" jsonschema:"do not apply qfa's own patches"`
+	Reconfigure  bool     `json:"reconfigure,omitempty" jsonschema:"run configure again (a full rebuild)"`
+	WaitSecs     int      `json:"wait_s,omitempty" jsonschema:"wait up to this long for the build (default 600)"`
+}
+
+type faultIn struct {
+	VMID        string `json:"vm_id" jsonschema:"VM id (Linux)"`
+	Kind        string `json:"kind" jsonschema:"slab, page_alloc, usercopy or function"`
+	Function    string `json:"function,omitempty" jsonschema:"kind function: the kernel function to fail"`
+	Retval      int    `json:"retval,omitempty" jsonschema:"kind function: its return value, e.g. -12 (-ENOMEM)"`
+	Probability int    `json:"probability,omitempty" jsonschema:"percent of calls that fail (default 100 with shell, else 10)"`
+	Interval    int    `json:"interval,omitempty" jsonschema:"fail at most every Nth call (default 1)"`
+	Times       int    `json:"times,omitempty" jsonschema:"stop after this many failures (default: no limit); times=1 with interval N fails exactly the Nth call"`
+	Space       int    `json:"space,omitempty" jsonschema:"slab/page_alloc: let the first N bytes pass"`
+	Module      string `json:"module,omitempty" jsonschema:"only fail calls made with this loaded module's code on the stack"`
+	Shell       string `json:"shell,omitempty" jsonschema:"run this command with injection limited to it (e.g. 'insmod /root/mydrv.ko' or a test); omit to turn injection on system-wide"`
+	Sweep       int    `json:"sweep,omitempty" jsonschema:"with shell: run the command up to this many times, failing exactly its 1st, 2nd, 3rd... injectable call (fail-nth), stopping at a kernel bug or when no call is left: every error path, one at a time"`
+	TimeoutS    int    `json:"timeout_s,omitempty" jsonschema:"for shell (default 60; the whole sweep)"`
+	Off         bool   `json:"off,omitempty" jsonschema:"turn this kind of injection off"`
+}
+
+type traceIn struct {
+	VMID      string   `json:"vm_id" jsonschema:"VM id (Linux)"`
+	Shell     string   `json:"shell" jsonschema:"the command to trace (for an external program alone, its own process is traced from the start)"`
+	Mode      string   `json:"mode,omitempty" jsonschema:"function_graph (default), function, or events"`
+	Functions []string `json:"functions,omitempty" jsonschema:"ftrace filters for the function tracers: names with wildcards ('qfa_*', 'vfs_*'), ':mod:mydrv'"`
+	Module    string   `json:"module,omitempty" jsonschema:"trace only this loaded module's functions"`
+	Events    []string `json:"events,omitempty" jsonschema:"tracepoints, system:event with wildcards"`
+	Probes    []string `json:"probes,omitempty" jsonschema:"kprobes (kprobe_events syntax), traced as events"`
+	AllTasks  bool     `json:"all_tasks,omitempty" jsonschema:"trace the whole system, not only the command"`
+	MaxBytes  int      `json:"max_bytes,omitempty" jsonschema:"cap on the raw trace returned (default 32768)"`
+	BufferKB  int      `json:"buffer_kb,omitempty" jsonschema:"per-CPU trace buffer (default 16384)"`
+	TimeoutS  int      `json:"timeout_s,omitempty" jsonschema:"default 60"`
+}
+
+type crashReportIn struct {
+	VMID         string   `json:"vm_id" jsonschema:"VM id"`
+	Seq          int64    `json:"seq,omitempty" jsonschema:"crash event seq (events_wait); default: the latest crash (an oops and the panic it caused count as one)"`
+	ModuleBuilds []string `json:"module_builds,omitempty" jsonschema:"module build ids whose .ko files resolve module frames (default: the newest builds for the VM's kernel)"`
+	MaxBytes     int      `json:"max_bytes,omitempty" jsonschema:"cap on the report text (default 16384)"`
+}
+
+type reproIn struct {
+	VMID         string   `json:"vm_id" jsonschema:"VM in the state to start every run from (e.g. right after loading the module under test)"`
+	Shell        string   `json:"shell,omitempty" jsonschema:"command line run with /bin/sh -c (cmd.exe /c on Windows)"`
+	Path         string   `json:"path,omitempty" jsonschema:"program to run instead of shell"`
+	Args         []string `json:"args,omitempty"`
+	Runs         int      `json:"runs,omitempty" jsonschema:"total runs (default 8, at most 64)"`
+	Parallel     int      `json:"parallel,omitempty" jsonschema:"clones running at once (default 4, at most 8); each costs the VM's RAM"`
+	TimeoutS     int      `json:"timeout_s,omitempty" jsonschema:"per run (default 60): a command still running then counts as timeout (a hang)"`
+	CrashWaitS   int      `json:"crash_wait_s,omitempty" jsonschema:"after the command ends, how long a crash may take to show (default 5)"`
+	ModuleBuilds []string `json:"module_builds,omitempty" jsonschema:"module builds for resolving crash stacks (crash_report)"`
+	KeepCrashed  bool     `json:"keep_crashed,omitempty" jsonschema:"keep the first clone that crashed, paused at the crash, for inspection (vm_destroy it after)"`
 }
 
 type startIn struct {
@@ -441,7 +512,7 @@ type commitOut struct {
 
 type kernelBuildIn struct {
 	Src         string   `json:"src" jsonschema:"absolute host path of the kernel source tree (must be inside QFA_WORKSPACES)"`
-	Preset      string   `json:"preset,omitempty" jsonschema:"default, kasan, lockdep, full, or fuzz (KASAN + KCOV coverage for cov_run and coverage-guided fuzzers + fault injection)"`
+	Preset      string   `json:"preset,omitempty" jsonschema:"default, kasan, lockdep, full, fuzz (KASAN + KCOV coverage for cov_run and coverage-guided fuzzers + fault injection), or faults (KASAN + fault injection for fault_inject)"`
 	Config      []string `json:"config,omitempty" jsonschema:"extra Kconfig lines, e.g. CONFIG_DEBUG_LIST=y"`
 	Reconfigure bool     `json:"reconfigure,omitempty" jsonschema:"regenerate .config from defconfig + kvm_guest.config (otherwise the previous config of this tree is reused)"`
 	Jobs        int      `json:"jobs,omitempty" jsonschema:"parallel make jobs (default 8)"`
@@ -505,7 +576,7 @@ func (s *Server) register() {
 					return nil, createOut{}, fmt.Errorf("wait_for_serial: %w", err)
 				}
 			}
-			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, Record: in.Record})
+			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, Record: in.Record, QemuBuild: in.QemuBuild})
 			if err != nil {
 				return nil, createOut{}, err
 			}
@@ -545,6 +616,51 @@ func (s *Server) register() {
 				return nil, okOut{}, err
 			}
 			return nil, okOut{OK: true}, nil
+		})
+
+	addTool(s, &mcp.Tool{Name: "crash_report", Description: "Decode a crash: the report text, a title and a stable signature (no addresses: equal signatures are the same bug), the culprit frame with source context, and the stack resolved to file:line (Linux: vmlinux of the VM's kernel build and the .ko of module builds; Windows: bugcheck code and parameters, plus !analyze -v's bucket and stack when a kd session is open). 'seen' counts reports with that signature since the server started. Defaults to the latest crash.", Annotations: ro},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in crashReportIn) (*mcp.CallToolResult, *vmm.CrashReport, error) {
+			r, err := s.mgr.CrashReport(ctx, in.VMID, vmm.CrashReportOptions{Seq: in.Seq, ModuleBuilds: in.ModuleBuilds, MaxBytes: capInt(in.MaxBytes, 16<<10, 256<<10)})
+			return nil, r, err
+		})
+
+	addTool(s, &mcp.Tool{Name: "repro_run", Description: "Run a reproducer many times from the VM's current state, in parallel clones (vm_fork), and report how often it crashes and with which crash signatures (crash_report): for intermittent bugs, races and flaky tests. Every run starts from the same instant (each clone restores a snapshot between runs). The source VM is not touched; the clones are destroyed afterwards unless keep_crashed keeps the first crashed one. Not for VMs with hv_syndbg or kd attached."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in reproIn) (*mcp.CallToolResult, *vmm.ReproResult, error) {
+			vm, err := s.mgr.Get(in.VMID)
+			if err != nil {
+				return nil, nil, err
+			}
+			path, args := in.Path, in.Args
+			if in.Shell != "" {
+				if vm.OS == "windows" {
+					path, args = "cmd.exe", []string{"/c", in.Shell}
+				} else {
+					path, args = "/bin/sh", []string{"-c", in.Shell}
+				}
+			}
+			if path == "" {
+				return nil, nil, fmt.Errorf("give shell or path")
+			}
+			r, err := s.mgr.ReproRun(ctx, in.VMID, vmm.ReproOptions{Path: path, Args: args, Runs: capInt(in.Runs, 8, 64), Parallel: capInt(in.Parallel, 4, 8),
+				Timeout: time.Duration(capInt(in.TimeoutS, 60, 1800)) * time.Second, CrashWait: time.Duration(capInt(in.CrashWaitS, 5, 120)) * time.Second,
+				ModuleBuilds: in.ModuleBuilds, KeepCrashed: in.KeepCrashed})
+			return nil, r, err
+		})
+
+	addTool(s, &mcp.Tool{Name: "fault_inject", Description: "Linux kernel fault injection, to exercise a driver's error paths (where leaks, double frees and use-after-free hide): kind slab (kmalloc fails), page_alloc, usercopy (copy_from/to_user fail) or function (a function marked ALLOW_ERROR_INJECTION returns retval). With shell, injection is limited to that command (task filter) and turned off afterwards; returns its result, the number of injected failures with their stacks, and any crash. Without shell, it stays on system-wide until off=true. module limits failures to calls with that module's code on the stack. Needs a kernel built with preset faults or fuzz."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in faultIn) (*mcp.CallToolResult, *vmm.FaultResult, error) {
+			r, err := s.mgr.FaultInject(ctx, in.VMID, vmm.FaultOptions{Kind: in.Kind, Function: in.Function, Retval: in.Retval, Probability: in.Probability,
+				Interval: in.Interval, Times: in.Times, Space: in.Space, Module: in.Module, Shell: in.Shell, Sweep: min(in.Sweep, 500), Off: in.Off,
+				Timeout: time.Duration(capInt(in.TimeoutS, 60, 1800)) * time.Second})
+			return nil, r, err
+		})
+
+	addTool(s, &mcp.Tool{Name: "trace_run", Description: "Trace one command in a Linux guest with ftrace and summarize: mode function_graph (default; calls and time per kernel function, children included), function (call counts), or events (tracepoints such as sched:sched_switch, kmem:kmalloc, irq:*, and kprobes defined in probes, e.g. 'p:open do_sys_openat2 dfd=%di' or 'r:open_ret do_sys_openat2 ret=$retval'). functions/module narrow the function tracers (e.g. module=mydrv traces only its functions). Only the command's process and children are traced unless all_tasks. Returns the summary, the trace (capped) and the command's result."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in traceIn) (*mcp.CallToolResult, *vmm.TraceResult, error) {
+			r, err := s.mgr.TraceRun(ctx, in.VMID, vmm.TraceOptions{Shell: in.Shell, Mode: in.Mode, Functions: in.Functions, Module: in.Module, Events: in.Events,
+				Probes: in.Probes, AllTasks: in.AllTasks, MaxBytes: capInt(in.MaxBytes, 32<<10, 1<<20), BufferKB: capInt(in.BufferKB, 16<<10, 256<<10),
+				Timeout: time.Duration(capInt(in.TimeoutS, 60, 1800)) * time.Second})
+			return nil, r, err
 		})
 
 	addTool(s, &mcp.Tool{Name: "vm_start", Description: "Boot a stopped VM again (stopped by vm_stop, from the web UI, or exited on its own): a cold boot from its disk, with the same disk, firmware variables and snapshots. Record/replay VMs cannot be restarted.", Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false)}},
@@ -830,6 +946,15 @@ func (s *Server) register() {
 				return nil, nil, err
 			}
 			return s.waitBuild(ctx, st.ID, in.WaitSecs, 120, 40)
+		})
+
+	addTool(s, &mcp.Tool{Name: "build_qemu", Description: "Build QEMU (qemu-system-x86_64) for VMs, to change the emulator itself: a device model to exercise a driver, a fix, instrumentation. Builds src (a QEMU source tree in a workspace) or, without src, the QEMU version qfa ships; qfa's own patches apply first, then the *.patch files of the patches directories. Incremental per source. vm_create qemu_build=<build_id> runs a VM on it. Same configuration as qfa's VM image (KVM, VNC, slirp, TPM, ...), so it drops in. Asynchronous: waits up to wait_s, then build_status."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in qemuBuildIn) (*mcp.CallToolResult, *build.Status, error) {
+			st, err := s.bld.StartQemu(ctx, build.QemuOptions{Src: in.Src, Patches: in.Patches, NoQfaPatches: in.NoQfaPatches, Reconfigure: in.Reconfigure})
+			if err != nil {
+				return nil, nil, err
+			}
+			return s.waitBuild(ctx, st.ID, in.WaitSecs, 600, 40)
 		})
 
 	addTool(s, &mcp.Tool{Name: "build_status", Description: "Status of a build, optionally waiting for it to finish. Includes the tail of the build log (and earlier error lines when it failed).", Annotations: ro},

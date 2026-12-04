@@ -276,10 +276,39 @@ func TestLinux(t *testing.T) {
 
 	call(t, "snapshot_restore", obj{"vm_id": vm, "name": "clean"})
 
+	t.Run("repro", func(t *testing.T) {
+		// Half the runs load the module with boom=1, by the clock: an
+		// intermittent crash. (Not /dev/urandom: every run restores the
+		// same RNG state.)
+		out := call(t, "repro_run", obj{"vm_id": vm, "runs": 12, "parallel": 3, "timeout_s": 30, "module_builds": []string{mod},
+			"shell": "if [ $(( $(date +%N) / 1000 % 2 )) = 1 ]; then insmod /root/qfa_hello.ko boom=1; fi; true"})
+		t.Logf("repro_run: outcomes %s, %ss", str(out, "outcomes"), str(out, "seconds"))
+		var o struct{ Crash, Ok int }
+		_ = json.Unmarshal([]byte(str(out, "outcomes")), &o)
+		if o.Crash+o.Ok != 12 || o.Crash == 0 || o.Ok == 0 {
+			t.Errorf("expected 12 runs, some crashing and some not: %s", str(out, "results"))
+		}
+		var sigs []struct {
+			Signature string
+			Count     int
+		}
+		_ = json.Unmarshal([]byte(str(out, "signatures")), &sigs)
+		if len(sigs) != 1 || sigs[0].Count != o.Crash || !strings.HasSuffix(sigs[0].Signature, " in qfa_hello_init [qfa_hello]") {
+			t.Errorf("expected one crash signature in qfa_hello_init for all crashes: %+v", sigs)
+		}
+		must(t, "source unaffected", shell(t, vm, "lsmod | grep -c qfa_hello || true"), `^0`)
+	})
+
 	t.Run("dump", func(t *testing.T) {
 		seq := lastSeq(t, vm)
 		fire(t, "guest_exec", obj{"vm_id": vm, "shell": "echo 1 > /proc/sys/kernel/panic_on_oops; insmod /root/qfa_hello.ko boom=1", "timeout_s": 30})
 		must(t, "crash event", waitCrash(t, vm, seq, 120, "kernel_panic"), "kernel_panic")
+		rep := call(t, "crash_report", obj{"vm_id": vm, "module_builds": []string{mod}})
+		must(t, "crash title", str(rep, "signature"), `^(BUG: kernel NULL pointer dereference|general protection fault) in qfa_hello_init \[qfa_hello\]$`)
+		must(t, "culprit line", str(rep, "culprit", "location"), `qfa_hello\.c:15$`)
+		must(t, "culprit source", str(rep, "source"), `=>\s+15 `)
+		must(t, "stack resolved", str(rep, "stack"), `"function":"do_one_initcall"[^}]*"location":"[^"]*init/main\.c:\d+"`)
+		must(t, "seen by this VM", str(rep, "seen", "vms"), `"`+vm+`"`)
 		out := call(t, "linux_dump", obj{"vm_id": vm, "module_builds": []string{mod}, "new": true})
 		must(t, "fault rip", str(out, "fault", "rip"), `^qfa_hello_init\+`)
 		must(t, "fault line", str(out, "fault", "line"), `Line 15 of .*qfa_hello\.c`)
@@ -324,6 +353,10 @@ func TestWindows(t *testing.T) {
 		waitCrash(t, target, seq, 120)
 		out := dump(t)
 		must(t, "bucket", str(out, "command_output"), `Failure\.Bucket\s*\n\s*Value: \S*qfa_hello_win!DriverEntry`)
+		rep := call(t, "crash_report", obj{"vm_id": target})
+		must(t, "crash_report signature", str(rep, "signature"), `qfa_hello_win!DriverEntry`)
+		must(t, "crash_report bugcheck", str(rep, "bugcheck", "code"), `^0x[0-9A-F]+$`)
+		must(t, "crash_report stack", str(rep, "report"), `qfa_hello_win!DriverEntry`)
 		vol := call(t, "mem_analyze", obj{"vm_id": target, "plugins": []string{"windows.modules"}})
 		must(t, "volatility modules", str(vol, "outputs"), `(?i)qfa_hello_win\.sys`)
 	})
@@ -553,4 +586,38 @@ func TestLifecycle(t *testing.T) {
 		t.Errorf("vm_reset of a stopped VM should fail")
 	}
 	booted("vm_start after stop", call(t, "vm_start", waitUp))
+}
+
+// TestBisect bisects the synthetic history of scripts/make-bisect-repo.sh:
+// the third of four commits makes the kernel print "qfa-bisect-bug".
+func TestBisect(t *testing.T) {
+	src := os.Getenv("QFA_E2E_BISECT_SRC")
+	if src == "" || !hasImage(t, "debian12-dbg") {
+		t.Skip("set QFA_E2E_BISECT_SRC (scripts/make-bisect-repo.sh)")
+	}
+	out := call(t, "kernel_bisect", obj{"src": src, "good": []string{"HEAD~3"}, "bad": "HEAD",
+		"test": "! dmesg | grep -q qfa-bisect-bug", "wait_s": 1800})
+	for str(out, "state") == "running" {
+		out = call(t, "bisect_status", obj{"bisect_id": str(out, "bisect_id"), "wait_s": 1800})
+	}
+	t.Logf("bisection: %s; steps: %s", str(out, "message"), str(out, "steps"))
+	if str(out, "state") != "found" {
+		t.Fatalf("bisection did not find the commit: %v", out)
+	}
+	must(t, "first bad commit", str(out, "first_bad_commit", "subject"), `^introduce the bug$`)
+}
+
+// TestQemuBuild builds qfa's QEMU (bundled source plus qfa's patches) and
+// boots a VM on it.
+func TestQemuBuild(t *testing.T) {
+	kernel := os.Getenv("QFA_E2E_KERNEL")
+	if kernel == "" || !hasImage(t, "debian12-dbg") {
+		t.Skip("set QFA_E2E_KERNEL")
+	}
+	q := build(t, "build_qemu", obj{})
+	vm := createVM(t, obj{"image": "debian12-dbg", "kernel": kernel, "name": "e2e-qemu", "qemu_build": q, "wait_for_serial": ":~# $"})
+	must(t, "VM metadata", str(call(t, "vm_status", obj{"vm_id": vm})), `"qemu_build":"`+q+`"`)
+	props := str(call(t, "qmp_command", obj{"vm_id": vm, "command": "device-list-properties", "arguments": obj{"typename": "intel-iommu"}}))
+	must(t, "qfa's patch is in", props, `"name":"dma-opt-in"`)
+	must(t, "guest runs", shell(t, vm, "echo on-qfa-qemu"), "on-qfa-qemu")
 }

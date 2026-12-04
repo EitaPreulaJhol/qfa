@@ -23,6 +23,7 @@ import (
 
 	"qfa/internal/activity"
 	"qfa/internal/audit"
+	"qfa/internal/bisect"
 	"qfa/internal/build"
 	"qfa/internal/dockerapi"
 	"qfa/internal/mcpserver"
@@ -129,11 +130,12 @@ func main() {
 	if err != nil {
 		log.Warn("no build tool copy; Windows driver packages (INF + catalog) disabled", "err", err)
 	}
-	bld := build.New(build.Config{Root: *root, Image: *buildImage, WinImage: *winBuildImage, Docker: dc, Workspaces: ws, Log: log, OnSuccess: publish, Tool: tool})
+	bld := build.New(build.Config{Root: *root, Image: *buildImage, WinImage: *winBuildImage, QemuImage: env("QFA_QEMU_BUILD_IMAGE", "qfa/build-qemu:dev"), Docker: dc, Workspaces: ws, Log: log, OnSuccess: publish, Tool: tool})
 	for _, st := range bld.List() {
 		publish(st) // builds from before the cache existed
 	}
-	srv := mcpserver.New(mgr, bld, al)
+	bis := bisect.New(*root, bld, mgr, log)
+	srv := mcpserver.New(mgr, bld, bis, al)
 	act := activity.New(500)
 	srv.Activity = act
 

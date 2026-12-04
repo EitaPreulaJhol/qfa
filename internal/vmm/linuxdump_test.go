@@ -76,3 +76,20 @@ func TestBugcheckCPU(t *testing.T) {
 		t.Fatalf("got %d", got)
 	}
 }
+
+func TestVerifierQueryAndFlags(t *testing.T) {
+	out := "12/4/2026\nLevel: 000209BF\nRaiseIrqls: 3\nAllocationsFailedDeliberately: 7\n\nVerified drivers:\n\nName: qfa_hello_win.sys, loads: 2, unloads: 1\nCurrentPagedPoolAllocations: 0\nPeakNonPagedPoolUsageInBytes: 4096\n"
+	stats, drv := parseVerifierQuery(out)
+	if stats["AllocationsFailedDeliberately"] != 7 || stats["RaiseIrqls"] != 3 || len(drv) != 1 || drv[0]["name"] != "qfa_hello_win.sys" || drv[0]["loads"] != 2 || drv[0]["PeakNonPagedPoolUsageInBytes"] != int64(4096) {
+		t.Errorf("%v %v", stats, drv)
+	}
+	if f, err := parseVerifierFlagList("standard, low_resources"); err != nil || f != 0x209BF {
+		t.Errorf("flags %x %v", f, err)
+	}
+	if _, err := parseVerifierFlagList("bogus"); err == nil {
+		t.Errorf("bogus flag accepted")
+	}
+	if n := verifierFlagList(0x5); len(n) != 2 || n[0] != "low_resources" || n[1] != "special_pool" {
+		t.Errorf("names %v", n)
+	}
+}

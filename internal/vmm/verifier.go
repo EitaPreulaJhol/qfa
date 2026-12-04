@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -156,4 +157,240 @@ func (m *Manager) winReboot(ctx context.Context, vm *VM) error {
 		time.Sleep(2 * time.Second)
 	}
 	return errors.New("guest agent did not come back within 5 minutes")
+}
+
+// verifierFlagNames are Driver Verifier's flags ("verifier /querysettings").
+var verifierFlagNames = map[string]uint32{
+	"special_pool": 0x1, "irql": 0x2, "low_resources": 0x4, "pool_tracking": 0x8, "io": 0x10,
+	"deadlock": 0x20, "dma": 0x80, "security": 0x100, "force_pending_io": 0x200, "irp_logging": 0x400,
+	"misc": 0x800, "mdl_stack": 0x2000, "mdl_driver": 0x4000, "power_delay_fuzzing": 0x8000,
+	"miniport": 0x10000, "ddi": 0x20000, "systematic_low_resources": 0x40000, "ddi_additional": 0x80000,
+	"ndis": 0x200000, "sync_delay_fuzzing": 0x800000, "vm_switch": 0x1000000, "code_integrity": 0x2000000,
+}
+
+// parseVerifierFlagList reads "standard", hex flags or a list of names
+// ("standard,low_resources").
+func parseVerifierFlagList(s string) (uint32, error) {
+	var f uint32
+	for _, p := range strings.Split(strings.ToLower(s), ",") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if v, ok := verifierFlagNames[p]; ok {
+			f |= v
+			continue
+		}
+		v, err := verifierFlags(p)
+		if err != nil {
+			names := make([]string, 0, len(verifierFlagNames))
+			for n := range verifierFlagNames {
+				names = append(names, n)
+			}
+			sort.Strings(names)
+			return 0, fmt.Errorf("unknown verifier flag %q: use standard, hex flags or names: %s", p, strings.Join(names, ", "))
+		}
+		f |= v
+	}
+	if f == 0 {
+		return 0, errors.New("no verifier flags")
+	}
+	return f, nil
+}
+
+func verifierFlagList(f uint32) []string {
+	var out []string
+	for n, v := range verifierFlagNames {
+		if f&v != 0 {
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// WinVerifierOptions configures WinVerifier.
+type WinVerifierOptions struct {
+	Action  string   // query | set | off
+	Drivers []string // e.g. mydrv.sys; set: these replace the verified list; off: these leave it (none: all)
+	Flags   string   // set: "standard", hex, or names
+	// FaultProbability (set, with low_resources): chance per allocation, in
+	// 1/10000, that Driver Verifier fails it (default 600 = 6%).
+	FaultProbability int
+	PoolTags         string // set, low_resources: only allocations with these tags fail (e.g. "Qfa*")
+}
+
+// WinVerifierResult is Driver Verifier's state.
+type WinVerifierResult struct {
+	Flags    string           `json:"flags"`
+	Names    []string         `json:"flag_names,omitempty"`
+	Drivers  []string         `json:"drivers"`              // set up (effective from boot)
+	Stats    map[string]int64 `json:"stats,omitempty"`      // "verifier /query" counters, e.g. AllocationsFailedDeliberately
+	PerDrv   []map[string]any `json:"per_driver,omitempty"` // per verified driver: loads, pool use...
+	Rebooted bool             `json:"rebooted,omitempty"`
+	Message  string           `json:"message,omitempty"`
+}
+
+var (
+	verifierStatRe = regexp.MustCompile(`(?m)^\s*([A-Za-z]+): (\d+)\s*$`)
+	verifierDrvRe  = regexp.MustCompile(`(?m)^\s*Name: (\S+), loads: (\d+), unloads: (\d+)`)
+)
+
+// parseVerifierQuery reads "verifier /query": global counters and the
+// per-driver blocks.
+func parseVerifierQuery(out string) (map[string]int64, []map[string]any) {
+	stats := map[string]int64{}
+	var drv []map[string]any
+	blocks := verifierDrvRe.FindAllStringSubmatchIndex(out, -1)
+	head := out
+	if len(blocks) > 0 {
+		head = out[:blocks[0][0]]
+	}
+	for _, m := range verifierStatRe.FindAllStringSubmatch(head, -1) {
+		v, _ := strconv.ParseInt(m[2], 10, 64)
+		stats[m[1]] = v
+	}
+	for i, b := range blocks {
+		end := len(out)
+		if i+1 < len(blocks) {
+			end = blocks[i+1][0]
+		}
+		d := map[string]any{"name": strings.ToLower(out[b[2]:b[3]])}
+		d["loads"], _ = strconv.Atoi(out[b[4]:b[5]])
+		d["unloads"], _ = strconv.Atoi(out[b[6]:b[7]])
+		for _, m := range verifierStatRe.FindAllStringSubmatch(out[b[1]:end], -1) {
+			v, _ := strconv.ParseInt(m[2], 10, 64)
+			d[m[1]] = v
+		}
+		drv = append(drv, d)
+	}
+	return stats, drv
+}
+
+var sysNameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}\.sys$`)
+
+// WinVerifier queries or changes Driver Verifier's settings. Changes take
+// effect at boot: the VM reboots (through its guest agent) when they change.
+func (m *Manager) WinVerifier(ctx context.Context, id string, o WinVerifierOptions) (*WinVerifierResult, error) {
+	vm, err := m.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	if vm.OS != "windows" {
+		return nil, errors.New("win_verifier is for Windows guests; on Linux, fault_inject and the kasan/lockdep presets do this")
+	}
+	for i, d := range o.Drivers {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if !strings.HasSuffix(d, ".sys") {
+			d += ".sys"
+		}
+		if !sysNameRe.MatchString(d) {
+			return nil, fmt.Errorf("invalid driver name %q", d)
+		}
+		o.Drivers[i] = d
+	}
+	const exe = `C:\Windows\System32\verifier.exe`
+	run := func(args ...string) (string, error) {
+		cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		res, err := vm.QGA().Exec(cctx, exe, args, nil, 256<<10)
+		if err != nil {
+			return "", fmt.Errorf("verifier %s: %w", strings.Join(args, " "), err)
+		}
+		return res.Stdout + res.Stderr, nil
+	}
+	state := func(r *WinVerifierResult) error {
+		out, err := run("/querysettings")
+		if err != nil {
+			return err
+		}
+		f, drivers := parseVerifierSettings(out)
+		r.Flags, r.Names, r.Drivers = fmt.Sprintf("0x%x", f), verifierFlagList(f), drivers
+		if r.Drivers == nil {
+			r.Drivers = []string{}
+		}
+		if q, err := run("/query"); err == nil {
+			r.Stats, r.PerDrv = parseVerifierQuery(q)
+		}
+		return nil
+	}
+	res := &WinVerifierResult{}
+	if err := state(res); err != nil {
+		return nil, err
+	}
+	var args [][]string
+	switch o.Action {
+	case "", "query":
+		if len(res.Drivers) == 0 {
+			res.Message = "Driver Verifier is off"
+		}
+		return res, nil
+	case "set":
+		if len(o.Drivers) == 0 {
+			return nil, errors.New("set needs drivers")
+		}
+		flags, err := parseVerifierFlagList(o.Flags)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, append([]string{"/flags", fmt.Sprintf("0x%x", flags), "/driver"}, o.Drivers...))
+		if flags&(0x4|0x40000) != 0 {
+			p := o.FaultProbability
+			if p <= 0 {
+				p = 600
+			}
+			tags := o.PoolTags
+			if tags == "" {
+				tags = `""`
+			}
+			// probability, pool tags, applications (all), delay in
+			// minutes after boot before failures start.
+			args = append(args, []string{"/faults", strconv.Itoa(min(p, 10000)), tags, `""`, "0"})
+		}
+	case "off":
+		var keep []string
+		for _, d := range res.Drivers {
+			drop := len(o.Drivers) == 0
+			for _, x := range o.Drivers {
+				drop = drop || x == d
+			}
+			if !drop {
+				keep = append(keep, d)
+			}
+		}
+		if len(keep) == len(res.Drivers) {
+			res.Message = "nothing to turn off"
+			return res, nil
+		}
+		if len(keep) == 0 {
+			args = append(args, []string{"/reset"})
+		} else {
+			cur, _ := strconv.ParseUint(strings.TrimPrefix(res.Flags, "0x"), 16, 32)
+			args = append(args, append([]string{"/flags", fmt.Sprintf("0x%x", cur), "/driver"}, keep...))
+		}
+	default:
+		return nil, fmt.Errorf("action must be query, set or off, not %q", o.Action)
+	}
+	if vm.kdSession() != nil {
+		return nil, errors.New("kd is attached; kd_detach first (the reboot would stall in the debugger)")
+	}
+	for _, a := range args {
+		out, err := run(a...)
+		if err != nil {
+			return nil, err
+		}
+		if s := strings.ToLower(out); strings.Contains(s, "error") || strings.Contains(s, "invalid") || strings.Contains(s, "usage") {
+			return nil, fmt.Errorf("verifier %s: %s", strings.Join(a, " "), strings.TrimSpace(out))
+		}
+	}
+	start := time.Now()
+	if err := m.winReboot(ctx, vm); err != nil {
+		return nil, fmt.Errorf("settings changed, but the reboot did not complete: %w", err)
+	}
+	res = &WinVerifierResult{Rebooted: true}
+	if err := state(res); err != nil {
+		return nil, err
+	}
+	res.Message = fmt.Sprintf("settings applied; rebooted in %s", time.Since(start).Round(time.Second))
+	return res, nil
 }

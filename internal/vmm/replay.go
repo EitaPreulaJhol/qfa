@@ -165,7 +165,7 @@ func (m *Manager) Replay(ctx context.Context, id, name string) (*ReplayResult, e
 	}
 	vm, err := m.Create(ctx, CreateOptions{
 		Image: src.Image, Name: name, RAM: src.RAM, CPUs: src.CPUs, DiskGiB: src.DiskGiB,
-		Kernel: src.Kernel, kernelCmdline: src.KernelAppend,
+		Kernel: src.Kernel, kernelCmdline: src.KernelAppend, QemuBuild: src.QemuBuild,
 		replay: &replaySpec{of: src.ID, disk: filepath.Join(src.dir, "disk", "data.qcow2"), log: logPath},
 	})
 	if err != nil {

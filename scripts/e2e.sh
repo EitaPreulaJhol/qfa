@@ -2,6 +2,7 @@
 # Runs the end-to-end scenarios (e2e/) against the running qfa-server.
 # Usage: scripts/e2e.sh [go test -run pattern]
 #   QFA_E2E_KERNEL=<build id>  reuse a kernel build (else QFA_E2E_LINUX_SRC is built)
+#   QFA_E2E_BISECT_SRC=<repo>   TestBisect's repository (scripts/make-bisect-repo.sh)
 set -eu
 cd "$(dirname "$0")/.."
 ws=$(sed -n 's/^QFA_WORKSPACES=//p' deploy/.env | cut -d: -f1)
@@ -24,5 +25,6 @@ exec docker run --rm --network host -u "$(id -u):$(id -g)" -e HOME=/tmp \
 	-e QFA_E2E_LINUX_SRC="${QFA_E2E_LINUX_SRC:-}" \
 	-e QFA_E2E_FUZZ_KERNEL="${QFA_E2E_FUZZ_KERNEL:-}" \
 	-e QFA_E2E_RR="${QFA_E2E_RR:-}" \
+	-e QFA_E2E_BISECT_SRC="${QFA_E2E_BISECT_SRC:-}" \
 	-v "$PWD:/w" -w /w "${GO_IMAGE:-golang:1.25}" \
 	go test -tags e2e -count=1 -timeout 4h -v -run "${1:-.}" ./e2e

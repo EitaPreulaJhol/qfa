@@ -4,6 +4,7 @@
 package vmm
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -83,6 +84,7 @@ type Meta struct {
 	DiskGiB       int    `json:"disk_gib"`
 	Kernel        string `json:"kernel_build,omitempty"`
 	KernelAppend  string `json:"kernel_append,omitempty"`
+	QemuBuild     string `json:"qemu_build,omitempty"`
 	NoHyperV      bool   `json:"no_hyperv,omitempty"`
 	HvSyndbg      bool   `json:"hv_syndbg,omitempty"`
 	ForkOf        string `json:"fork_of,omitempty"`
@@ -124,6 +126,8 @@ type Manager struct {
 	// creating holds the IDs of VMs being created: their directories exist
 	// before they are listed, and must not look like leftovers.
 	creating map[string]bool
+	// sigs counts crash signatures (crash_report).
+	sigs sigBook
 }
 
 // New returns a Manager. Call Recover to reattach to VMs that survived a
@@ -231,6 +235,9 @@ type CreateOptions struct {
 	// guests booting a qfa kernel build): vm_replay then re-executes the
 	// recorded run, with reverse debugging. Much slower than KVM.
 	Record bool
+	// QemuBuild runs the VM on a QEMU built by build_qemu instead of the
+	// container image's.
+	QemuBuild string
 
 	kernelCmdline string      // full kernel command line (clones repeat their source's)
 	fork          *forkSpec   // set by Fork
@@ -426,6 +433,19 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	if cimg == "" {
 		cimg = m.cfg.QemuImage
 	}
+	var qemuBind []string
+	if o.QemuBuild != "" {
+		if !kernelBuildRe.MatchString(o.QemuBuild) {
+			cleanup()
+			return nil, fmt.Errorf("invalid qemu_build %q", o.QemuBuild)
+		}
+		bin := filepath.Join(m.cfg.Root, "artifacts", "qemu", o.QemuBuild, "qemu-system-x86_64")
+		if _, err := os.Stat(bin); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("qemu_build %s: no qemu-system-x86_64 (is it a successful build_qemu build?)", o.QemuBuild)
+		}
+		qemuBind = []string{bin + ":/usr/bin/qemu-system-x86_64:ro"}
+	}
 	if err := m.cfg.Docker.PullIfMissing(ctx, cimg); err != nil {
 		cleanup()
 		return nil, fmt.Errorf("pull %s: %w", cimg, err)
@@ -442,12 +462,12 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		Labels:      map[string]string{labelVM: id, labelImage: img.Name},
 		StopTimeout: &stop,
 		HostConfig: dockerapi.HostConfig{
-			Binds: []string{
+			Binds: append([]string{
 				filepath.Join(m.cfg.Root, "images") + ":/base:ro",
 				filepath.Join(dir, "disk") + ":/storage",
 				filepath.Join(dir, "run") + ":" + runInGuest,
 				filepath.Join(m.cfg.Root, "artifacts") + ":/artifacts:ro",
-			},
+			}, qemuBind...),
 			Devices: []dockerapi.Device{
 				{PathOnHost: "/dev/kvm", PathInContainer: "/dev/kvm", CgroupPermissions: "rwm"},
 				{PathOnHost: "/dev/net/tun", PathInContainer: "/dev/net/tun", CgroupPermissions: "rwm"},
@@ -465,7 +485,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		Meta: Meta{
 			ID: id, Name: o.Name, Image: img.Name, OS: img.OS, ContainerID: cid, ContainerName: cname,
 			RAM: o.RAM, CPUs: o.CPUs, Network: o.Network, DiskGiB: o.DiskGiB, CreatedAt: time.Now().UTC(),
-			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg,
+			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg, QemuBuild: o.QemuBuild,
 			RR: rrMode, ReplayOf: replayOf(o),
 		},
 		Events: events.NewLog(1000),
@@ -760,7 +780,10 @@ func (vm *VM) RunDir() string { return filepath.Join(vm.dir, "run") }
 func (vm *VM) onQMPEvent(e qmp.Event) {
 	ev := events.Event{Time: e.Time(), Source: "qmp", Type: strings.ToLower(e.Event)}
 	if len(e.Data) > 0 {
-		_ = json.Unmarshal(e.Data, &ev.Data)
+		// Numbers stay exact: bugcheck parameters are 64-bit.
+		d := json.NewDecoder(bytes.NewReader(e.Data))
+		d.UseNumber()
+		_ = d.Decode(&ev.Data)
 	}
 	switch e.Event {
 	case "GUEST_PANICKED", "GUEST_CRASHLOADED":

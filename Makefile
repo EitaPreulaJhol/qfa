@@ -39,6 +39,8 @@ image:
 build-images:
 	docker build -t qfa/build-linux:dev images/build-linux
 	docker build -t qfa/build-windows:dev images/build-windows
+	docker build -f images/qemu/Dockerfile --build-context patches=patches --target build -t qfa/build-qemu:dev images/qemu
+	docker build -f images/qemu/Dockerfile --build-context patches=patches -t qfa/qemu:dev images/qemu
 
 up: build-images
 	$(COMPOSE) up -d --build
