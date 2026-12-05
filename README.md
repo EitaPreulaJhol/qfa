@@ -157,15 +157,20 @@ above the free-space floor (HTTP 503 and the failing check otherwise).
 the agents working with them are doing. It follows DeepLook's visual model
 (the HP Service Manager look): a blue top bar with host usage and a "Go to"
 field (Ctrl+K), a navigator tree (Overview, Virtual machines, Agent activity,
-Builds), document tabs for the open pages, and record pages built from
-collapsible sections and grids. It follows the system's light or dark
+Tools, Builds), document tabs for the open pages, and record pages whose
+parts sit in tabs (arrow keys move between them; each page remembers its
+tab for the session). It follows the system's light or dark
 theme; the button in the top bar switches to the other one, and switching
 back to the system's returns to following it. The pages:
 
-- **Overview:** host usage bars, the VMs and the latest builds.
-- **VM:** actions, a summary line, then the display, serial console,
-  events and the VM's own tool calls.
+- **Overview:** tabs *Virtual machines* (with **New VM…**), *Host and
+  limits*, *Leftovers* and *Latest builds*.
+- **VM:** actions and a summary line, then tabs *Display and console*,
+  *Events*, *Agent activity* (the VM's own tool calls), *Debug*,
+  *Snapshots* and *Tools*.
 - **Agent activity:** every tool call, filterable by tool, VM and errors.
+- **Tools:** every MCP tool, in tabs by area (Windows kd, gdb and memory,
+  snapshots, tracing, devices, guest, VM lifecycle, builds, system).
 - **Builds:** every build, with kernel, source and error.
 
 In detail:
@@ -199,6 +204,24 @@ In detail:
   its arguments, result (shortened) and duration. Each VM page lists its
   own calls. Actions taken in the UI appear there too, as `ui:<action>`
   in session `web-ui`.
+- **Tools:** each tool opens to a form built from its input schema
+  (required arguments first, `vm_id` fields suggest the VMs; a list is one
+  item per line), runs it and shows the result: a debugger's or command's
+  output as a console, images (`screen_capture`), the full JSON, and an
+  *Open VM* link after `vm_create`. The UI calls the tools in process
+  through an in-memory MCP session, so they go through the same handlers,
+  limits and audit log as an agent's, and show in the activity feed in
+  session `web-ui`. A tool marked destructive asks first. A call keeps
+  running if the page is closed (up to 2 h). A VM page's *Tools* tab
+  lists the tools that take a VM, with `vm_id` filled in.
+- **Debug:** a console for the VM's debugger: the Windows kernel's kd, the
+  Windows hypervisor's kd (`target=hypervisor`), or gdb. *Attach…* and
+  *Configure the target…* are the `kd_attach`/`dbg_attach` and
+  `kd_configure` forms; then Break, Go, Detach, quick commands (registers,
+  stack, modules, `!analyze -v`) and a command line with history (↑/↓) and
+  a wait. The state (broken, running) comes from the VM's kd sessions.
+- **Snapshots:** the VM's snapshots, with create (optionally
+  overwriting), restore and delete; restore and delete ask first.
 
 Access: the UI accepts requests addressed to `localhost` or a loopback
 address, or to a name listed in `QFA_UI_HOSTS` (comma-separated, for a

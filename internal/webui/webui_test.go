@@ -1,6 +1,8 @@
 package webui
 
 import (
+	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func do(h http.Handler, method, target, host string, hdr map[string]string, body string) *httptest.ResponseRecorder {
@@ -114,5 +118,40 @@ func TestFetchMetadataAndCSP(t *testing.T) {
 	}
 	if w := do(h, "GET", "/ui/app.js", host, nil, ""); !strings.Contains(w.Header().Get("Content-Security-Policy"), "script-src 'none'") {
 		t.Errorf("static files: CSP %q", w.Header().Get("Content-Security-Policy"))
+	}
+}
+
+type fakeTools struct{ got string }
+
+func (f *fakeTools) List(context.Context) ([]*mcp.Tool, error) {
+	ro := &mcp.ToolAnnotations{ReadOnlyHint: true}
+	return []*mcp.Tool{{Name: "vm_list", Description: "List VMs.", Annotations: ro, InputSchema: map[string]any{"type": "object"}}}, nil
+}
+
+func (f *fakeTools) Call(_ context.Context, name string, args json.RawMessage) (*mcp.CallToolResult, error) {
+	f.got = name + " " + string(args)
+	return &mcp.CallToolResult{StructuredContent: map[string]any{"output": "kd> "}, Content: []mcp.Content{&mcp.TextContent{Text: "t"}}}, nil
+}
+
+func TestToolEndpoints(t *testing.T) {
+	ft := &fakeTools{}
+	h := Handler(Config{Log: slog.Default(), Tools: ft})
+	host := "127.0.0.1:7700"
+	w := do(h, "GET", "/ui/api/tools", host, nil, "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"read_only":true`) || !strings.Contains(w.Body.String(), `"input_schema"`) {
+		t.Fatalf("list: %d %s", w.Code, w.Body.String())
+	}
+	w = do(h, "POST", "/ui/api/tools/kd_command", host, map[string]string{"Content-Type": "application/json"}, `{"vm_id":"x","command":"k"}`)
+	if w.Code != 200 || ft.got != `kd_command {"vm_id":"x","command":"k"}` || !strings.Contains(w.Body.String(), `"structured":{"output":"kd\u003e "}`) {
+		t.Fatalf("call: %d %s (got %q)", w.Code, w.Body.String(), ft.got)
+	}
+	if w = do(h, "POST", "/ui/api/tools/kd_command", host, nil, `{bad`); w.Code != 400 {
+		t.Errorf("invalid JSON: %d", w.Code)
+	}
+	if w = do(h, "POST", "/ui/api/tools/kd_command", host, map[string]string{"Origin": "http://evil.example"}, `{}`); w.Code != 403 {
+		t.Errorf("cross-origin call: %d", w.Code)
+	}
+	if w = do(Handler(Config{Log: slog.Default()}), "GET", "/ui/api/tools", host, nil, ""); w.Code != 404 {
+		t.Errorf("no tools configured: %d", w.Code)
 	}
 }

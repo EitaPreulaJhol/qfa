@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -38,6 +39,8 @@ import (
 	"qfa/internal/timeline"
 	"qfa/internal/unixsock"
 	"qfa/internal/vmm"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 //go:embed static
@@ -61,6 +64,14 @@ type Config struct {
 	GC     *gc.Collector
 	GCAge  time.Duration
 	System func() any
+	// Tools, if set, runs the MCP tools from the UI (mcpserver's UITools).
+	Tools Tools
+}
+
+// Tools lists and calls the MCP tools in process.
+type Tools interface {
+	List(ctx context.Context) ([]*mcp.Tool, error)
+	Call(ctx context.Context, name string, args json.RawMessage) (*mcp.CallToolResult, error)
 }
 
 type ui struct {
@@ -91,6 +102,8 @@ func Handler(cfg Config) http.Handler {
 	mux.HandleFunc("GET /ui/api/gc", u.gcRun)
 	mux.HandleFunc("POST /ui/api/gc", u.gcRun)
 	mux.HandleFunc("POST /ui/api/leftovers/{kind}/{id}/remove", u.removeLeftover)
+	mux.HandleFunc("GET /ui/api/tools", u.toolList)
+	mux.HandleFunc("POST /ui/api/tools/{name}", u.toolCall)
 	mux.HandleFunc("GET /ui/vnc/{id}", u.vnc)
 	mux.HandleFunc("GET /ui/login", u.loginForm)
 	mux.HandleFunc("POST /ui/login", u.login)
@@ -247,11 +260,15 @@ func (u *ui) login(w http.ResponseWriter, r *http.Request) {
 
 type vmView struct {
 	vmm.Meta
-	Container  string           `json:"container_state"`
-	QEMU       string           `json:"qemu_state,omitempty"`
-	Display    bool             `json:"display"`
-	Debugging  bool             `json:"debugging,omitempty"`
-	KD         bool             `json:"kd,omitempty"`
+	Container string `json:"container_state"`
+	QEMU      string `json:"qemu_state,omitempty"`
+	Display   bool   `json:"display"`
+	Debugging bool   `json:"debugging,omitempty"`
+	KD        bool   `json:"kd,omitempty"`
+	// KDState and HVKDState: broken or running while a kd session (the
+	// kernel's, the hypervisor's) is attached.
+	KDState    string           `json:"kd_state,omitempty"`
+	HVKDState  string           `json:"hv_kd_state,omitempty"`
 	Stats      *dockerapi.Stats `json:"stats,omitempty"`
 	LastEvent  int64            `json:"last_event_seq"`
 	SerialSize int64            `json:"serial_bytes"`
@@ -303,7 +320,13 @@ func (u *ui) overview(w http.ResponseWriter, r *http.Request) {
 
 func (u *ui) vmView(ctx context.Context, vm *vmm.VM) vmView {
 	v := vmView{Meta: vm.Meta, Display: vm.VNCSocket() != "", Debugging: vm.Debugging(),
-		KD: vm.KDStatus().Attached, LastEvent: vm.Events.Last()}
+		LastEvent: vm.Events.Last()}
+	if k := vm.KDStatus(); k.Attached {
+		v.KD, v.KDState = true, k.State
+	}
+	if k := vm.KDStatusOf(true); k.Attached {
+		v.HVKDState = k.State
+	}
 	if c, err := vm.Console(); err == nil {
 		v.SerialSize = c.End()
 	}
@@ -828,4 +851,94 @@ func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// ---------------------------------------------------------------- MCP tools
+
+// toolView is a tool as the UI's forms need it.
+type toolView struct {
+	Name        string `json:"name"`
+	Title       string `json:"title,omitempty"`
+	Description string `json:"description"`
+	InputSchema any    `json:"input_schema"`
+	ReadOnly    bool   `json:"read_only,omitempty"`
+	Destructive bool   `json:"destructive,omitempty"`
+}
+
+func (u *ui) toolList(w http.ResponseWriter, r *http.Request) {
+	if u.cfg.Tools == nil {
+		http.Error(w, "tools are not available in this server", http.StatusNotFound)
+		return
+	}
+	list, err := u.cfg.Tools.List(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	out := make([]toolView, 0, len(list))
+	for _, t := range list {
+		v := toolView{Name: t.Name, Title: t.Title, Description: t.Description, InputSchema: t.InputSchema}
+		if a := t.Annotations; a != nil {
+			v.ReadOnly = a.ReadOnlyHint
+			v.Destructive = a.DestructiveHint != nil && *a.DestructiveHint
+			if v.Title == "" {
+				v.Title = a.Title
+			}
+		}
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	writeJSON(w, out)
+}
+
+// toolResult is a tool call's outcome: the structured result when the tool
+// has one, its text, and any images (screen_capture).
+type toolResult struct {
+	IsError    bool        `json:"is_error,omitempty"`
+	Structured any         `json:"structured,omitempty"`
+	Text       string      `json:"text,omitempty"`
+	Images     []toolImage `json:"images,omitempty"`
+}
+
+type toolImage struct {
+	MIME string `json:"mime"`
+	Data []byte `json:"data"` // base64 in JSON
+}
+
+// toolCall runs a tool. Like the lifecycle actions it finishes even if the
+// browser goes away (a half-run kd_attach or vm_create would leave state
+// behind); the activity feed shows it either way, under session web-ui.
+func (u *ui) toolCall(w http.ResponseWriter, r *http.Request) {
+	if u.cfg.Tools == nil {
+		http.Error(w, "tools are not available in this server", http.StatusNotFound)
+		return
+	}
+	args, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<20))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+		return
+	}
+	if len(bytes.TrimSpace(args)) > 0 && !json.Valid(args) {
+		http.Error(w, "arguments are not valid JSON", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Hour)
+	defer cancel()
+	res, err := u.cfg.Tools.Call(ctx, r.PathValue("name"), args)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	out := toolResult{IsError: res.IsError, Structured: res.StructuredContent}
+	var text []string
+	for _, c := range res.Content {
+		switch c := c.(type) {
+		case *mcp.TextContent:
+			text = append(text, c.Text)
+		case *mcp.ImageContent:
+			out.Images = append(out.Images, toolImage{MIME: c.MIMEType, Data: c.Data})
+		}
+	}
+	out.Text = strings.Join(text, "\n")
+	writeJSON(w, out)
 }

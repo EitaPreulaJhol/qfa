@@ -180,7 +180,7 @@ func main() {
 			uiHosts = append(uiHosts, h)
 		}
 	}
-	mux.Handle("/ui/", webui.Handler(webui.Config{Manager: mgr, Builder: bld, Activity: act, Docker: dc, GC: col, GCAge: gcAge, System: func() any { return srv.SystemStatus() },
+	mux.Handle("/ui/", webui.Handler(webui.Config{Manager: mgr, Builder: bld, Activity: act, Docker: dc, GC: col, GCAge: gcAge, System: func() any { return srv.SystemStatus() }, Tools: srv.UI(),
 		Root: *root, NoVNC: novnc, Token: os.Getenv("QFA_TOKEN"), Hosts: uiHosts, Log: log}))
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/ui/", http.StatusSeeOther) })
 	mux.HandleFunc("/healthz", healthz(dc, *root, *qemuImage, lim.MinFreeGiB))

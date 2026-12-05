@@ -3,58 +3,10 @@
 // grids. Plain modules, no build step. Server data reaches the DOM through
 // textContent only, never as HTML.
 
-const $ = (sel, root = document) => root.querySelector(sel);
-const el = (tag, props = {}, ...kids) => {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(props)) {
-    if (v == null || v === false) continue;
-    if (k === 'class') e.className = v;
-    else if (k === 'text') e.textContent = v;
-    else if (k.startsWith('data-') || k.startsWith('aria-') || k === 'role' || k === 'for' || k === 'list' || k === 'spellcheck') e.setAttribute(k, v === true ? '' : v);
-    else e[k] = v;
-  }
-  e.append(...kids.flat().filter((k) => k != null && k !== false));
-  return e;
-};
-const icon = (name) => el('img', { src: `icons/${name}.svg`, alt: '', width: 16, height: 16 });
-
-const fmtBytes = (n) => {
-  if (!n) return '0';
-  const u = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-  const i = Math.min(Math.floor(Math.log2(n) / 10), u.length - 1);
-  return `${(n / 2 ** (10 * i)).toFixed(i ? 1 : 0)} ${u[i]}`;
-};
-const fmtDur = (ms) => (ms < 1000 ? `${ms} ms` : ms < 60000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.floor(ms / 60000)} min ${Math.round((ms % 60000) / 1000)} s`);
-const fmtTime = (t) => new Date(t).toLocaleTimeString([], { hour12: false });
-const fmtDateTime = (t) => new Date(t).toLocaleString([], { hour12: false });
-const pretty = (v) => {
-  if (v == null || v === '') return '';
-  if (typeof v === 'string') {
-    try { return JSON.stringify(JSON.parse(v), null, 2); } catch { return v; }
-  }
-  return JSON.stringify(v, null, 2);
-};
-
-async function api(path, opts = {}) {
-  const r = await fetch(path, {
-    ...opts,
-    headers: opts.body ? { 'Content-Type': 'application/json' } : {},
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-  });
-  if (!r.ok) throw new Error((await r.text()).trim() || r.statusText);
-  return r.headers.get('Content-Type')?.includes('json') ? r.json() : r;
-}
-
-// ------------------------------------------------------------------ status bullets
-
-const TONES = {
-  running: 'green', ok: 'green', succeeded: 'green',
-  stopped: 'gray', starting: 'blue', paused: 'orange', inmigrate: 'orange', prelaunch: 'orange', suspended: 'orange', restarting: 'orange',
-  'guest-panicked': 'red', 'internal-error': 'red', shutdown: 'red', exited: 'red', dead: 'red', failed: 'red', error: 'red', crash: 'red',
-};
-const status = (text, tone = TONES[text] ?? 'gray') => el('span', { class: `hpsm-status hpsm-status--${tone}` },
-  el('span', { class: 'hpsm-status__bullet', 'aria-hidden': 'true' }), el('span', { text }));
-const bullet = (tone) => el('span', { class: `hpsm-status hpsm-status--${tone}` }, el('span', { class: 'hpsm-status__bullet', 'aria-hidden': 'true' }));
+import {
+  $, el, icon, fmtBytes, fmtDur, fmtTime, fmtDateTime, pretty, api, TONES, status, bullet, section, grid, cell, emptyRow, showing, pageHead, message, confirmDialog,
+} from './kit.js';
+import { tabs, toolsPage, vmToolsPanel, debugPanel, snapshotsPanel, updateVMList, openTool } from './tools.js';
 
 // A VM whose container is not running is "stopped", whatever QEMU last said.
 const vmStopped = (v) => Boolean(v.container_state) && !['running', 'restarting'].includes(v.container_state);
@@ -137,62 +89,6 @@ async function vmActions(vms, action) {
   refresh();
 }
 
-// ------------------------------------------------------------------ building blocks
-
-// A collapsible HPSM section: a +/- header button and a body.
-function section(title, { extra, flush, open = true } = {}) {
-  const body = el('div', { class: `hpsm-section__body${flush ? ' hpsm-section__body--flush' : ''}`, hidden: !open });
-  const toggle = el('span', { class: 'hpsm-section__toggle', 'aria-hidden': 'true', text: open ? '−' : '+' });
-  const titleSpan = el('span', { text: title });
-  const extraSpan = el('span', { class: 'hpsm-section__extra' });
-  if (extra) extraSpan.append(extra);
-  const head = el('button', { type: 'button', class: 'hpsm-section__head', 'aria-expanded': String(open) }, toggle, titleSpan, extraSpan);
-  head.addEventListener('click', () => {
-    const now = body.hidden;
-    body.hidden = !now;
-    head.setAttribute('aria-expanded', String(now));
-    toggle.textContent = now ? '−' : '+';
-  });
-  return { root: el('section', { class: 'hpsm-section' }, head, body), body, title: titleSpan, extra: extraSpan };
-}
-
-// A record grid: semantic table in a keyboard-scrollable, named region.
-let gridSeq = 0;
-function grid(caption, columns, { tall } = {}) {
-  const id = `grid-${++gridSeq}`;
-  const tbody = el('tbody');
-  const table = el('table', { class: 'hpsm-grid' },
-    el('caption', { id, text: caption }),
-    el('thead', {}, el('tr', {}, columns.map((c) => el('th', { scope: 'col', class: c.cls, text: c.label })))),
-    tbody);
-  const wrap = el('div', { class: `dl-grid${tall ? ' dl-grid--tall' : ''}`, role: 'region', tabIndex: 0, 'aria-labelledby': id }, table);
-  const foot = el('div', { class: 'dl-table-foot' });
-  return { wrap, foot, tbody, columns };
-}
-const cell = (label, content, cls) => el('td', { 'data-label': label, class: cls }, content);
-const emptyRow = (g, text) => el('tr', { class: 'hpsm-grid__empty' }, el('td', { colSpan: g.columns.length, text }));
-const showing = (n, total = n) => (n ? `Showing records 1 to ${n} of ${total}` : 'No records');
-
-function pageHead(title, subtitle) {
-  const h = el('h1', { class: 'dl-page-header', text: title });
-  const s = el('p', { class: 'dl-page-subtitle', text: subtitle });
-  return { root: el('div', { class: 'dl-page-head' }, el('div', { class: 'dl-page-head__title' }, h, s)), h, s };
-}
-
-// ------------------------------------------------------------------ messages
-
-function message(kind, text) {
-  const bar = $('#msgbar');
-  const glyph = { error: '×', warning: '!', info: 'i' }[kind] ?? 'i';
-  const close = el('button', { type: 'button', class: 'hpsm-msg__close', 'aria-label': 'Dismiss', text: '×' });
-  const m = el('div', { class: `hpsm-msg hpsm-msg--${kind}`, role: kind === 'error' ? 'alert' : 'status' },
-    el('span', { class: 'hpsm-msg__icon', 'aria-hidden': 'true', text: glyph }),
-    el('span', { class: 'hpsm-msg__text', text }), close);
-  close.addEventListener('click', () => m.remove());
-  bar.prepend(m);
-  while (bar.children.length > 4) bar.lastElementChild.remove();
-}
-
 // ------------------------------------------------------------------ state
 
 const state = {
@@ -209,7 +105,7 @@ const keyFromHash = () => {
   const h = location.hash.slice(1);
   const vm = new URLSearchParams(h).get('vm');
   if (vm) return `vm:${vm}`;
-  return ['activity', 'builds', 'home'].includes(h) ? h : 'home';
+  return ['activity', 'builds', 'tools', 'home'].includes(h) ? h : 'home';
 };
 const hashFor = (key) => (key.startsWith('vm:') ? `#vm=${encodeURIComponent(key.slice(3))}` : `#${key}`);
 const vmByID = (id) => state.overview?.vms.find((v) => v.id === id);
@@ -217,6 +113,7 @@ const titleFor = (key) => {
   if (key === 'home') return 'Overview';
   if (key === 'activity') return 'Agent activity';
   if (key === 'builds') return 'Builds';
+  if (key === 'tools') return 'Tools';
   const v = vmByID(key.slice(3));
   return v ? `VM ${v.name || v.id}` : `VM ${key.slice(3)}`;
 };
@@ -258,6 +155,7 @@ function renderTree() {
       vms.map((v) => treeLink(`vm:${v.id}`, v.name || v.id, { tone: TONES[vmState(v)] ?? 'gray' })),
       'None. An agent creates them with vm_create.'),
     treeLink('activity', 'Agent activity', { img: 'history' }),
+    treeLink('tools', 'Tools', { img: 'tools' }),
     treeFolder('builds', 'Builds', [
       treeLink('builds', 'All builds', { img: 'bricks', count: builds.length }),
       ...builds.slice(0, 8).map((b) => {
@@ -298,6 +196,7 @@ function renderTop() {
   const h = o.host;
   const memUsed = h.mem_total - h.mem_available;
   $('#host-summary').textContent = `CPU ${h.load1.toFixed(2)}/${h.cpus} · Memory ${fmtBytes(memUsed)} of ${fmtBytes(h.mem_total)} · Disk ${fmtBytes(h.disk_free)} free`;
+  updateVMList(o.vms);
   $('#goto-vms').replaceChildren(...o.vms.map((v) => el('option', { value: v.name || v.id, label: `${v.id} · ${v.image}` })));
 }
 
@@ -305,6 +204,14 @@ function renderTop() {
 
 function route() {
   let key = keyFromHash();
+  // A VM created a moment ago (from the Tools page, by an agent) may not be
+  // in the last overview yet: fetch a fresh one before giving up on it.
+  if (key.startsWith('vm:') && state.overview && !vmByID(key.slice(3)) && state.recheck !== key) {
+    state.recheck = key;
+    refresh().then(route);
+    return;
+  }
+  state.recheck = null;
   if (key.startsWith('vm:') && state.overview && !vmByID(key.slice(3))) {
     message('warning', `VM ${key.slice(3)} does not exist (any more).`);
     closeTabSilently(key);
@@ -323,6 +230,7 @@ function route() {
     state.page = key === 'home' ? overviewPage(box)
       : key === 'activity' ? activityPage(box)
         : key === 'builds' ? buildsPage(box)
+          : key === 'tools' ? toolsPage(box)
           : vmPage(box, key.slice(3));
     $('#sidebar').classList.remove('is-open');
     $('#backdrop').classList.remove('is-open');
@@ -369,16 +277,14 @@ async function refresh() {
 }
 
 function overviewPage(box) {
-  const head = pageHead('Overview', 'Host usage, the virtual machines and the latest builds. Updated every 3 seconds.');
+  const head = pageHead('Overview', 'The virtual machines, host usage and limits, leftovers to prune and the latest builds. Updated every 3 seconds.');
 
-  const host = section('Host');
   const usage = el('div', { class: 'dl-usage' });
   const gcBtn = el('button', { type: 'button', class: 'dl-btn dl-btn--small' }, icon('trash'), 'Clean up old builds…');
   const gcNote = el('span', { class: 'muted' });
   gcBtn.addEventListener('click', () => cleanup(gcBtn));
-  host.body.append(usage, el('div', { class: 'dl-host-actions' }, gcBtn, gcNote));
+  const hostBody = [usage, el('div', { class: 'dl-host-actions' }, gcBtn, gcNote)];
 
-  const vms = section('Virtual machines', { flush: true });
   const vg = grid('Virtual machines', [
     { label: 'Select', cls: 'hpsm-grid-check' }, { label: 'Name' }, { label: 'ID' }, { label: 'Image' }, { label: 'Status' }, { label: 'vCPU', cls: 'num' },
     { label: 'RAM' }, { label: 'CPU', cls: 'num' }, { label: 'Memory', cls: 'num' }, { label: 'Flags' }]);
@@ -416,17 +322,18 @@ function overviewPage(box) {
     for (const v of state.overview?.vms ?? []) if (all.checked) selected.add(v.id); else selected.delete(v.id);
     update(state.overview);
   });
-  vms.body.append(bulk, vg.wrap, vg.foot);
+  const newVM = el('button', { type: 'button', class: 'dl-btn dl-btn--small' }, icon('computer'), 'New VM…');
+  newVM.addEventListener('click', () => openTool('vm_create'));
+  const vmBar = el('div', { class: 'dl-panelbar' }, newVM,
+    el('span', { class: 'dl-note', text: 'Select VMs for bulk actions; open one for its display, console, debuggers, snapshots and tools.' }));
 
   // Leftovers: VM containers and disks that no VM owns, to prune by hand.
-  const left = section('Leftovers', { flush: true });
   const lg = grid('Leftovers', [{ label: 'Kind' }, { label: 'ID' }, { label: 'Name' }, { label: 'Image' }, { label: 'State or size' },
     { label: 'Created' }, { label: 'Note' }, { label: 'Action' }]);
-  left.body.append(lg.wrap, lg.foot);
   const loadLeftovers = async () => {
     let list;
     try { list = await api('/ui/api/leftovers'); } catch (e) { lg.foot.replaceChildren(el('span', { text: `Cannot list leftovers: ${e.message}` })); return; }
-    left.title.textContent = `Leftovers (${list.length})`;
+    tb.setLabel('leftovers', `Leftovers (${list.length})`);
     lg.tbody.replaceChildren(...(list.length ? list.map((l) => {
       const what = l.kind === 'container' ? `container ${l.container || l.id} (${l.state})` : `the directory of VM ${l.name ? `${l.name} (${l.id})` : l.id}, ${fmtBytes(l.bytes)}`;
       const rm = el('button', { type: 'button', class: 'dl-btn dl-btn--small dl-btn--danger' }, icon('trash'), 'Remove');
@@ -460,11 +367,15 @@ function overviewPage(box) {
   loadLeftovers();
   const leftTimer = setInterval(() => { if (!document.hidden) loadLeftovers(); }, 15000);
 
-  const builds = section('Latest builds', { flush: true });
   const bg = buildGrid();
-  builds.body.append(bg.wrap, bg.foot);
 
-  box.append(head.root, host.root, vms.root, left.root, builds.root);
+  const tb = tabs('home', [
+    { id: 'vms', label: 'Virtual machines', content: [vmBar, bulk, vg.wrap, vg.foot] },
+    { id: 'host', label: 'Host and limits', pad: true, content: hostBody },
+    { id: 'leftovers', label: 'Leftovers', content: [lg.wrap, lg.foot] },
+    { id: 'builds', label: 'Latest builds', content: [bg.wrap, bg.foot] },
+  ]);
+  box.append(head.root, tb.root);
 
   const update = (o) => {
     if (!o) return;
@@ -492,7 +403,7 @@ function overviewPage(box) {
       sys?.default_ttl ? `New VMs expire after ${sys.default_ttl} (then ${sys.ttl_grace || 'no'} grace before deletion) unless pinned.` : '',
     ].filter(Boolean).join(' ');
 
-    vms.title.textContent = `Virtual machines (${o.vms.length})`;
+    tb.setLabel('vms', `Virtual machines (${o.vms.length})`);
     for (const id of [...selected]) if (!o.vms.some((v) => v.id === id)) selected.delete(id);
     vg.tbody.replaceChildren(...(o.vms.length ? o.vms.map((v) => {
       const s = v.stats;
@@ -785,15 +696,20 @@ function vmPage(box, id) {
   const form = el('form', { class: 'dl-serial-input' }, input, sendBtn, ctrlc);
   ser.body.append(pre, form);
 
-  const evs = section('Events', { flush: true });
   const eg = grid('Events', [{ label: 'Time' }, { label: 'Type' }, { label: 'Source' }, { label: 'Detail' }], { tall: true });
-  evs.body.append(eg.wrap, eg.foot);
-
-  const act = section('Agent activity on this VM', { flush: true });
   const ag = callGrid('Tool calls on this VM', false);
-  act.body.append(ag.wrap, ag.foot);
+  const dbg = debugPanel(id, vmByID);
+  const snaps = snapshotsPanel(id);
 
-  box.append(head.root, toolbar, summary, notice, disp.root, el('div', { class: 'dl-columns' }, ser.root, evs.root), act.root);
+  const tb = tabs('vm', [
+    { id: 'console', label: 'Display and console', content: [disp.root, ser.root] },
+    { id: 'events', label: 'Events', content: [eg.wrap, eg.foot] },
+    { id: 'activity', label: 'Agent activity', content: [ag.wrap, ag.foot] },
+    { id: 'debug', label: 'Debug', pad: true, content: dbg.root },
+    { id: 'snapshots', label: 'Snapshots', content: snaps.root, onShow: snaps.load },
+    { id: 'tools', label: 'Tools', pad: true, render: (p) => p.append(vmToolsPanel(id)) },
+  ]);
+  box.append(head.root, toolbar, summary, notice, tb.root);
 
   const update = (o) => {
     const v = o ? o.vms.find((x) => x.id === id) : v0;
@@ -804,6 +720,7 @@ function vmPage(box, id) {
     const st = vmState(v);
     setButtons(v);
     setLive(v);
+    dbg.update();
     pin.setAttribute('aria-pressed', String(Boolean(v.pinned)));
     extend.hidden = v.pinned || !v.expires_at;
     info.textContent = o ? `Updated ${fmtTime(o.time)}` : '';
@@ -942,6 +859,7 @@ function vmPage(box, id) {
     }
     while (eg.tbody.children.length > 300) eg.tbody.lastElementChild.remove();
     eg.foot.replaceChildren(el('span', { text: showing(Math.min(nEvents, 300), nEvents) }));
+    tb.setLabel('events', `Events (${nEvents})`);
   });
   cleanups.push(() => ees.close());
 
@@ -1029,21 +947,6 @@ function openDisplay(v, { screen, dstate, dmsg, viewOnly, cad }) {
   cad.addEventListener('click', () => rfb?.sendCtrlAltDel(), { signal: listeners.signal });
   connect();
   return () => { stopped = true; listeners.abort(); rfb?.disconnect(); };
-}
-
-// A destructive confirmation: Cancel has the focus; Esc closes without a
-// choice (returnValue '').
-function confirmDialog(title, text, ok) {
-  const d = $('#confirm');
-  $('#confirm-title').textContent = title;
-  $('#confirm-text').textContent = text;
-  $('#confirm-ok').textContent = ok;
-  d.returnValue = '';
-  d.showModal();
-  return new Promise((resolve) => d.addEventListener('close', () => {
-    resolve(d.returnValue === 'ok');
-    d.returnValue = '';
-  }, { once: true }));
 }
 
 // ------------------------------------------------------------------ live calls

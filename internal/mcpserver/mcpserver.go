@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -131,6 +132,8 @@ type Server struct {
 	// GC, if set, serves the gc tool; GCAge is its default older_than.
 	GC    *gc.Collector
 	GCAge time.Duration
+	// uiSession is the web UI's in-process session (UITools).
+	uiSession atomic.Pointer[mcp.ServerSession]
 }
 
 // New builds the MCP server with all tools registered.
@@ -165,6 +168,9 @@ func addTool[In, Out any](s *Server, t *mcp.Tool, h mcp.ToolHandlerFor[In, Out])
 		session := ""
 		if req != nil && req.Session != nil {
 			session = req.Session.ID()
+			if req.Session == s.uiSession.Load() {
+				session = UISession
+			}
 		}
 		var callID int64
 		if s.Activity != nil {
