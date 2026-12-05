@@ -91,8 +91,12 @@ type Meta struct {
 	NoHyperV      bool   `json:"no_hyperv,omitempty"`
 	HvSyndbg      bool   `json:"hv_syndbg,omitempty"`
 	VBS           bool   `json:"vbs,omitempty"`
-	Profile       string `json:"profile,omitempty"`
-	ForkOf        string `json:"fork_of,omitempty"`
+	// Stealth: the VM hides that it is one (stealth.go); CPU: the CPU
+	// profile it presents ("" = the host's CPU).
+	Stealth bool   `json:"stealth,omitempty"`
+	CPU     string `json:"cpu,omitempty"`
+	Profile string `json:"profile,omitempty"`
+	ForkOf  string `json:"fork_of,omitempty"`
 	// MACOf is the VM id the NIC MACs derive from: a clone keeps its
 	// source's, since QEMU refuses to load device state whose PCI config
 	// (e1000e's serial number comes from the MAC) differs.
@@ -250,6 +254,12 @@ type CreateOptions struct {
 	// can run its own hypervisor: Virtualization-Based Security, the Secure
 	// Kernel (VTL1), HVCI, Credential Guard. Slower guest.
 	VBS bool
+	// Stealth hides the signs of virtualization (stealth.go); implies
+	// NoHyperV for Windows.
+	Stealth bool
+	// CPU is a CPU profile (CPUProfiles) the VM presents instead of the
+	// host's CPU.
+	CPU string
 	// Profile records the profile the VM was made from.
 	Profile string
 	// Record runs the VM in deterministic record mode (TCG + icount; Linux
@@ -329,8 +339,18 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	if o.VBS && img.OS != "windows" {
 		return nil, errors.New("vbs needs a Windows image")
 	}
+	if o.Stealth {
+		if o.HvSyndbg {
+			return nil, errors.New("stealth hides the hypervisor: it cannot have hv_syndbg")
+		}
+		o.NoHyperV = img.OS == "windows"
+	}
 	if o.HvSyndbg && (img.OS != "windows" || o.NoHyperV) {
 		return nil, fmt.Errorf("hv_syndbg needs a Windows image and the Hyper-V enlightenments (not no_hyperv)")
+	}
+	cpu, err := cpuProfile(o.CPU)
+	if err != nil {
+		return nil, err
 	}
 	rrMode := ""
 	switch {
@@ -347,7 +367,11 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		if o.Network != "none" {
 			return nil, errors.New("record/replay VMs have no network")
 		}
+		if o.Stealth || cpu != nil {
+			return nil, errors.New("record/replay VMs run on TCG: no stealth or cpu profile")
+		}
 	}
+	askedGiB := o.DiskGiB
 	baseGiB := int((img.VirtualSize + (1<<30 - 1)) >> 30)
 	if o.DiskGiB < baseGiB {
 		o.DiskGiB = baseGiB
@@ -359,6 +383,18 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	}
 
 	id := newID()
+	macOf := ""
+	if o.fork != nil {
+		macOf = o.fork.macOf
+	}
+	var ident identity
+	if o.Stealth {
+		ident = newIdentity(firstNonEmpty(macOf, id), cpu, int((img.VirtualSize+999_999_999)/1_000_000_000))
+		if askedGiB == 0 && o.fork == nil {
+			// The disk has the capacity its model claims (sparse: free).
+			o.DiskGiB = max(ident.diskGiB(), baseGiB)
+		}
+	}
 	release, err := m.admit(id, o.RAM, o.CPUs, true)
 	if err != nil {
 		return nil, err
@@ -464,12 +500,8 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		}
 		env["ARGUMENTS"] += " -readconfig " + runInGuest + "/kernel.cfg"
 	}
-	macOf := ""
-	if o.fork != nil {
-		macOf = o.fork.macOf
-	}
 	if img.OS == "windows" {
-		windowsEnv(env, firstNonEmpty(macOf, id), !o.NoHyperV, o.HvSyndbg, o.VBS)
+		windowsEnv(env, kdnetMACFor(firstNonEmpty(macOf, id), o.Stealth), !o.NoHyperV, o.HvSyndbg, o.VBS)
 		if o.VBS {
 			// qemux hides VT-x from Windows guests by default.
 			env["VMX"] = "Y"
@@ -488,6 +520,37 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	}
 	for k, v := range img.Env {
 		env[k] = v
+	}
+	// CPU profile and stealth: their strings (brand, SMBIOS, models) have
+	// spaces, so they go in a config file QEMU reads.
+	var machineCfg string
+	if cpu != nil {
+		cpuEnv(env, cpu, o.VBS)
+		machineCfg += cpuConfig(cpu)
+	}
+	if o.Stealth {
+		stealthEnv(env, ident)
+		machineCfg += stealthConfig(ident)
+		// pvpanic (ACPI QEMU0001), vmcoreinfo (fw_cfg, whose ACPI node
+		// stealth drops) and the virtio-scsi dump controller are QEMU's own.
+		for _, dev := range []string{" -device pvpanic -action panic=pause", " -device vmcoreinfo", " -device virtio-scsi-pci,id=qfascsi"} {
+			env["ARGUMENTS"] = strings.ReplaceAll(env["ARGUMENTS"], dev, "")
+		}
+	}
+	if machineCfg != "" {
+		if err := os.WriteFile(filepath.Join(dir, "run", "machine.cfg"), []byte(machineCfg), 0o644); err != nil {
+			cleanup()
+			return nil, err
+		}
+		env["ARGUMENTS"] += " -readconfig " + runInGuest + "/machine.cfg"
+	}
+	if o.Stealth {
+		args := strings.Join(stealthArgs(ident), "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(dir, "run", "qemu.args"), []byte(args), 0o644); err != nil {
+			cleanup()
+			return nil, err
+		}
+		env["QFA_ARGS_FILE"] = runInGuest + "/qemu.args"
 	}
 	var envList []string
 	for k, v := range env {
@@ -550,7 +613,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		Meta: Meta{
 			ID: id, Name: o.Name, Image: img.Name, OS: img.OS, ContainerID: cid, ContainerName: cname,
 			RAM: o.RAM, CPUs: o.CPUs, Network: o.Network, DiskGiB: o.DiskGiB, CreatedAt: time.Now().UTC(),
-			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg, VBS: o.VBS, Profile: o.Profile, QemuBuild: o.QemuBuild, HotplugPorts: max(o.HotplugPorts, 0),
+			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg, VBS: o.VBS, Stealth: o.Stealth, CPU: o.CPU, Profile: o.Profile, QemuBuild: o.QemuBuild, HotplugPorts: max(o.HotplugPorts, 0),
 			RR: rrMode, ReplayOf: replayOf(o), Pinned: o.Pinned,
 		},
 		dir: dir,
@@ -971,7 +1034,7 @@ func hvSerialOpts(vbs bool) string {
 //   - vmcoreinfo, through which the guest's fwcfg driver hands QEMU the
 //     crash dump header for dump-guest-memory -w (kd_dump);
 //   - an empty virtio-scsi controller (qfascsi) for hot-plugged dump disks.
-func windowsEnv(env map[string]string, id string, hyperV, syndbg, vbs bool) {
+func windowsEnv(env map[string]string, kdMAC string, hyperV, syndbg, vbs bool) {
 	env["HV"] = "N"
 	env["BOOT_MODE"] = "windows"
 	if hyperV {
@@ -997,7 +1060,16 @@ func windowsEnv(env map[string]string, id string, hyperV, syndbg, vbs bool) {
 		" -device vmcoreinfo" +
 		" -device virtio-scsi-pci,id=qfascsi" +
 		" -netdev stream,id=qfakdn,server=on,addr.type=unix,addr.path=" + runInGuest + "/kdnet.sock" +
-		" -device e1000e,netdev=qfakdn,mac=" + kdnetMAC(id)
+		" -device e1000e,netdev=qfakdn,mac=" + kdMAC
+}
+
+// kdnetMACFor is the MAC of a VM's KDNET NIC: QEMU's OUI, or a stealth
+// VM's vendor one.
+func kdnetMACFor(id string, stealth bool) string {
+	if stealth {
+		return stealthKDNetMAC(id)
+	}
+	return kdnetMAC(id)
 }
 
 // kdnetMAC derives the MAC of the KDNET NIC from the VM id, so the two ends

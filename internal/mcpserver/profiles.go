@@ -138,7 +138,7 @@ func (s *Server) createProfile(ctx context.Context, in createIn) (createOut, err
 	}
 	vm, err := s.mgr.Create(ctx, vmm.CreateOptions{TTL: ttl, Pinned: in.Pinned, Image: in.Image, Name: in.Name, RAM: in.RAM,
 		CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append,
-		NoHyperV: in.NoHyperV, VBS: in.VBS, QemuBuild: in.QemuBuild, HotplugPorts: in.HotplugPorts, Profile: p.Name})
+		NoHyperV: in.NoHyperV, VBS: in.VBS, Stealth: in.Stealth, CPU: in.CPU, QemuBuild: in.QemuBuild, HotplugPorts: in.HotplugPorts, Profile: p.Name})
 	if err != nil {
 		wg.Wait()
 		return fail(err)

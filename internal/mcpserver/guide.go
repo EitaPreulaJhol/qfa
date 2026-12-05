@@ -66,6 +66,14 @@ Without a matching profile, use vm_create with explicit fields and follow the sa
   holds the guest at a VTL1 breakpoint saves that stop; snapshot_restore brings it back paused
   there (dbg_attach, change the input, dbg_continue): replay one secure call many times.
 
+## Malware and anti-VM checks
+- vm_create stealth=true: no hypervisor CPUID, a real OEM machine in SMBIOS and ACPI, SATA
+  disk, Intel NICs, no QEMU USB/PCI ids; cpu=<vm_cpu_profiles name> presents a real CPU of
+  the host's vendor and generation or older. What stays: the virtio-serial channel the guest
+  tools use, the VGA id, VM-exit timing, and what the image installed (virtio drivers, guest
+  agent): remove those inside the guest for samples that look for them. No guest_panicked
+  event; use events_wait types=[crash] via kd or the serial console instead.
+
 ## Further reading (VBS, Secure Kernel)
 - A. Ionescu, "Battle of the SKM and IUM" (Black Hat 2015): VSM, SKM and IUM design.
 - S. Amar, "VBS and VSM Internals" (BlueHat IL 2018); S. Amar & D. King, "Breaking VSM by

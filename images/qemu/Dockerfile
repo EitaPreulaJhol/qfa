@@ -26,3 +26,17 @@ RUN SRC=/usr/share/qfa/qemu.tar.xz PATCHES=/usr/share/qfa/patches OUT=/out OBJ=/
 FROM qemux/qemu:latest
 COPY --from=compile /out/qemu-system-x86_64 /usr/bin/qemu-system-x86_64
 COPY --from=compile /out/version /out/patches /usr/share/qfa-qemu/
+# qemux's scripts, adjusted (each change opt-in, checked so a qemux update
+# that moves the code fails the build instead of dropping it):
+#  - QFA_ARGS_FILE: arguments (one per line) appended to QEMU's command
+#    line; qemux splits ARGUMENTS on spaces, and SMBIOS strings have them.
+#  - BALLOON=N: no virtio-balloon (qemux always adds one to Linux guests).
+#  - SMBIOS_HOST_SERIAL=N: do not copy the host's product serial into the
+#    guest's SMBIOS (qemux does, for a stable identity).
+RUN set -e; \
+    sed -i 's|^info "Booting image\${BOOT_DESC} using QEMU v\$version..." && echo$|&\nif [ -n "${QFA_ARGS_FILE:-}" ] \&\& [ -f "$QFA_ARGS_FILE" ]; then mapfile -t qfaArgs < "$QFA_ARGS_FILE"; cmd+=("${qfaArgs[@]}"); fi|' /run/entry.sh; \
+    grep -q 'QFA_ARGS_FILE' /run/entry.sh; \
+    sed -i 's|^  if \[\[ "\${BOOT_MODE,,}" != "windows"\* \]\] \|\| enabled "\${BALLOONING:-}"; then$|  if ! disabled "${BALLOON:-}" \&\& { [[ "${BOOT_MODE,,}" != "windows"* ]] \|\| enabled "${BALLOONING:-}"; }; then|' /run/config.sh; \
+    grep -q 'disabled "${BALLOON:-}"' /run/config.sh; \
+    sed -i 's|^detectSmbiosSerial$|disabled "${SMBIOS_HOST_SERIAL:-}" \&\& SM_BIOS="" \|\| detectSmbiosSerial|' /run/boot.sh; \
+    grep -q 'SMBIOS_HOST_SERIAL' /run/boot.sh

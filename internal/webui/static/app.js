@@ -15,7 +15,7 @@ const vmStopped = (v) => Boolean(v.container_state) && !['running', 'restarting'
 const vmStarting = (v) => !vmStopped(v) && !v.qemu_state;
 const vmState = (v) => (vmStopped(v) ? 'stopped' : vmStarting(v) ? 'starting' : v.qemu_state || v.container_state || 'unknown');
 const vmExpired = (v) => !v.pinned && v.expires_at && new Date(v.expires_at) <= new Date();
-const vmFlags = (v) => [v.profile, v.rr, v.fork_of && 'fork', v.vbs && 'vbs', v.debugging && 'gdb', v.kd && 'kd', v.pinned && 'pinned', vmExpired(v) && 'expired']
+const vmFlags = (v) => [v.profile, v.rr, v.fork_of && 'fork', v.vbs && 'vbs', v.stealth && 'stealth', v.cpu, v.debugging && 'gdb', v.kd && 'kd', v.pinned && 'pinned', vmExpired(v) && 'expired']
   .filter(Boolean).map((f) => el('span', { class: 'dl-flag', text: f }));
 // "in 3 h", "5 min ago"
 const RTF = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });

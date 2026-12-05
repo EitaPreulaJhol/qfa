@@ -1,0 +1,321 @@
+qfa: properties to hide what only virtual machines have (vm_create stealth=true)
+
+- x86 machines, x-stealth=on: no WAET table (Windows' "emulated platform"
+  hint), no fw_cfg device (_HID QEMU0002) in the DSDT, table headers
+  created by "AMI " (not "BXPC"), no FADT hypervisor vendor and numeric
+  _UIDs for the GPE0, CPU and PCI hotplug resource devices (QEMU names
+  them in strings). Off by default.
+- PCI devices, x-id-vendor/x-id-device/x-id-subsys-vendor/x-id-subsys:
+  config space ids replacing the model's (e.g. pcie-root-port, Red Hat
+  1b36:000c, as an Intel root port). 0, the default, keeps the model's.
+  A bridge's subsystem goes in its SSVID capability.
+- USB devices, x-manufacturer/x-product/x-id-vendor/x-id-product: device
+  descriptor values replacing the model's ("QEMU USB Tablet", 0627:0001).
+  A device renamed with x-product has no serial number unless given one
+  (QEMU's is "<number>-<controller path>-<port>").
+
+diff -ruN a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+--- a/hw/i386/acpi-build.c	2026-12-05 13:31:50.572299003 -0300
+diff -ruN a/hw/acpi/aml-build.c b/hw/acpi/aml-build.c
+--- a/hw/acpi/aml-build.c	2026-12-05 13:39:05.155669622 -0300
++++ b/hw/acpi/aml-build.c	2026-12-05 13:39:05.177733401 -0300
+@@ -1758,10 +1758,17 @@
+     /* OEM Table ID */
+     build_append_padded_str(array, desc->oem_table_id, 8, '\0');
+     build_append_int_noprefix(array, 1, 4); /* OEM Revision */
+-    g_array_append_vals(array, ACPI_BUILD_APPNAME8, 4); /* Creator ID */
+-    build_append_int_noprefix(array, 1, 4); /* Creator Revision */
++    if (acpi_stealth) {
++        g_array_append_vals(array, "AMI ", 4); /* Creator ID */
++        build_append_int_noprefix(array, 0x10013, 4); /* Creator Revision */
++    } else {
++        g_array_append_vals(array, ACPI_BUILD_APPNAME8, 4); /* Creator ID */
++        build_append_int_noprefix(array, 1, 4); /* Creator Revision */
++    }
+ }
+ 
++bool acpi_stealth;
++
+ void acpi_table_end(BIOSLinker *linker, AcpiTable *desc)
+ {
+     /*
+@@ -2585,7 +2592,7 @@
+     }
+ 
+     /* Hypervisor Vendor Identity */
+-    build_append_padded_str(tbl, "QEMU", 8, '\0');
++    build_append_padded_str(tbl, acpi_stealth ? "" : "QEMU", 8, '\0');
+ 
+     /* TODO: extra fields need to be added to support revisions above rev6 */
+     assert(f->rev == 6);
+diff -ruN a/hw/acpi/cpu.c b/hw/acpi/cpu.c
+--- a/hw/acpi/cpu.c	2026-12-05 13:56:19.546453590 -0300
++++ b/hw/acpi/cpu.c	2026-12-05 13:56:19.614741845 -0300
+@@ -363,7 +363,7 @@
+         aml_append(cpu_ctrl_dev,
+             aml_name_decl("_HID", aml_eisaid("PNP0A06")));
+         aml_append(cpu_ctrl_dev,
+-            aml_name_decl("_UID", aml_string("CPU Hotplug resources")));
++            aml_name_decl("_UID", acpi_stealth ? aml_int(0x13) : aml_string("CPU Hotplug resources")));
+         aml_append(cpu_ctrl_dev, aml_mutex(CPU_LOCK, 0));
+ 
+         assert((rs == AML_SYSTEM_IO) || (rs == AML_SYSTEM_MEMORY));
+diff -ruN a/hw/acpi/pcihp.c b/hw/acpi/pcihp.c
+--- a/hw/acpi/pcihp.c	2026-12-05 13:56:19.571891191 -0300
++++ b/hw/acpi/pcihp.c	2026-12-05 13:56:19.614497964 -0300
+@@ -690,7 +690,7 @@
+     dev = aml_device("PHPR");
+     aml_append(dev, aml_name_decl("_HID", aml_string("PNP0A06")));
+     aml_append(dev,
+-               aml_name_decl("_UID", aml_string("PCI Hotplug resources")));
++               aml_name_decl("_UID", acpi_stealth ? aml_int(0x12) : aml_string("PCI Hotplug resources")));
+     /* device present, functioning, decoding, not shown in UI */
+     aml_append(dev, aml_name_decl("_STA", aml_int(0xB)));
+     crs = aml_resource_template();
+diff -ruN a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+--- a/hw/i386/acpi-build.c	2026-12-05 13:31:50.572299003 -0300
++++ b/hw/i386/acpi-build.c	2026-12-05 13:56:19.613517770 -0300
+@@ -1135,7 +1135,7 @@
+     /* reserve GPE0 block resources */
+     dev = aml_device("GPE0");
+     aml_append(dev, aml_name_decl("_HID", aml_string("PNP0A06")));
+-    aml_append(dev, aml_name_decl("_UID", aml_string("GPE0 resources")));
++    aml_append(dev, aml_name_decl("_UID", acpi_stealth ? aml_int(0x11) : aml_string("GPE0 resources")));
+     /* device present, functioning, decoding, not shown in UI */
+     aml_append(dev, aml_name_decl("_STA", aml_int(0xB)));
+     crs = aml_resource_template();
+@@ -1188,8 +1188,8 @@
+     aml_append(scope, aml_name_decl("_S5", pkg));
+     aml_append(dsdt, scope);
+ 
+-    /* create fw_cfg node, unconditionally */
+-    {
++    /* create fw_cfg node, unless the machine hides it (x-stealth) */
++    if (!x86ms->stealth) {
+         scope = aml_scope("\\_SB.PCI0");
+         fw_cfg_add_acpi_dsdt(scope, x86ms->fw_cfg);
+         aml_append(dsdt, scope);
+@@ -2168,8 +2168,12 @@
+                        x86ms->oem_id, x86ms->oem_table_id, &pcms->cxl_devices_state);
+     }
+ 
+-    acpi_add_table(table_offsets, tables_blob);
+-    build_waet(tables_blob, tables->linker, x86ms->oem_id, x86ms->oem_table_id);
++    /* WAET tells Windows it runs on an emulated platform */
++    if (!x86ms->stealth) {
++        acpi_add_table(table_offsets, tables_blob);
++        build_waet(tables_blob, tables->linker, x86ms->oem_id,
++                   x86ms->oem_table_id);
++    }
+ 
+     if (pcms->wdat_enabled == true) {
+         g_assert(pm.tco_io_base);
+diff -ruN a/hw/i386/x86.c b/hw/i386/x86.c
+--- a/hw/i386/x86.c	2026-12-05 13:31:50.569599818 -0300
++++ b/hw/i386/x86.c	2026-12-05 13:39:05.177923417 -0300
+@@ -286,6 +286,17 @@
+     strncpy(x86ms->oem_id, value, 6);
+ }
+ 
++static bool x86_machine_get_stealth(Object *obj, Error **errp)
++{
++    return X86_MACHINE(obj)->stealth;
++}
++
++static void x86_machine_set_stealth(Object *obj, bool value, Error **errp)
++{
++    X86_MACHINE(obj)->stealth = value;
++    acpi_stealth = value;
++}
++
+ static char *x86_machine_get_oem_table_id(Object *obj, Error **errp)
+ {
+     X86MachineState *x86ms = X86_MACHINE(obj);
+@@ -434,6 +445,13 @@
+                                           "in ACPI table header."
+                                           "The string may be up to 8 bytes in size");
+ 
++    object_class_property_add_bool(oc, X86_MACHINE_STEALTH,
++                                   x86_machine_get_stealth,
++                                   x86_machine_set_stealth);
++    object_class_property_set_description(oc, X86_MACHINE_STEALTH,
++        "Leave out the ACPI content only virtual machines have: the WAET "
++        "table and the fw_cfg device (QEMU0002) in the DSDT");
++
+     object_class_property_add(oc, X86_MACHINE_BUS_LOCK_RATELIMIT, "uint64_t",
+                                 x86_machine_get_bus_lock_ratelimit,
+                                 x86_machine_set_bus_lock_ratelimit, NULL, NULL);
+diff -ruN a/hw/pci/pci.c b/hw/pci/pci.c
+--- a/hw/pci/pci.c	2026-12-05 13:31:50.577812108 -0300
++++ b/hw/pci/pci.c	2026-12-05 13:48:46.949037917 -0300
+@@ -102,6 +102,10 @@
+     DEFINE_PROP_SIZE32("x-max-bounce-buffer-size", PCIDevice,
+                      max_bounce_buffer_size, DEFAULT_MAX_BOUNCE_BUFFER_SIZE),
+     DEFINE_PROP_STRING("sriov-pf", PCIDevice, sriov_pf),
++    DEFINE_PROP_UINT32("x-id-vendor", PCIDevice, x_vendor_id, 0),
++    DEFINE_PROP_UINT32("x-id-device", PCIDevice, x_device_id, 0),
++    DEFINE_PROP_UINT32("x-id-subsys-vendor", PCIDevice, x_subsys_vendor_id, 0),
++    DEFINE_PROP_UINT32("x-id-subsys", PCIDevice, x_subsys_id, 0),
+     DEFINE_PROP_BIT("x-pcie-ext-tag", PCIDevice, cap_present,
+                     QEMU_PCIE_EXT_TAG_BITNR, true),
+     { .name = "busnr", .info = &prop_pci_busnr },
+@@ -2321,6 +2325,37 @@
+         }
+     }
+ 
++    /* Ids a model's realize set, replaced as asked (x-id-vendor & co.) */
++    if (pci_dev->x_vendor_id) {
++        pci_set_word(pci_dev->config + PCI_VENDOR_ID, pci_dev->x_vendor_id);
++    }
++    if (pci_dev->x_device_id) {
++        pci_set_word(pci_dev->config + PCI_DEVICE_ID, pci_dev->x_device_id);
++    }
++    if (pci_dev->x_subsys_vendor_id || pci_dev->x_subsys_id) {
++        /*
++         * A bridge's subsystem is in its SSVID capability (its header has
++         * no subsystem words: 0x2c is the prefetchable base's upper half).
++         */
++        uint8_t ht = pci_get_byte(pci_dev->config + PCI_HEADER_TYPE) & 0x7f;
++        int base = -1;
++
++        if (ht == PCI_HEADER_TYPE_NORMAL) {
++            base = PCI_SUBSYSTEM_VENDOR_ID;
++        } else {
++            int pos = pci_find_capability(pci_dev, PCI_CAP_ID_SSVID);
++            if (pos) {
++                base = pos + 4;
++            }
++        }
++        if (base >= 0 && pci_dev->x_subsys_vendor_id) {
++            pci_set_word(pci_dev->config + base, pci_dev->x_subsys_vendor_id);
++        }
++        if (base >= 0 && pci_dev->x_subsys_id) {
++            pci_set_word(pci_dev->config + base + 2, pci_dev->x_subsys_id);
++        }
++    }
++
+     if (!pcie_sriov_register_device(pci_dev, errp)) {
+         pci_qdev_unrealize(DEVICE(pci_dev));
+         return;
+diff -ruN a/hw/usb/bus.c b/hw/usb/bus.c
+--- a/hw/usb/bus.c	2026-12-05 13:31:50.583228183 -0300
++++ b/hw/usb/bus.c	2026-12-05 13:39:05.166879627 -0300
+@@ -24,6 +24,10 @@
+     DEFINE_PROP_BIT("msos-desc", USBDevice, flags,
+                     USB_DEV_FLAG_MSOS_DESC_ENABLE, true),
+     DEFINE_PROP_STRING("pcap", USBDevice, pcap_filename),
++    DEFINE_PROP_STRING("x-manufacturer", USBDevice, x_manufacturer),
++    DEFINE_PROP_STRING("x-product", USBDevice, x_product),
++    DEFINE_PROP_UINT32("x-id-vendor", USBDevice, x_vendor_id, 0),
++    DEFINE_PROP_UINT32("x-id-product", USBDevice, x_product_id, 0),
+ };
+ 
+ static void usb_bus_class_init(ObjectClass *klass, const void *data)
+diff -ruN a/hw/usb/desc.c b/hw/usb/desc.c
+--- a/hw/usb/desc.c	2026-12-05 13:31:50.585824399 -0300
++++ b/hw/usb/desc.c	2026-12-05 13:48:46.949270791 -0300
+@@ -513,6 +513,12 @@
+         dev->flags |= (1 << USB_DEV_FLAG_MSOS_DESC_IN_USE);
+         usb_desc_set_string(dev, 0xee, "MSFT100Q");
+     }
++    if (dev->x_manufacturer && desc->id.iManufacturer) {
++        usb_desc_set_string(dev, desc->id.iManufacturer, dev->x_manufacturer);
++    }
++    if (dev->x_product && desc->id.iProduct) {
++        usb_desc_set_string(dev, desc->id.iProduct, dev->x_product);
++    }
+     usb_desc_setdefaults(dev);
+ }
+ 
+@@ -650,10 +656,23 @@
+     }
+ 
+     switch(type) {
+-    case USB_DT_DEVICE:
+-        ret = usb_desc_device(&desc->id, dev->device, msos, buf, buflen);
++    case USB_DT_DEVICE: {
++        USBDescID id = desc->id;
++
++        if (dev->x_vendor_id) {
++            id.idVendor = dev->x_vendor_id;
++        }
++        if (dev->x_product_id) {
++            id.idProduct = dev->x_product_id;
++        }
++        if (dev->x_product && !dev->serial) {
++            /* a renamed device has no serial, as most mice and keyboards */
++            id.iSerialNumber = 0;
++        }
++        ret = usb_desc_device(&id, dev->device, msos, buf, buflen);
+         trace_usb_desc_device(dev->addr, len, ret);
+         break;
++    }
+     case USB_DT_CONFIG:
+         if (index < dev->device->bNumConfigurations) {
+             ret = usb_desc_config(dev->device->confs + index, flags,
+diff -ruN a/include/hw/acpi/aml-build.h b/include/hw/acpi/aml-build.h
+--- a/include/hw/acpi/aml-build.h	2026-12-05 13:39:05.160540117 -0300
++++ b/include/hw/acpi/aml-build.h	2026-12-05 13:39:05.176171527 -0300
+@@ -8,6 +8,12 @@
+ #define ACPI_BUILD_APPNAME6 "BOCHS "
+ #define ACPI_BUILD_APPNAME8 "BXPC    "
+ 
++/*
++ * acpi_stealth (machine property x-stealth): table headers name the
++ * creator as an AMI firmware does, and the FADT no hypervisor vendor.
++ */
++extern bool acpi_stealth;
++
+ #define ACPI_BUILD_TABLE_FILE "etc/acpi/tables"
+ #define ACPI_BUILD_RSDP_FILE "etc/acpi/rsdp"
+ #define ACPI_BUILD_TPMLOG_FILE "etc/tpm/log"
+diff -ruN a/include/hw/i386/x86.h b/include/hw/i386/x86.h
+--- a/include/hw/i386/x86.h	2026-12-05 13:31:50.566919753 -0300
++++ b/include/hw/i386/x86.h	2026-12-05 13:31:50.601970841 -0300
+@@ -79,6 +79,8 @@
+ 
+     char *oem_id;
+     char *oem_table_id;
++    /* x-stealth: leave out ACPI content only virtual machines have */
++    bool stealth;
+     /*
+      * Address space used by IOAPIC device. All IOAPIC interrupts
+      * will be translated to MSI messages in the address space.
+@@ -101,6 +103,7 @@
+ #define X86_MACHINE_PIC              "pic"
+ #define X86_MACHINE_OEM_ID           "x-oem-id"
+ #define X86_MACHINE_OEM_TABLE_ID     "x-oem-table-id"
++#define X86_MACHINE_STEALTH          "x-stealth"
+ #define X86_MACHINE_BUS_LOCK_RATELIMIT  "bus-lock-ratelimit"
+ 
+ #define TYPE_X86_MACHINE   MACHINE_TYPE_NAME("x86")
+diff -ruN a/include/hw/pci/pci_device.h b/include/hw/pci/pci_device.h
+--- a/include/hw/pci/pci_device.h	2026-12-05 13:31:50.575050414 -0300
++++ b/include/hw/pci/pci_device.h	2026-12-05 13:39:05.165414783 -0300
+@@ -156,6 +156,11 @@
+     /* Location of option rom */
+     char *romfile;
+     uint32_t romsize;
++    /* x-id-vendor & co.: config space ids replacing the model's (0: keep) */
++    uint32_t x_vendor_id;
++    uint32_t x_device_id;
++    uint32_t x_subsys_vendor_id;
++    uint32_t x_subsys_id;
+     bool has_rom;
+     MemoryRegion rom;
+     int32_t rom_bar;
+diff -ruN a/include/hw/usb/usb.h b/include/hw/usb/usb.h
+--- a/include/hw/usb/usb.h	2026-12-05 13:31:50.580547328 -0300
++++ b/include/hw/usb/usb.h	2026-12-05 13:31:50.604415994 -0300
+@@ -229,6 +229,11 @@
+     USBPort *port;
+     char *port_path;
+     char *serial;
++    /* x-manufacturer & co.: descriptor values replacing the model's */
++    char *x_manufacturer;
++    char *x_product;
++    uint32_t x_vendor_id;
++    uint32_t x_product_id;
+     void *opaque;
+     uint32_t flags;
+ 

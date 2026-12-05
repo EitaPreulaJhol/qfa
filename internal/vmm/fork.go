@@ -192,7 +192,7 @@ func (m *Manager) Fork(ctx context.Context, id string, o ForkOptions) (*ForkResu
 		}
 		vm, err := m.Create(ctx, CreateOptions{
 			Image: src.Image, Name: name, RAM: src.RAM, CPUs: src.CPUs, Network: src.Network,
-			DiskGiB: src.DiskGiB, Kernel: src.Kernel, NoHyperV: src.NoHyperV, VBS: src.VBS, Profile: src.Profile, QemuBuild: src.QemuBuild, HotplugPorts: portsOf(src.Meta),
+			DiskGiB: src.DiskGiB, Kernel: src.Kernel, NoHyperV: src.NoHyperV, VBS: src.VBS, Stealth: src.Stealth, CPU: src.CPU, Profile: src.Profile, QemuBuild: src.QemuBuild, HotplugPorts: portsOf(src.Meta),
 			kernelCmdline: src.KernelAppend,
 			fork:          &forkSpec{of: src.ID, layers: chain, top: "/storage/" + topName, state: state, macOf: src.macID()},
 		})

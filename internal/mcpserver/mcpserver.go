@@ -291,6 +291,8 @@ type createIn struct {
 	NoHyperV     bool   `json:"no_hyperv,omitempty" jsonschema:"Windows only: disable the Hyper-V enlightenments (slower guest). Required for a KDNET target (kd_configure transport=net), since with them Windows routes KDNET to a hypervisor channel QEMU does not provide"`
 	HvSyndbg     bool   `json:"hv_syndbg,omitempty" jsonschema:"Windows only: add QEMU's Hyper-V synthetic debugger for kd transport syndbg (KDNET while keeping the enlightenments). QEMU cannot snapshot such a VM, so snapshot_create/restore will fail"`
 	VBS          bool   `json:"vbs,omitempty" jsonschema:"Windows only: expose VT-x (nested virtualization) so Windows can run its hypervisor: VBS, the Secure Kernel (VTL1), HVCI. The guest is slower; turn VBS on inside Windows with win_vbs"`
+	Stealth      bool   `json:"stealth,omitempty" jsonschema:"hide that the guest is a VM: no hypervisor CPUID bit or KVM signature, no Hyper-V enlightenments (implies no_hyperv), a real OEM machine's SMBIOS (Dell, HP, Lenovo or a home-built ASUS of the CPU's era: model, BIOS, serials, memory), ACPI without QEMU's tables and ids, a SATA disk of a real model sized as such, Intel NICs with the OEM's MACs, no virtio RNG, pvpanic or QEMU USB ids. Stays: the virtio-serial channel of the guest agent and qfa's helper, the VGA's QEMU PCI id (OVMF drives only QEMU's display devices), timing (VM exits), and whatever the image installed (virtio drivers, the guest agent). The identity is fixed per VM. No guest_panicked event (no pvpanic)"`
+	CPU          string `json:"cpu,omitempty" jsonschema:"CPU profile the guest sees instead of the host's CPU: a real part's brand string, family/model/stepping and instruction set (vm_cpu_profiles lists them, e.g. haswell-i7-4790, broadwell-xeon-e5-2690v4). The host must have every instruction of the profile (same vendor, same or newer generation) or the VM does not start. Default host"`
 	Record       bool   `json:"record,omitempty" jsonschema:"deterministic record mode (forensic): the VM runs under TCG with an instruction counter and QEMU logs every non-deterministic input, so vm_replay can re-run exactly the same execution, with reverse debugging in gdb. Linux images booting a qfa kernel (kernel) only; no network, no snapshots; several times slower than KVM"`
 	QemuBuild    string `json:"qemu_build,omitempty" jsonschema:"build_qemu build id: run the VM on that QEMU instead of qfa's"`
 	HotplugPorts int    `json:"hotplug_ports,omitempty" jsonschema:"spare PCIe root ports for device_add (default 4, max 8; -1: none)"`
@@ -298,6 +300,11 @@ type createIn struct {
 	WaitSecs     int    `json:"wait_timeout_s,omitempty" jsonschema:"timeout for wait_for_serial (default 180)"`
 	TTL          string `json:"ttl,omitempty" jsonschema:"lifetime, e.g. 2h or 3d (default: the server's, see system_status); none: no expiry. An expired VM is stopped, then destroyed after a grace period; vm_ttl extends it"`
 	Pinned       bool   `json:"pinned,omitempty" jsonschema:"never expire (for long-lived VMs a human relies on)"`
+}
+
+type cpuProfilesOut struct {
+	Host     string           `json:"host"`
+	Profiles []vmm.CPUProfile `json:"profiles"`
 }
 
 type createOut struct {
@@ -657,6 +664,10 @@ type qmpOut struct {
 func (s *Server) register() {
 	ro := &mcp.ToolAnnotations{ReadOnlyHint: true}
 
+	addTool(s, &mcp.Tool{Name: "vm_cpu_profiles", Description: "List the CPU profiles vm_create cpu= accepts: real processors (brand, family/model/stepping, cores) presented through QEMU's model of their microarchitecture, i.e. their instruction set. Under KVM only the host's vendor and generation or older can run; host says which.", Annotations: ro},
+		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, cpuProfilesOut, error) {
+			return nil, cpuProfilesOut{Host: vmm.HostCPUBrand(), Profiles: vmm.CPUProfiles()}, nil
+		})
 	addTool(s, &mcp.Tool{Name: "vm_list_images", Description: "List base disk images VMs can be created from.", Annotations: ro},
 		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, imagesOut, error) {
 			imgs, err := s.mgr.Images(ctx)
@@ -687,7 +698,7 @@ func (s *Server) register() {
 			if err != nil {
 				return nil, createOut{}, err
 			}
-			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{TTL: ttl, Pinned: in.Pinned, Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, VBS: in.VBS, Record: in.Record, QemuBuild: in.QemuBuild, HotplugPorts: in.HotplugPorts})
+			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{TTL: ttl, Pinned: in.Pinned, Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, VBS: in.VBS, Stealth: in.Stealth, CPU: in.CPU, Record: in.Record, QemuBuild: in.QemuBuild, HotplugPorts: in.HotplugPorts})
 			if err != nil {
 				return nil, createOut{}, err
 			}

@@ -117,6 +117,58 @@ they cannot be, the VM is not created. A host with a public address on its
 own interface is reachable through that address; put such hosts behind
 their own firewall.
 
+### Looking like real hardware: stealth and CPU profiles
+
+For malware analysis and anything else that checks whether it runs in a VM,
+`vm_create stealth=true` hides what only virtual machines have, and
+`cpu=<profile>` presents a real processor instead of the host's:
+
+```sh
+bin/qfa call vm_cpu_profiles '{}'
+bin/qfa call vm_create '{"image":"windows-11-dbg","name":"sample","stealth":true,"cpu":"haswell-i7-4790"}'
+```
+
+A **CPU profile** is a real part: its brand string, family/model/stepping
+and its generation's instruction set (QEMU's model of the microarchitecture
+with `enforce`, so a host lacking one of its instructions fails the VM
+instead of silently dropping it). Under KVM a guest gets at most the host's
+instructions and its vendor: a host runs the profiles of its vendor and
+generation or older. On a Broadwell-EP Xeon that is Westmere through
+Broadwell (`westmere-i7-980x`, `sandybridge-i7-2600`, `ivybridge-i5-3570`,
+`haswell-i7-4790`, `haswell-xeon-e5-2680v3`, `broadwell-i7-5775c`,
+`broadwell-xeon-e5-2690v4`); AMD profiles need an AMD host. `cpu` works with
+or without stealth.
+
+**Stealth** changes, with qfa's QEMU patch `0003-stealth-ids.patch`:
+
+| Trace | Becomes |
+|---|---|
+| CPUID hypervisor bit, `KVMKVMKVM` leaf, Hyper-V enlightenments | gone (`-hypervisor,kvm=off`; stealth implies `no_hyperv`) |
+| SMBIOS "QEMU", "Standard PC (Q35 + ICH9, 2009)", the VM bit of the BIOS characteristics | a real machine of the CPU's era: Dell OptiPlex/Precision, HP EliteDesk/Compaq/Z workstation, Lenovo ThinkCentre or a home-built ASUS board; BIOS vendor, version and date, service tag/serials, UUID (Dell's spell DELL and the tag), board, chassis, processor, memory modules |
+| qemux copying the **host's** product serial into every guest's SMBIOS | not copied |
+| ACPI: WAET table, fw_cfg's `QEMU0002` device, pvpanic's `QEMU0001`, BOCHS/BXPC ids, FADT hypervisor vendor | gone; tables from the OEM (`DELL CBX3`, `HPQOEM SLIC-BPC`...) created by "AMI " |
+| virtio-scsi disk "QEMU HARDDISK", serial `QM00001` | SATA (AHCI) disk of a real model (Samsung, WD, Seagate, Crucial, Intel SSDs), its firmware, a serial in the maker's format and the model's capacity (sparse) |
+| virtio-net, `52:54:00` MACs | Intel e1000e with an OUI of the OEM (also the KDNET NIC) |
+| virtio RNG, virtio balloon, pvpanic, vmcoreinfo | gone |
+| `qemu-xhci` (Red Hat 1b36:000d), "QEMU USB Tablet" 0627:0001 with a serial | NEC xHCI, Logitech "USB Optical Mouse" 046d:c077, no serial |
+| PCIe root ports Red Hat 1b36:000c; every device's subsystem Red Hat 1af4:1100 | Intel 8c10; the OEM's subsystem (Dell 1028, HP 103c...) |
+| the monitor's EDID "QEMU Monitor" | none |
+
+The identity derives from the VM id, so it survives restarts, and forks keep
+their source's. What stays, and is documented as such: the virtio-serial
+channel (1af4:1003) of the guest agent and qfa's helper, which `guest_exec`,
+the file tools and kd's console need; the VGA's QEMU id 1234:1111 (OVMF only
+drives QEMU's display devices, and without it there is no boot screen);
+timing (VM exits make CPUID or RDTSC around a trapping instruction slow); the
+TSC runs at the host's frequency, not the brand string's; the Q35 chipset
+(ICH9) is older than the newer CPUs; and whatever the image installed in the
+guest (virtio drivers, the QEMU guest agent service). A stealth VM has no
+`guest_panicked` event (no pvpanic), no Windows `vmcoreinfo` (kd_dump on the
+target still works, through kd), cannot be a kd_dump debugger VM, and cannot
+use `hv_syndbg` or record/replay. Moving an existing Windows image from
+virtio-scsi to SATA needs Windows' AHCI driver enabled at boot (it is in the
+Windows 11 images qfa builds).
+
 ### Limits, lifetimes and cleanup
 
 qfa refuses work that would overload the host, with an error naming what
@@ -338,6 +390,15 @@ changes. Current patches:
 | Patch | What it does |
 |---|---|
 | `0001-intel-iommu-dma-opt-in.patch` | `-device intel-iommu,dma-opt-in=on` sets `DMA_CTRL_PLATFORM_OPT_IN` in the ACPI DMAR table, which Windows needs to use the emulated IOMMU for Kernel DMA Protection / VBS. Off by default. |
+| `0002-serial-rx-fifo-size.patch` | `isa-serial,rx-fifo-size=N` buffers up to N received bytes whether or not the guest enabled the FIFO, so the Windows hypervisor's kd (which gives up on a packet after ~70 ms) gets whole packets. Off by default. |
+| `0003-stealth-ids.patch` | For `stealth`: `-machine x-stealth=on` drops WAET, fw_cfg's ACPI node and the FADT hypervisor id and has "AMI " create the tables; PCI `x-id-vendor`/`x-id-device`/`x-id-subsys-vendor`/`x-id-subsys` and USB `x-manufacturer`/`x-product`/`x-id-vendor`/`x-id-product` replace a device model's ids. All off by default. |
+
+The image also adjusts three things in `qemux/qemu`'s scripts, each opt-in
+(the build fails if a qemux update moves the code): `QFA_ARGS_FILE`
+appends arguments that contain spaces (one per line) to QEMU's command
+line, `BALLOON=N` drops the virtio balloon, and `SMBIOS_HOST_SERIAL=N`
+stops qemux from copying the host's product serial into the guest's
+SMBIOS, which it otherwise does for every VM.
 
 Agents can change the emulator too (a device model to exercise a driver, a
 fix, instrumentation): `build_qemu` builds a QEMU source tree from a
