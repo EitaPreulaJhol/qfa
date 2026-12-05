@@ -171,6 +171,9 @@ func (t *Timeline) facts() [][2]string {
 		{"Image", t.VM.Image}, {"Created", t.VM.CreatedAt.Format(time.RFC3339)},
 		{"Tool calls", fmt.Sprintf("%d (%d failed)", t.Calls, t.Errors)}, {"Crashes", fmt.Sprint(t.Crashes)},
 	}
+	if t.VM.Profile != "" {
+		f = append(f, [2]string{"Profile", t.VM.Profile})
+	}
 	if t.VM.Kernel != "" {
 		f = append(f, [2]string{"Kernel build", t.VM.Kernel})
 	}

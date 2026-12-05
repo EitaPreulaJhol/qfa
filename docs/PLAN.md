@@ -492,6 +492,14 @@ Validado de ponta a ponta via MCP:
   - `REJECT` padrão vira "Connection refused" no guest, indistinguível de porta fechada; com `icmp-admin-prohibited` o guest vê "No route to host".
 - **Operação:** `/healthz` com checks (Docker, imagem da VM, `QFA_ROOT` gravável, piso de disco) e `qfa-server healthcheck` como HEALTHCHECK do compose; `make check`/`make hooks`; CI em `.github/workflows/ci.yml`.
 
+### Marco 12 (2026-12-04): profiles e Secure Kernel
+- **Profiles (`internal/profile`):** setups padronizados embutidos (`linux-module`, `linux-fault`, `linux-net`, `windows-driver`, `windows-kernel-debug`, `securekernel`, `bisect`), sobrescritos ou estendidos por `$QFA_ROOT/profiles/*.json`. `vm_create profile=` monta tudo (kernel mais novo do preset, VM depuradora em paralelo, kd, VBS, snapshot `clean`) e devolve o playbook; falha no meio destrói o que criou. `vm_profiles`, recurso `qfa://guide` (convenções) e um prompt MCP por profile. `Meta.Profile` aparece na UI e no timeline.
+- **VBS (`vbs=true`, `win_vbs`):** o qemux põe `VMX=N` para Windows ("crash após update recente"); `VMX=Y` expõe o VT-x (host-passthrough funcionou aqui, sem modelo de CPU nomeado). Lições:
+  - sem VT-x, o Device Guard lista `AvailableSecurityProperties` sem o 1 (suporte a hipervisor);
+  - `RequirePlatformSecurityFeatures=1` exige Secure Boot: o VBS fica em 1 ("configurado, não rodando"). Sem o valor, roda (status 2, processo `Secure System`);
+  - kdcom continua funcionando com o hipervisor do Windows ativo.
+- **Secure Kernel (`win_securekernel`):** com `bootdebug on` e o kd conectado no boot, o winload imprime `SecureKernel virtual image base = 0x… Image size = 0x…`; o callback de linhas do console do kd guarda a base (evento `securekernel`, invalidada por um `reset`). O timestamp vem do PE do `securekernel.exe` no guest (a memória VTL1 é ilegível do NT), e `.reload /f securekernel.exe=base,size,ts` baixa o PDB certo. Breakpoint de hardware do gdbstub do QEMU em `IumInvokeSecureService` parou em VTL1. Snapshot de VM com VBS funciona.
+
 ---
 
 ## 10. Fora do escopo do MVP

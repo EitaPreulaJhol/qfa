@@ -832,3 +832,67 @@ echo "lan=$(r 192.168.0.1 80 | tr '\n' ' ')"`
 		must(t, "timeline", str(call(t, "session_timeline", obj{"vm_id": vm}), "markdown"), "`expired`[\\s\\S]*`vm_ttl`[\\s\\S]*`lease`")
 	})
 }
+
+// TestProfiles: the guide resource and playbook prompts, a Linux profile
+// built in one call, and the Secure Kernel profile up to a gdb hardware
+// breakpoint hit in VTL1.
+func TestProfiles(t *testing.T) {
+	ctx := context.Background()
+	t.Run("guide_and_prompts", func(t *testing.T) {
+		r, err := session(t).ReadResource(ctx, &mcp.ReadResourceParams{URI: "qfa://guide"})
+		if err != nil || len(r.Contents) == 0 {
+			t.Fatalf("read qfa://guide: %v", err)
+		}
+		must(t, "guide", r.Contents[0].Text, `(?s)## Conventions.*### securekernel`)
+		p, err := session(t).GetPrompt(ctx, &mcp.GetPromptParams{Name: "linux-module", Arguments: map[string]string{"task": "e2e"}})
+		if err != nil || len(p.Messages) == 0 {
+			t.Fatalf("get prompt: %v", err)
+		}
+		must(t, "playbook", p.Messages[0].Content.(*mcp.TextContent).Text, `(?s)^Task: e2e.*vm_create profile=linux-module`)
+		_, err = callE(t, "kernel_bisect", obj{"profile": "linux-module", "src": "/x", "good": []string{"a"}, "bad": "b", "test": "true"}, true)
+		if err == nil || !strings.Contains(err.Error(), "VM profile") {
+			t.Fatalf("kernel_bisect with a VM profile: %v", err)
+		}
+	})
+
+	t.Run("linux_module", func(t *testing.T) {
+		if !hasImage(t, "debian12-dbg") {
+			t.Skip("needs the debian12-dbg image")
+		}
+		out, err := callE(t, "vm_create", obj{"profile": "linux-module", "name": "e2e-profile", "ttl": "1h"}, true)
+		if err != nil {
+			if strings.Contains(err.Error(), "no successful kernel build") {
+				t.Skip("no kasan kernel build yet")
+			}
+			t.Fatal(err)
+		}
+		vm := str(out, "vm", "id")
+		t.Cleanup(func() { callE(t, "vm_destroy", obj{"vm_id": vm}, true) })
+		must(t, "profile", fmt.Sprint(str(out, "vm", "profile"), " ", str(out, "profile", "snapshot"), " ", str(out, "vm", "network")), `^linux-module clean none$`)
+		must(t, "kernel", str(out, "vm", "kernel_build"), `^[0-9a-f]{8}$`)
+		must(t, "snapshots", str(call(t, "snapshot_list", obj{"vm_id": vm})), `"clean"`)
+		must(t, "shell", shell(t, vm, "uname -r"), `\d+\.\d+`)
+	})
+
+	t.Run("securekernel", func(t *testing.T) {
+		if !hasImage(t, "windows-11-dbg") {
+			t.Skip("needs the windows-11-dbg image")
+		}
+		out := call(t, "vm_create", obj{"profile": "securekernel", "name": "e2e-sk", "ttl": "2h"})
+		vm, dbg := str(out, "vm", "id"), str(out, "profile", "debugger_vm_id")
+		t.Cleanup(func() {
+			callE(t, "dbg_detach", obj{"vm_id": vm}, true)
+			callE(t, "kd_detach", obj{"vm_id": vm}, true)
+			callE(t, "vm_destroy", obj{"vm_id": vm}, true)
+			callE(t, "vm_destroy", obj{"vm_id": dbg}, true)
+		})
+		must(t, "vbs", str(out, "profile", "vbs", "vbs"), `^running$`)
+		addr := str(out, "profile", "secure_kernel", "symbols", "IumInvokeSecureService")
+		must(t, "symbol", addr, `^0xfffff[0-9a-f]{11}$`)
+		call(t, "dbg_attach", obj{"vm_id": vm})
+		call(t, "dbg_break", obj{"vm_id": vm, "location": "*" + addr, "hardware": true})
+		st := call(t, "dbg_continue", obj{"vm_id": vm, "wait_s": 300})
+		must(t, "hit", fmt.Sprint(str(st, "stop", "reason"), " ", str(st, "stop", "frame", "addr")), `^breakpoint-hit `+addr+`$`)
+		call(t, "dbg_detach", obj{"vm_id": vm})
+	})
+}

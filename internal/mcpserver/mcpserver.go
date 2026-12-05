@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -32,6 +33,13 @@ var Version = "0.1.0-dev"
 
 const instructions = `qfa (QEMU for Agents) runs disposable QEMU/KVM virtual machines for low-level
 Linux and Windows kernel and driver work.
+
+Start with a profile: vm_profiles lists standard setups (linux-module, linux-fault, linux-net,
+windows-driver, windows-kernel-debug, securekernel; bisect for kernel_bisect), and
+vm_create profile=<name> name=<task> builds one in a single call (kernel, network, debugger VM
+with kd attached, VBS, snapshot "clean") and returns its playbook (profile.next). The resource
+qfa://guide has the conventions (names, snapshots, networks) and what connects to what; the
+prompts named after the profiles give the playbook for a task.
 
 Typical loop:
  1. vm_list_images, then vm_create (network "none" by default: no network; "isolated" gives
@@ -103,6 +111,9 @@ Kernel/driver development:
    dumps the target's memory, qfa hot-plugs it into the debugger VM as a disk and kd opens it
    (~10 s, no debug link, any transport); then kd_command and kd_detach as usual. Symbols come from qfa's
    persistent cache (kd_symbols), so debugger VMs need no network.
+ - Secure Kernel (VBS, VTL1): profile securekernel, or vm_create vbs=true + win_vbs enable;
+   win_securekernel (kd attached) finds securekernel.exe and resolves its symbols; break in VTL1
+   with dbg_attach + dbg_break location=*ADDR hardware=true.
  - image_create_from_vm turns a prepared VM (packages installed, configured) into a new base image.
 
 Outputs are capped; use cursors (serial_read) and max_bytes to page through long output.`
@@ -138,6 +149,8 @@ func New(mgr *vmm.Manager, bld *build.Builder, bis *bisect.Bisector, al *audit.L
 	s.registerWin()
 	s.registerBisect()
 	s.registerOps()
+	s.registerProfiles()
+	s.registerGuide()
 	return s
 }
 
@@ -259,7 +272,8 @@ type imagesOut struct {
 }
 
 type createIn struct {
-	Image        string `json:"image" jsonschema:"base image name from vm_list_images"`
+	Profile      string `json:"profile,omitempty" jsonschema:"build a standard setup from vm_profiles (e.g. linux-module, windows-driver, securekernel): image, kernel, network, debugger VM, snapshot 'clean'; fields given here override the profile's. Returns once the setup is ready, with the playbook in profile.next"`
+	Image        string `json:"image,omitempty" jsonschema:"base image name from vm_list_images (required without profile)"`
 	Name         string `json:"name,omitempty" jsonschema:"free-form label for humans"`
 	RAM          string `json:"ram,omitempty" jsonschema:"guest RAM, e.g. 4G (default 4G)"`
 	CPUs         int    `json:"cpus,omitempty" jsonschema:"vCPUs (default 2)"`
@@ -269,6 +283,7 @@ type createIn struct {
 	Append       string `json:"kernel_append,omitempty" jsonschema:"extra kernel command line for kernel boots (console=ttyS0, root= and nokaslr are already set)"`
 	NoHyperV     bool   `json:"no_hyperv,omitempty" jsonschema:"Windows only: disable the Hyper-V enlightenments (slower guest). Required for a KDNET target (kd_configure transport=net), since with them Windows routes KDNET to a hypervisor channel QEMU does not provide"`
 	HvSyndbg     bool   `json:"hv_syndbg,omitempty" jsonschema:"Windows only: add QEMU's Hyper-V synthetic debugger for kd transport syndbg (KDNET while keeping the enlightenments). QEMU cannot snapshot such a VM, so snapshot_create/restore will fail"`
+	VBS          bool   `json:"vbs,omitempty" jsonschema:"Windows only: expose VT-x (nested virtualization) so Windows can run its hypervisor: VBS, the Secure Kernel (VTL1), HVCI. The guest is slower; turn VBS on inside Windows with win_vbs"`
 	Record       bool   `json:"record,omitempty" jsonschema:"deterministic record mode (forensic): the VM runs under TCG with an instruction counter and QEMU logs every non-deterministic input, so vm_replay can re-run exactly the same execution, with reverse debugging in gdb. Linux images booting a qfa kernel (kernel) only; no network, no snapshots; several times slower than KVM"`
 	QemuBuild    string `json:"qemu_build,omitempty" jsonschema:"build_qemu build id: run the VM on that QEMU instead of qfa's"`
 	HotplugPorts int    `json:"hotplug_ports,omitempty" jsonschema:"spare PCIe root ports for device_add (default 4, max 8; -1: none)"`
@@ -279,9 +294,10 @@ type createIn struct {
 }
 
 type createOut struct {
-	VM          vmm.Meta `json:"vm"`
-	SerialSeen  string   `json:"serial_output,omitempty"`
-	WaitTimeout bool     `json:"wait_timed_out,omitempty"`
+	VM          vmm.Meta    `json:"vm"`
+	Profile     *profileOut `json:"profile,omitempty"`
+	SerialSeen  string      `json:"serial_output,omitempty"`
+	WaitTimeout bool        `json:"wait_timed_out,omitempty"`
 }
 
 type vmListOut struct {
@@ -644,8 +660,15 @@ func (s *Server) register() {
 			return nil, out, err
 		})
 
-	addTool(s, &mcp.Tool{Name: "vm_create", Description: "Create and boot a disposable VM from a base image (copy-on-write; the image is never modified). Returns once QEMU is up, or once wait_for_serial matches."},
+	addTool(s, &mcp.Tool{Name: "vm_create", Description: "Create and boot a disposable VM from a base image (copy-on-write; the image is never modified). Returns once QEMU is up, or once wait_for_serial matches. With profile (see vm_profiles), builds a whole standard setup and returns when it is ready."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in createIn) (*mcp.CallToolResult, createOut, error) {
+			if in.Profile != "" {
+				out, err := s.createProfile(ctx, in)
+				return nil, out, err
+			}
+			if in.Image == "" {
+				return nil, createOut{}, errors.New("image is required (or a profile: see vm_profiles)")
+			}
 			var re *regexp.Regexp
 			if in.WaitFor != "" {
 				var err error
@@ -657,7 +680,7 @@ func (s *Server) register() {
 			if err != nil {
 				return nil, createOut{}, err
 			}
-			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{TTL: ttl, Pinned: in.Pinned, Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, Record: in.Record, QemuBuild: in.QemuBuild, HotplugPorts: in.HotplugPorts})
+			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{TTL: ttl, Pinned: in.Pinned, Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, VBS: in.VBS, Record: in.Record, QemuBuild: in.QemuBuild, HotplugPorts: in.HotplugPorts})
 			if err != nil {
 				return nil, createOut{}, err
 			}

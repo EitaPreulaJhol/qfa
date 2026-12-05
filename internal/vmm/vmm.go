@@ -90,6 +90,8 @@ type Meta struct {
 	HotplugPorts  int    `json:"hotplug_ports,omitempty"`
 	NoHyperV      bool   `json:"no_hyperv,omitempty"`
 	HvSyndbg      bool   `json:"hv_syndbg,omitempty"`
+	VBS           bool   `json:"vbs,omitempty"`
+	Profile       string `json:"profile,omitempty"`
 	ForkOf        string `json:"fork_of,omitempty"`
 	// MACOf is the VM id the NIC MACs derive from: a clone keeps its
 	// source's, since QEMU refuses to load device state whose PCI config
@@ -116,6 +118,7 @@ type VM struct {
 	console *serial.Console
 	qga     *qga.Client
 	dbg     *Debugger
+	sk      *SecureKernel // where winload put securekernel.exe (seen by kd)
 	kd      *KD
 	// kdHelper is where qfa-winhelper.exe was last installed, when this VM
 	// serves as a debugger VM.
@@ -242,6 +245,12 @@ type CreateOptions struct {
 	// HvSyndbg adds QEMU's Hyper-V synthetic debugger (KDNET transport
 	// "syndbg"). QEMU marks it non-migratable: such a VM cannot snapshot.
 	HvSyndbg bool
+	// VBS exposes VT-x to a Windows guest (nested virtualization), so it
+	// can run its own hypervisor: Virtualization-Based Security, the Secure
+	// Kernel (VTL1), HVCI, Credential Guard. Slower guest.
+	VBS bool
+	// Profile records the profile the VM was made from.
+	Profile string
 	// Record runs the VM in deterministic record mode (TCG + icount; Linux
 	// guests booting a qfa kernel build): vm_replay then re-executes the
 	// recorded run, with reverse debugging. Much slower than KVM.
@@ -315,6 +324,9 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	case "none", "nat", "isolated":
 	default:
 		return nil, fmt.Errorf("network must be \"none\", \"nat\" or \"isolated\"")
+	}
+	if o.VBS && img.OS != "windows" {
+		return nil, errors.New("vbs needs a Windows image")
 	}
 	if o.HvSyndbg && (img.OS != "windows" || o.NoHyperV) {
 		return nil, fmt.Errorf("hv_syndbg needs a Windows image and the Hyper-V enlightenments (not no_hyperv)")
@@ -457,6 +469,10 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	}
 	if img.OS == "windows" {
 		windowsEnv(env, firstNonEmpty(macOf, id), !o.NoHyperV, o.HvSyndbg)
+		if o.VBS {
+			// qemux hides VT-x from Windows guests by default.
+			env["VMX"] = "Y"
+		}
 	} else {
 		// The kernel's qemu_fw_cfg driver (CONFIG_FW_CFG_SYSFS) hands QEMU
 		// its VMCOREINFO here, which dump-guest-memory embeds in the ELF
@@ -533,7 +549,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		Meta: Meta{
 			ID: id, Name: o.Name, Image: img.Name, OS: img.OS, ContainerID: cid, ContainerName: cname,
 			RAM: o.RAM, CPUs: o.CPUs, Network: o.Network, DiskGiB: o.DiskGiB, CreatedAt: time.Now().UTC(),
-			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg, QemuBuild: o.QemuBuild, HotplugPorts: max(o.HotplugPorts, 0),
+			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg, VBS: o.VBS, Profile: o.Profile, QemuBuild: o.QemuBuild, HotplugPorts: max(o.HotplugPorts, 0),
 			RR: rrMode, ReplayOf: replayOf(o), Pinned: o.Pinned,
 		},
 		dir: dir,

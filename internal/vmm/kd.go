@@ -358,6 +358,9 @@ func (m *Manager) kdPrepare(ctx context.Context, dvm *VM, symPath string, pdbs [
 // session is the target's; on failure k is closed.
 func (m *Manager) kdStart(ctx context.Context, tvm, dvm *VM, k *KD, kdArgs, fetch []string) error {
 	onLine := func(line string, _ int64) {
+		if k.Transport != "dump" && strings.Contains(line, "SecureKernel virtual image base") {
+			tvm.noteSecureKernel(line)
+		}
 		if mm := kdBugcheckRe.FindStringSubmatch(line); mm != nil && k.Transport != "dump" {
 			tvm.Events.Publish(events.Event{Class: events.ClassCrash, Type: "bugcheck", Source: "kd",
 				Detail: strings.TrimSpace(serial.Clean(line)), Data: map[string]any{"code": mm[1]}})

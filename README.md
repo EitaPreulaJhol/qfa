@@ -39,6 +39,51 @@ bin/qfa call events_wait '{"vm_id":"<id>","types":["crash"],"timeout_s":60}'
 bin/qfa call snapshot_restore '{"vm_id":"<id>","name":"pre-load"}'
 ```
 
+### Profiles: standard setups
+
+Agents start from a **profile** instead of assembling a VM field by field, so
+every session begins from the same, known state. `vm_create profile=NAME`
+builds the whole setup in one call (kernel, network, debugger VM with kd
+attached, VBS, snapshot `clean`) and returns when it is ready, with the
+playbook of next steps in `profile.next`:
+
+| Profile | Setup | Ready in |
+|---|---|---|
+| `linux-module` | `debian12-dbg`, newest `kasan` kernel build, no network, snapshot `clean` | ~20 s |
+| `linux-fault` | the same with the `faults` preset (for `fault_inject`) | ~20 s |
+| `linux-net` | `kasan` kernel, `isolated` network (for `net_capture`, `device_add` NICs) | ~20 s |
+| `windows-driver` | `windows-11-dbg` target + debugger VM, kd over kdcom attached, snapshot `clean` | ~2.5 min |
+| `windows-kernel-debug` | the same over KDNET (target without Hyper-V enlightenments, ~13x faster kd) | ~3 min |
+| `securekernel` | VBS target (nested VT-x, VBS running), kd attached, `securekernel.exe` located with symbols, snapshot `clean` | ~6 min |
+| `bisect` | defaults for `kernel_bisect profile=bisect` (image, `kasan` preset, timeouts) | — |
+
+```sh
+qfa call vm_profiles                       # the profiles and their playbooks
+qfa call vm_create '{"profile":"linux-module","name":"ext4-uaf"}'
+# -> vm {id, profile, kernel_build}, profile {setup, snapshot: "clean", next: [...]}
+```
+
+Fields given with the profile override it (`ram`, `cpus`, `kernel`,
+`network`, `ttl`...). Linux profiles boot the newest successful kernel build
+with their preset; without one, `vm_create` says which `build_linux_kernel`
+to run. If a step fails, the VMs it created are destroyed and the error lists
+the steps that ran.
+
+Custom profiles, or changes to the built-in ones, are JSON files in
+`$QFA_ROOT/profiles/` (one per file, same fields as `vm_profiles` shows):
+
+```json
+{"name": "team-net", "os": "linux", "image": "debian12-dbg", "kernel_preset": "kasan",
+ "network": "isolated", "ram": "8G", "wait_for_serial": ":~# $", "snapshot": "clean",
+ "next": ["net_capture start", "..."]}
+```
+
+The MCP server also offers the conventions to the agents: the resource
+`qfa://guide` (profiles, naming, snapshots `clean`/`pre-load`, networks, which
+debugger connects to what) and one prompt per profile (argument `task`) with
+its playbook. The profile a VM came from shows in `vm_list`, the web UI and
+the session timeline.
+
 ### VM lifecycle
 
 Besides `vm_create` and `vm_destroy`, agents can power-cycle a VM without
@@ -426,6 +471,40 @@ forwarding over the file port to qfa-server, which keeps everything in
 server by default; `off` for offline use). Symbols therefore survive debugger
 VMs, and those VMs need no network. `kd_symbols` shows the cache.
 
+### Windows Secure Kernel (VBS, VTL1)
+
+`vm_create vbs=true` exposes VT-x to a Windows guest (qemux hides it from
+Windows by default), so Windows can launch its hypervisor; `win_vbs
+action=enable` turns Virtualization-Based Security on (registry +
+`hypervisorlaunchtype auto`, one reboot) and reports Device Guard's state.
+qfa's Windows VMs boot without Secure Boot, so `win_vbs` leaves out
+`RequirePlatformSecurityFeatures` (with it set to 1, VBS stays "configured,
+not running").
+
+NT's debugger cannot see VTL1, but QEMU's gdbstub sees every VTL.
+`win_securekernel` (kd attached) turns boot debugging on and reboots once:
+winload prints `SecureKernel virtual image base = 0x...` to the boot
+debugger, qfa records it (event `securekernel`), reads `securekernel.exe`'s
+PE timestamp from the guest, loads the PDB in kd with
+`.reload /f securekernel.exe=base,size,timestamp` and resolves names:
+
+```sh
+qfa call vm_create '{"profile":"securekernel","name":"ium"}'   # all of the below, ~6 min
+qfa call win_securekernel '{"vm_id":"<id>","symbols":["IumInvokeSecureService"]}'
+# -> base 0xfffff8062e429000, symbols {IumInvokeSecureService: 0xfffff8062e43c7f0}
+qfa call dbg_attach '{"vm_id":"<id>"}'
+qfa call dbg_break '{"vm_id":"<id>","location":"*0xfffff8062e43c7f0","hardware":true}'
+qfa call dbg_continue '{"vm_id":"<id>","wait_s":180}'   # -> breakpoint-hit in VTL1
+```
+
+Limits: hardware breakpoints only (4; software breakpoints do not work in
+VTL1), single-stepping in VTL1 is unreliable (set another breakpoint and
+continue), and the base changes at every boot (KASLR) but not across
+`snapshot_restore`. Snapshots of a VBS VM work (6 GiB: ~60 s to save, ~40 s
+to restore). The host needs nested virtualization (`kvm_intel nested=1`).
+Approach from J. Jagt, *Analysis of Windows Secure Kernel security bugs*
+(Radboud, 2025), and ntoseye's VBS notes.
+
 ### Building and loading Windows drivers
 
 `build_windows_driver` cross-compiles the `.c` files at the top of a source
@@ -754,6 +833,7 @@ with real VMs, taking tens of minutes. `RUN=` selects scenarios:
 | `TestBisect` | `QFA_E2E_BISECT_SRC` (a repository made by `scripts/make-bisect-repo.sh`) | `kernel_bisect` finding the commit that introduces a crash |
 | `TestQemuBuild` | `QFA_E2E_KERNEL` | `build_qemu` with qfa's patches, a VM on the result |
 | `TestOps` | the `debian12-dbg` image (about 6 minutes) | quota errors, `/healthz`, `gc` dry run, the `isolated` network (internet yes, host and LAN no), a VM expiring and `vm_ttl` |
+| `TestProfiles` | `debian12-dbg` with a `kasan` kernel build, `windows-11-dbg` and nested KVM (about 15 minutes) | the `qfa://guide` resource and prompts, `vm_create profile=linux-module`, and `profile=securekernel` up to a gdb hardware breakpoint hit in VTL1 |
 | `TestReplay` | `QFA_E2E_RR=1` and `QFA_E2E_KERNEL` (about 30 minutes) | record, replay to the fault, `reverse-stepi`, `reverse-continue` |
 
 ```sh

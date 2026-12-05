@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -10,6 +11,7 @@ import (
 )
 
 type bisectIn struct {
+	Profile    string   `json:"profile,omitempty" jsonschema:"a kind=bisect profile from vm_profiles (e.g. bisect) supplying defaults for image, preset, ram, cpus, wait_for_serial, runs and timeouts"`
 	Src        string   `json:"src" jsonschema:"absolute host path of the kernel git work tree (inside a workspace); only read"`
 	Good       []string `json:"good" jsonschema:"revisions known good (tags, hashes, branches)"`
 	Bad        string   `json:"bad" jsonschema:"revision known bad"`
@@ -42,6 +44,11 @@ type bisectListOut struct {
 func (s *Server) registerBisect() {
 	addTool(s, &mcp.Tool{Name: "kernel_bisect", Description: "Find the commit that introduced a kernel bug, like 'git bisect run': repeatedly checks out the commit halfway between good and bad (into qfa's own copy; the repository is only read), builds it, boots it in a disposable VM, runs the test there, and narrows the range. Commits that do not build or boot are skipped. Asynchronous: returns a bisect_id at once (or waits wait_s); follow it with bisect_status. Each step costs one incremental kernel build plus a boot (minutes), about log2(commits) steps."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in bisectIn) (*mcp.CallToolResult, *bisect.Status, error) {
+			if in.Profile != "" {
+				if err := s.applyBisectProfile(&in); err != nil {
+					return nil, nil, err
+				}
+			}
 			st, err := s.bis.Start(ctx, bisect.Options{Src: in.Src, Good: in.Good, Bad: in.Bad, Test: in.Test, Preset: in.Preset, Config: in.Config,
 				ModuleSrc: in.ModuleSrc, Runs: capInt(in.Runs, 1, 20), Image: in.Image, Append: in.Append, RAM: in.RAM, CPUs: in.CPUs, WaitFor: in.WaitFor,
 				BootWait: time.Duration(capInt(in.BootWaitS, 180, 1800)) * time.Second, TestWait: time.Duration(capInt(in.TestWaitS, 120, 3600)) * time.Second,
@@ -70,4 +77,40 @@ func (s *Server) registerBisect() {
 			st, err := s.bis.Get(in.ID)
 			return nil, st, err
 		})
+}
+
+// applyBisectProfile fills bisectIn's unset fields from a bisect profile.
+func (s *Server) applyBisectProfile(in *bisectIn) error {
+	p, err := s.profiles().Get(in.Profile)
+	if err != nil {
+		return err
+	}
+	if p.Kind != "bisect" {
+		return fmt.Errorf("profile %s is a VM profile (vm_create profile=%s); kernel_bisect takes kind=bisect profiles", p.Name, p.Name)
+	}
+	set := func(dst *string, v string) {
+		if *dst == "" {
+			*dst = v
+		}
+	}
+	set(&in.Image, p.Image)
+	set(&in.Preset, p.KernelPreset)
+	set(&in.RAM, p.RAM)
+	set(&in.Append, p.KernelAppend)
+	set(&in.WaitFor, p.WaitFor)
+	if in.CPUs == 0 {
+		in.CPUs = p.CPUs
+	}
+	if b := p.Bisect; b != nil {
+		if in.Runs == 0 {
+			in.Runs = b.Runs
+		}
+		if in.BootWaitS == 0 {
+			in.BootWaitS = b.BootWaitS
+		}
+		if in.TestWaitS == 0 {
+			in.TestWaitS = b.TestWaitS
+		}
+	}
+	return nil
 }

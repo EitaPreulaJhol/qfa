@@ -63,7 +63,7 @@ const vmStopped = (v) => Boolean(v.container_state) && !['running', 'restarting'
 const vmStarting = (v) => !vmStopped(v) && !v.qemu_state;
 const vmState = (v) => (vmStopped(v) ? 'stopped' : vmStarting(v) ? 'starting' : v.qemu_state || v.container_state || 'unknown');
 const vmExpired = (v) => !v.pinned && v.expires_at && new Date(v.expires_at) <= new Date();
-const vmFlags = (v) => [v.rr, v.fork_of && 'fork', v.debugging && 'gdb', v.kd && 'kd', v.pinned && 'pinned', vmExpired(v) && 'expired']
+const vmFlags = (v) => [v.profile, v.rr, v.fork_of && 'fork', v.vbs && 'vbs', v.debugging && 'gdb', v.kd && 'kd', v.pinned && 'pinned', vmExpired(v) && 'expired']
   .filter(Boolean).map((f) => el('span', { class: 'dl-flag', text: f }));
 // "in 3 h", "5 min ago"
 const RTF = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
@@ -799,7 +799,7 @@ function vmPage(box, id) {
     const v = o ? o.vms.find((x) => x.id === id) : v0;
     if (!v) return;
     head.h.textContent = `VM ${v.name || v.id}`;
-    head.s.textContent = [v.id, v.image, v.kernel_build ? `kernel ${v.kernel_build}` : null,
+    head.s.textContent = [v.id, v.image, v.profile ? `profile ${v.profile}` : null, v.kernel_build ? `kernel ${v.kernel_build}` : null,
       v.fork_of ? `fork of ${v.fork_of}` : null, v.replay_of ? `replay of ${v.replay_of}` : null].filter(Boolean).join(' · ');
     const st = vmState(v);
     setButtons(v);
