@@ -18,7 +18,7 @@ type kdAttachIn struct {
 	SymbolPath   string   `json:"symbol_path,omitempty" jsonschema:"kd symbol path (default 'srv*C:\\qfa\\sym*@SYMSRV@': @SYMSRV@ is qfa's persistent symbol cache, fetching from Microsoft's symbol server; driver_builds are added in front)"`
 	DriverBuilds []string `json:"driver_builds,omitempty" jsonschema:"optional: build_windows_driver build ids whose PDBs are also copied to the debugger VM (C:\\qfa\\drv); not needed with the default symbol path, which serves every build's PDB"`
 	BreakIn      bool     `json:"break_in,omitempty" jsonschema:"break into the target as soon as kd connects"`
-	Target       string   `json:"target,omitempty" jsonschema:"kernel (default) or hypervisor: attach to the Windows hypervisor (hvix64) on the target's COM3 (after kd_configure hypervisor=on; transport com; a debugger VM of its own). Always reboots the target and breaks in while hvix64 starts (hv+0x..., ~2.5 min): set breakpoints there, then g. Limit: resuming after any later break (kd_break, a breakpoint) can hang the VM, because hvix64 times out receiving kd's large packets over the emulated UART; snapshot first"`
+	Target       string   `json:"target,omitempty" jsonschema:"kernel (default) or hypervisor: attach to the Windows hypervisor (hvix64) on the target's COM3 (after kd_configure hypervisor=on; transport com; a debugger VM of its own). Reboots the target and breaks in while hvix64 starts (hv+0x..., ~2.5 min), or takes a hypervisor already stopped; then kd_break, kd_command and g work while Windows runs."`
 	AtBoot       bool     `json:"at_boot,omitempty" jsonschema:"then reboot the target with kd attached (~1 min), so the debugger is present at boot: PatchGuard stays off and software breakpoints ('bp') in kernel code are safe. Attached after boot, a 'bp' in nt or another protected image leads to bugcheck 0x109 minutes later; use hardware breakpoints ('ba e1') there"`
 	WaitSecs     int      `json:"wait_s,omitempty" jsonschema:"how long to wait for kd to connect (default 60, max 600)"`
 }
@@ -38,7 +38,7 @@ type kdRef struct {
 
 type kdConfigureIn struct {
 	VMID       string `json:"vm_id" jsonschema:"target Windows VM"`
-	Hypervisor string `json:"hypervisor,omitempty" jsonschema:"on: also let the Windows hypervisor (hvix64) be debugged, over the target's COM3 (bcdedit /hypervisorsettings serial debugport:3, hypervisordebug on); off: stop. Needs a VM where the hypervisor runs (vbs=true). Reboots"`
+	Hypervisor string `json:"hypervisor,omitempty" jsonschema:"on: also let the Windows hypervisor (hvix64) be debugged, over the target's COM3 (bcdedit /hypervisorsettings serial debugport:3, hypervisordebug on) or, with transport=net, over KDNET on the target's e1000e (faster; needs a VM created with vbs=true and no_hyperv=true; the kernel's kd must then use com); off: stop. With hypervisor set, transport applies to the hypervisor. Needs a VM where the hypervisor runs (vbs=true). Reboots"`
 	Transport  string `json:"transport,omitempty" jsonschema:"com (kdcom on COM2, the image default), net (KDNET on the e1000e, needs no_hyperv) or syndbg (KDNET over hv-syndbg, needs the Hyper-V enlightenments)"`
 }
 
@@ -109,10 +109,7 @@ func (s *Server) registerKD() {
 	addTool(s, &mcp.Tool{Name: "kd_configure", Description: "Switch a Windows VM's kernel debug transport (bcdedit) and reboot it. KDNET ('net') is much faster than kdcom for memory-heavy commands like !analyze -v."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in kdConfigureIn) (*mcp.CallToolResult, okOut, error) {
 			if in.Hypervisor != "" {
-				if in.Transport != "" {
-					return nil, okOut{}, fmt.Errorf("set transport and hypervisor in separate calls")
-				}
-				msg, err := s.mgr.KDConfigureHypervisor(ctx, in.VMID, in.Hypervisor == "on")
+				msg, err := s.mgr.KDConfigureHypervisor(ctx, in.VMID, in.Hypervisor == "on", in.Transport)
 				return nil, okOut{OK: err == nil, Message: msg}, err
 			}
 			msg, err := s.mgr.KDConfigure(ctx, in.VMID, in.Transport)

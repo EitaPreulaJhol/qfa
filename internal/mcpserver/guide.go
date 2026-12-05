@@ -56,9 +56,9 @@ Without a matching profile, use vm_create with explicit fields and follow the sa
   use hardware breakpoints ('ba e1 ADDR'). crash_report decodes every bugcheck parameter
   (bugcheck.args) from the debugger's own documentation (!analyze -show).
 - Hypervisor (hvix64): kd_configure hypervisor=on, then kd_attach target=hypervisor with a
-  second debugger VM; it reboots the target and breaks in while the hypervisor starts. No
-  public symbols for hv. Resuming after a later break can hang the VM (large kd packets time
-  out on the emulated UART): set breakpoints at the boot break and snapshot before breaking in.
+  second debugger VM; it reboots the target and breaks in while the hypervisor starts, then
+  kd_break/kd_command/g work while Windows runs. No public symbols for hv. transport=net
+  (both calls) is faster but needs a VM created with vbs=true no_hyperv=true.
 - VTL1: kd cannot read or break there. win_sk_trace maps secure call numbers (SSCNs, which
   change between builds) to the NT functions that make them; win_securekernel resolves
   securekernel! symbols; mem_translate/mem_read with VTL1's CR3 (dbg_registers at a VTL1

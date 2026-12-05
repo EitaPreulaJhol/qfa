@@ -9,6 +9,7 @@ package vmm
 // qfa-winhelper.exe over a virtio-serial port (run/ctl.sock).
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -80,6 +81,7 @@ type KD struct {
 	closeOnce    sync.Once
 	bridge       *syndbg.Bridge // syndbg transport only
 	cleanup      func()         // e.g. remove the relay sidecar
+	stateChange  atomic.Bool    // hypervisor over com: the target sent a kdcom state change
 	files        net.Conn       // debugger VM's file port (symbols, dumps)
 }
 
@@ -127,6 +129,10 @@ func (w kdTargetWriter) Write(p []byte) (int, error) {
 	w.k.toTarget.Add(int64(len(p)))
 	return len(p), nil
 }
+
+// kdBreakinBanner is part of what kd prints when the target stops for a
+// break-in (not for a breakpoint or an exception).
+const kdBreakinBanner = "You are seeing this message because you pressed"
 
 // kdcomFramer forwards whole kdcom packets. The hypervisor's debugger polls
 // its UART and drops a packet whose bytes arrive spaced out, as they do
@@ -181,6 +187,48 @@ func kdcomFrameLen(b []byte) int {
 		return 0
 	}
 	return 16 + cnt + 1
+}
+
+// stateChangeTap notes when the target stops: a kdcom state-change packet
+// (leader "0000", type 7) whose NewState is an exception (0x3030). hvix64
+// also sends load-symbols state changes (0x3031) while it starts, which kd
+// acknowledges and lets run.
+type stateChangeTap struct {
+	w    io.Writer
+	seen *atomic.Bool
+	tail []byte
+}
+
+var kdcomStateChange = []byte{'0', '0', '0', '0', 7, 0}
+
+// kdcomExceptionStop reports whether b holds an exception state change; it
+// needs the header (16 bytes) and NewState (4) after the leader.
+func kdcomExceptionStop(b []byte) bool {
+	for off := 0; ; {
+		i := bytes.Index(b[off:], kdcomStateChange)
+		if i < 0 {
+			return false
+		}
+		i += off
+		if len(b) >= i+20 && b[i+16] == 0x30 && b[i+17] == 0x30 && b[i+18] == 0 && b[i+19] == 0 {
+			return true
+		}
+		off = i + 1
+	}
+}
+
+func (t *stateChangeTap) Write(p []byte) (int, error) {
+	if !t.seen.Load() {
+		b := append(t.tail, p...)
+		if kdcomExceptionStop(b) {
+			t.seen.Store(true)
+		}
+		if n := 19; len(b) > n { // a packet start cut at the end
+			b = b[len(b)-n:]
+		}
+		t.tail = append(t.tail[:0], b...)
+	}
+	return t.w.Write(p)
 }
 
 type countWriter struct {
@@ -300,12 +348,24 @@ func (m *Manager) KDAttach(ctx context.Context, targetID string, o KDAttachOptio
 	_, hv := splitKDID(targetID)
 	k := &KD{DebuggerVM: dvm.ID, Transport: o.Transport, AttachedAt: time.Now().UTC(), Hypervisor: hv}
 	if hv {
-		if o.Transport != "com" {
-			return nil, errors.New("the hypervisor debug link is serial only (transport com)")
+		switch o.Transport {
+		case "com":
+			// The target's COM3 (kdhost.sock) carries hvix64's debugger
+			// (bcdedit /hypervisorsettings serial debugport:3).
+			tsock = "kdhost.sock"
+		case "net":
+			// hvix64's KDNET on the target's e1000e (kdnet.sock), which
+			// the kernel's debugger must then not use.
+			if kk := tvm.kdSession(); kk != nil && kk.Transport == "net" {
+				return nil, errors.New("the kernel's kd uses the target's KDNET NIC; attach the hypervisor over com, or the kernel over com")
+			}
+		default:
+			return nil, errors.New("the hypervisor debug link is com or net")
 		}
-		// The target's COM3 (kdhost.sock) carries hvix64's debugger
-		// (bcdedit /hypervisorsettings serial debugport:3).
-		tsock = "kdhost.sock"
+	} else if o.Transport == "net" {
+		if hk := tvm.kdSessionOf(true); hk != nil && hk.Transport == "net" {
+			return nil, errors.New("the hypervisor's kd uses the target's KDNET NIC")
+		}
 	}
 	if o.Transport != "com" {
 		if err := kdnetPrepareDebugger(ctx, dvm); err != nil {
@@ -356,6 +416,37 @@ func (m *Manager) KDAttach(ctx context.Context, targetID string, o KDAttachOptio
 
 	wctx, cancel := context.WithTimeout(ctx, o.Wait)
 	defer cancel()
+	if k.Hypervisor {
+		// Always from boot: a running hypervisor often ignores a new
+		// debugger, and over serial resuming from a break-in sends the
+		// 1.3 KB SetContext packet it may fail to receive; from a break
+		// while it starts, 'g' works.
+		if !k.netLike() {
+			if ready := m.kdWait(wctx, k, kdOpenedRe); !kdOpenedRe.MatchString(ready.Output) {
+				ready.Message = "kd did not open its port; see output"
+				return ready, nil
+			}
+		}
+		// A hypervisor left stopped (an earlier session) connects at once:
+		// take that stop instead of rebooting under a kd sitting at its
+		// prompt, which would not answer the new boot's state changes.
+		pctx, pcancel := context.WithTimeout(ctx, 15*time.Second)
+		k.cmdmu.Lock()
+		res := m.kdWait(pctx, k, kdPromptRe)
+		k.cmdmu.Unlock()
+		pcancel()
+		if res.State != "broken" {
+			res = m.kdHypervisorBoot(ctx, tvm, k)
+		}
+		if res.State != "broken" {
+			res.Message = "the hypervisor did not stop at boot for kd; was it configured with kd_configure hypervisor=on (and the same transport)?"
+			return res, nil
+		}
+		if !o.BreakIn {
+			return m.KDCommand(ctx, targetID, "g", 2*time.Second)
+		}
+		return res, nil
+	}
 	if k.netLike() {
 		// A KDNET target connects to kd by itself.
 		res := m.kdWait(wctx, k, kdLinkedRe)
@@ -380,24 +471,12 @@ func (m *Manager) KDAttach(ctx context.Context, targetID string, o KDAttachOptio
 		ready.Message = "kd did not open its port; see output"
 		return ready, nil
 	}
-	var res *KDResult
-	if k.Hypervisor {
-		// Always from boot: a running hypervisor often ignores a new
-		// debugger, and resuming from a break-in sends the 1.3 KB
-		// SetContext packet it fails to receive; from its initial break,
-		// 'g' needs no such packet.
-		res = m.kdHypervisorBoot(ctx, tvm, k)
-	} else {
-		k.cmdmu.Lock()
-		res = m.kdBreakLocked(wctx, k)
-		k.cmdmu.Unlock()
-	}
+	k.cmdmu.Lock()
+	res := m.kdBreakLocked(wctx, k)
+	k.cmdmu.Unlock()
 	res.Output = ready.Output + res.Output
 	if res.State != "broken" {
 		res.Message = "kd is running but the target did not answer a break-in; is it booted with debugging on COM2?"
-		if k.Hypervisor {
-			res.Message = "the hypervisor did not stop at boot for kd; was it configured with kd_configure hypervisor=on?"
-		}
 		return res, nil
 	}
 	if !o.BreakIn {
@@ -631,6 +710,17 @@ func (m *Manager) KDCommand(ctx context.Context, id, cmd string, wait time.Durat
 	wctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	res := m.kdWait(wctx, k, kdPromptRe)
+	// hvix64 over com: break-in bytes sent while it booted wait in the
+	// UART's buffer, and each stops it again right after a resume. Such a
+	// stop shows kd's break-in banner (a breakpoint does not): resume again.
+	for i := 0; k.Hypervisor && isResume(cmd) && res.State == "broken" && strings.Contains(res.Output, kdBreakinBanner) && i < 10; i++ {
+		k.cursor = k.con.End()
+		if err := k.con.Write([]byte(cmd + "\r\n")); err != nil {
+			return nil, err
+		}
+		k.broken.Store(false)
+		res = m.kdWait(wctx, k, kdPromptRe)
+	}
 	if res.State == "running" && cmd != "" && (!isResume(cmd) || k.Transport == "dump") {
 		res.Message = "no prompt yet; the command may still be running (call again with an empty command)"
 	}
@@ -949,14 +1039,18 @@ func (m *Manager) KDConfigure(ctx context.Context, id, transport string) (string
 func (k *KD) bridgeCopy() {
 	go func() {
 		var w io.Writer = kdTargetWriter{k}
-		if k.Hypervisor {
+		if k.Hypervisor && k.Transport == "com" {
 			w = &kdcomFramer{w: w}
 		}
 		_, _ = io.Copy(w, k.host)
 		k.close()
 	}()
 	go func() {
-		_, _ = io.Copy(countWriter{k.host, &k.toHost}, k.target)
+		var w io.Writer = countWriter{k.host, &k.toHost}
+		if k.Hypervisor && k.Transport == "com" {
+			w = &stateChangeTap{w: w, seen: &k.stateChange}
+		}
+		_, _ = io.Copy(w, k.target)
 		k.close()
 	}()
 }
@@ -1164,5 +1258,30 @@ func (m *Manager) kdHypervisorBoot(ctx context.Context, tvm *VM, k *KD) *KDResul
 	defer cancel()
 	k.cmdmu.Lock()
 	defer k.cmdmu.Unlock()
-	return m.kdBreakLocked(wctx, k)
+	if k.netLike() {
+		return m.kdBreakLocked(wctx, k)
+	}
+	// Send break-ins until hvix64 stops (its first state change): it may
+	// talk before it checks for one, so traffic alone does not mean it
+	// stopped (kdBreakLocked's test); and a break-in byte between packets
+	// makes kdcom ask for a resend, so none may follow kd's handshake.
+	k.cursor = k.con.End()
+	k.stateChange.Store(false)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for !k.stateChange.Load() {
+			_ = k.writeTarget([]byte{kdBreakinByte})
+			select {
+			case <-done:
+				return
+			case <-wctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
+	return m.kdWait(wctx, k, kdPromptRe)
 }

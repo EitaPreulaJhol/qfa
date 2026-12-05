@@ -1,0 +1,102 @@
+qfa: serial rx-fifo-size, a receive buffer that takes whole bursts
+
+Windows' hypervisor debugger (hvix64) polls its UART and gives up on a
+kdcom packet after ~70 ms. QEMU's 16550 hands over 1 byte (FIFO off) or
+up to the trigger level per main-loop round trip, so kd's 1.3 KB packets
+never arrive in time. rx-fifo-size=N (N > 16) buffers up to N bytes
+with or without the FIFO enabled. Default 16: unchanged behaviour.
+
+--- a/include/hw/char/serial.h	2026-12-05 10:13:21.547146352 -0300
++++ b/include/hw/char/serial.h	2026-12-05 10:13:21.558473072 -0300
+@@ -68,6 +68,13 @@
+     Fifo8 xmit_fifo;
+     /* Interrupt trigger level for recv_fifo */
+     uint8_t recv_fifo_itl;
++    /*
++     * qfa: receive buffer size. Above 16 the UART takes all the backend
++     * can give (up to this many bytes), with or without the FIFO enabled,
++     * so a guest polling the port reads a burst at full speed instead of
++     * one main-loop round trip per byte or per 16 bytes.
++     */
++    uint32_t rx_fifo_size;
+ 
+     QEMUTimer *fifo_timeout_timer;
+     int timeout_ipending;           /* timeout interrupt pending state */
+--- a/hw/char/serial.c	2026-12-05 10:13:21.546117388 -0300
++++ b/hw/char/serial.c	2026-12-05 10:13:21.558832448 -0300
+@@ -110,6 +110,11 @@
+ static void serial_receive1(void *opaque, const uint8_t *buf, int size);
+ static void serial_xmit(SerialState *s);
+ 
++static inline bool serial_rx_burst(SerialState *s)
++{
++    return s->rx_fifo_size > UART_FIFO_LENGTH;
++}
++
+ static inline void recv_fifo_put(SerialState *s, uint8_t chr)
+ {
+     /* Receive overruns do not overwrite FIFO contents. */
+@@ -480,12 +485,12 @@
+         if (s->lcr & UART_LCR_DLAB) {
+             ret = extract16(s->divider, 8 * addr, 8);
+         } else {
+-            if(s->fcr & UART_FCR_FE) {
++            if ((s->fcr & UART_FCR_FE) || serial_rx_burst(s)) {
+                 ret = fifo8_is_empty(&s->recv_fifo) ?
+                             0 : fifo8_pop(&s->recv_fifo);
+                 if (fifo8_is_empty(&s->recv_fifo)) {
+                     s->lsr &= ~(UART_LSR_DR | UART_LSR_BI);
+-                } else {
++                } else if (s->fcr & UART_FCR_FE) {
+                     timer_mod(s->fifo_timeout_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->char_transmit_time * 4);
+                 }
+                 s->timeout_ipending = 0;
+@@ -556,6 +561,9 @@
+ 
+ static int serial_can_receive(SerialState *s)
+ {
++    if (serial_rx_burst(s)) {
++        return fifo8_num_free(&s->recv_fifo);
++    }
+     if(s->fcr & UART_FCR_FE) {
+         if (!fifo8_is_full(&s->recv_fifo)) {
+             /*
+@@ -606,14 +614,16 @@
+     if (s->wakeup) {
+         qemu_system_wakeup_request(QEMU_WAKEUP_REASON_OTHER, NULL);
+     }
+-    if(s->fcr & UART_FCR_FE) {
++    if ((s->fcr & UART_FCR_FE) || serial_rx_burst(s)) {
+         int i;
+         for (i = 0; i < size; i++) {
+             recv_fifo_put(s, buf[i]);
+         }
+         s->lsr |= UART_LSR_DR;
+         /* call the timeout receive callback in 4 char transmit time */
+-        timer_mod(s->fifo_timeout_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->char_transmit_time * 4);
++        if (s->fcr & UART_FCR_FE) {
++            timer_mod(s->fifo_timeout_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->char_transmit_time * 4);
++        }
+     } else {
+         if (s->lsr & UART_LSR_DR)
+             s->lsr |= UART_LSR_OE;
+@@ -928,7 +938,10 @@
+ 
+     qemu_chr_fe_set_handlers(&s->chr, serial_can_receive1, serial_receive1,
+                              serial_event, serial_be_change, s, NULL, true);
+-    fifo8_create(&s->recv_fifo, UART_FIFO_LENGTH);
++    if (s->rx_fifo_size < UART_FIFO_LENGTH) {
++        s->rx_fifo_size = UART_FIFO_LENGTH;
++    }
++    fifo8_create(&s->recv_fifo, s->rx_fifo_size);
+     fifo8_create(&s->xmit_fifo, UART_FIFO_LENGTH);
+ }
+ 
+@@ -965,6 +978,7 @@
+     DEFINE_PROP_CHR("chardev", SerialState, chr),
+     DEFINE_PROP_UINT32("baudbase", SerialState, baudbase, 115200),
+     DEFINE_PROP_BOOL("wakeup", SerialState, wakeup, false),
++    DEFINE_PROP_UINT32("rx-fifo-size", SerialState, rx_fifo_size, UART_FIFO_LENGTH),
+ };
+ 
+ static void serial_class_init(ObjectClass *klass, const void *data)

@@ -469,7 +469,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		macOf = o.fork.macOf
 	}
 	if img.OS == "windows" {
-		windowsEnv(env, firstNonEmpty(macOf, id), !o.NoHyperV, o.HvSyndbg)
+		windowsEnv(env, firstNonEmpty(macOf, id), !o.NoHyperV, o.HvSyndbg, o.VBS)
 		if o.VBS {
 			// qemux hides VT-x from Windows guests by default.
 			env["VMX"] = "Y"
@@ -946,10 +946,22 @@ func (vm *VM) onSerialLine(line string, end int64) {
 // Windows, which QEMU refuses to snapshot, so they are listed explicitly.
 const hvFlags = "hv-relaxed,hv-vapic,hv-spinlocks=0x1fff,hv-vpindex,hv-runtime,hv-synic,hv-stimer,hv-time,hv-reset"
 
+// hvSerialOpts gives a VBS VM's COM3 a 4 KiB receive buffer (qfa's QEMU
+// patch 0002): hvix64 polls the port and gives up on a kd packet that does
+// not arrive within ~70 ms, which kd's 1.3 KB packets miss when QEMU's
+// 16550 hands them over a few bytes per main-loop round trip.
+func hvSerialOpts(vbs bool) string {
+	if !vbs {
+		return ""
+	}
+	return ",rx-fifo-size=4096"
+}
+
 // windowsEnv adds the Windows-specific devices:
 //   - COM2 (kd.sock): the target's kernel debug link (bcdedit debugport:2);
 //   - COM3 (kdhost.sock): where kd.exe listens when this VM is a debugger
-//     (its own kernel keeps COM2);
+//     (its own kernel keeps COM2), and the hypervisor's debug port on a VBS
+//     VM (kd_configure hypervisor=on);
 //   - virtio-serial port org.qfa.kd.0 (ctl.sock): kd.exe's console, relayed
 //     by qfa-winhelper.exe;
 //   - virtio-serial port org.qfa.files.0 (files.sock): files from
@@ -959,7 +971,7 @@ const hvFlags = "hv-relaxed,hv-vapic,hv-spinlocks=0x1fff,hv-vpindex,hv-runtime,h
 //   - vmcoreinfo, through which the guest's fwcfg driver hands QEMU the
 //     crash dump header for dump-guest-memory -w (kd_dump);
 //   - an empty virtio-scsi controller (qfascsi) for hot-plugged dump disks.
-func windowsEnv(env map[string]string, id string, hyperV, syndbg bool) {
+func windowsEnv(env map[string]string, id string, hyperV, syndbg, vbs bool) {
 	env["HV"] = "N"
 	env["BOOT_MODE"] = "windows"
 	if hyperV {
@@ -976,7 +988,7 @@ func windowsEnv(env map[string]string, id string, hyperV, syndbg bool) {
 	env["ARGUMENTS"] += " -chardev socket,id=qfakd,path=" + runInGuest + "/kd.sock,server=on,wait=off" +
 		" -device isa-serial,chardev=qfakd,index=1" +
 		" -chardev socket,id=qfakdh,path=" + runInGuest + "/kdhost.sock,server=on,wait=off" +
-		" -device isa-serial,chardev=qfakdh,index=2" +
+		" -device isa-serial,chardev=qfakdh,index=2" + hvSerialOpts(vbs) +
 		" -device virtio-serial-pci,id=qfaser" +
 		" -chardev socket,id=qfactl,path=" + runInGuest + "/ctl.sock,server=on,wait=off" +
 		" -device virtserialport,bus=qfaser.0,chardev=qfactl,name=org.qfa.kd.0" +

@@ -392,7 +392,7 @@ func (m *Manager) WinSecureKernel(ctx context.Context, id string, o SKOptions) (
 // KDConfigureHypervisor turns debugging of the Windows hypervisor (hvix64)
 // on or off: serial on the target's COM3, which qfa bridges to a debugger
 // VM (kd_attach target=hypervisor). It reboots the VM.
-func (m *Manager) KDConfigureHypervisor(ctx context.Context, id string, on bool) (string, error) {
+func (m *Manager) KDConfigureHypervisor(ctx context.Context, id string, on bool, transport string) (string, error) {
 	vm, err := m.Get(id)
 	if err != nil {
 		return "", err
@@ -406,11 +406,36 @@ func (m *Manager) KDConfigureHypervisor(ctx context.Context, id string, on bool)
 	if vm.kdSessionOf(true) != nil {
 		return "", errors.New("the hypervisor's kd is attached; kd_detach target=hypervisor first")
 	}
+	settings := `& bcdedit /hypervisorsettings serial debugport:3 baudrate:115200 | Out-Null; if ($LASTEXITCODE) { throw 'bcdedit /hypervisorsettings failed' }
+& bcdedit /deletevalue '{hypervisorsettings}' hypervisorbusparams 2>&1 | Out-Null`
+	done := "hypervisor debugging on (COM3, 115200)"
+	switch transport {
+	case "", "com":
+	case "net":
+		if on && !vm.NoHyperV {
+			return "", errors.New("the hypervisor's KDNET needs a VM created with vbs=true and no_hyperv=true: with QEMU's Hyper-V enlightenments hvix64 never sends on the e1000e (use transport com, or recreate the VM)")
+		}
+		if on {
+			out, err := psRun(ctx, vm, `& 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\kdnet.exe'`, time.Minute)
+			if err != nil {
+				return "", err
+			}
+			mm := kdnetBusRe.FindStringSubmatch(out)
+			if mm == nil {
+				return "", fmt.Errorf("kdnet.exe does not list the e1000e NIC:\n%s", out)
+			}
+			settings = fmt.Sprintf(`& bcdedit /hypervisorsettings net hostip:%s port:%d key:%s | Out-Null; if ($LASTEXITCODE) { throw 'bcdedit /hypervisorsettings failed' }
+& bcdedit /set '{hypervisorsettings}' hypervisorbusparams %s | Out-Null; if ($LASTEXITCODE) { throw 'bcdedit hypervisorbusparams failed' }
+& bcdedit /set '{hypervisorsettings}' hypervisordhcp no | Out-Null; if ($LASTEXITCODE) { throw 'bcdedit hypervisordhcp failed' }`, kdnetHostIP, kdnetPort, kdnetKey, mm[1])
+			done = fmt.Sprintf("hypervisor debugging on (KDNET on the e1000e at %s, host %s:%d)", mm[1], kdnetHostIP, kdnetPort)
+		}
+	default:
+		return "", errors.New(`the hypervisor's transport is "com" or "net"`)
+	}
 	script := `$ErrorActionPreference='Stop'
-& bcdedit /hypervisorsettings serial debugport:3 baudrate:115200 | Out-Null; if ($LASTEXITCODE) { throw 'bcdedit /hypervisorsettings failed' }
+` + settings + `
 & bcdedit /set '{current}' hypervisordebug on | Out-Null; if ($LASTEXITCODE) { throw 'bcdedit hypervisordebug failed' }
 & bcdedit /set '{current}' hypervisorlaunchtype auto | Out-Null`
-	done := "hypervisor debugging on (COM3, 115200)"
 	if !on {
 		script = `& bcdedit /set '{current}' hypervisordebug off | Out-Null; if ($LASTEXITCODE) { throw 'bcdedit failed' }`
 		done = "hypervisor debugging off"

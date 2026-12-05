@@ -2,6 +2,8 @@ package vmm
 
 import (
 	"fmt"
+	"io"
+	"sync/atomic"
 	"testing"
 )
 
@@ -121,3 +123,24 @@ func TestKDComFramer(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestStateChangeTap(t *testing.T) {
+	var seen atomic.Bool
+	tap := &stateChangeTap{w: io.Discard, seen: &seen}
+	hdr := func(state byte) []byte {
+		return append(append([]byte("0000"), 7, 0, 0xf0, 0, 0, 8, 0x80, 0x80, 1, 2, 0, 0), state, 0x30, 0, 0)
+	}
+	feed := func(b []byte) {
+		for _, c := range b { // split across writes, as from a socket
+			_, _ = tap.Write([]byte{c})
+		}
+	}
+	feed(append([]byte("noise"), hdr(0x31)...)) // load symbols: not a stop
+	if seen.Load() {
+		t.Fatal("load-symbols state change taken for a stop")
+	}
+	feed(hdr(0x30))
+	if !seen.Load() {
+		t.Fatal("exception state change not seen")
+	}
+}

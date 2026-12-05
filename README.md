@@ -537,21 +537,42 @@ call interface (Jagt §7.1; Amar & King, Black Hat 2020).
 
 `kd_configure hypervisor=on` sets `bcdedit /hypervisorsettings serial
 debugport:3` and `hypervisordebug on` on a VBS VM and reboots. Then
-`kd_attach target=hypervisor` with a second debugger VM (~2.5 min): hvix64
-answers a break-in reliably only while it starts, so qfa reboots the target
-and breaks in then (`hv+0x3a69e0`, one processor up, no public symbols);
-`g` lets Windows boot.
-`kd_command`/`kd_break`/`kd_detach` take `target=hypervisor` too;
-`vm_status.hypervisor_kd` shows the link.
+`kd_attach target=hypervisor` with a second debugger VM (~2.5 min): a
+running hvix64 often ignores a new debugger, so qfa reboots the target and
+breaks in while the hypervisor starts (`hv+0x3a69e0`, one processor up, no
+public symbols); `g` lets Windows boot. A hypervisor already stopped (an
+earlier session) is taken as is, without a reboot. After that, `kd_break`,
+`kd_command` (`r`, `db`, `ba`, ...) and `g` work while Windows runs (break
+in 0.4 s, `db` of 4 KB in 0.3 s); `vm_status.hypervisor_kd` shows the link.
 
-hvix64 polls its UART and drops a kd packet whose bytes arrive spaced out,
-as they do from the debugger VM's emulated UART; qfa's link therefore
-forwards whole kdcom packets. Limit: kd's largest packets (`SetContext`,
-1.3 KB, sent when resuming after a break-in) still take QEMU's UART longer
-than hvix64 waits, so `g` after a later break (`kd_break`, a breakpoint)
-can leave the VM spinning in the hypervisor; `kd_attach` again resets it.
-Set breakpoints at the boot break, and take a snapshot before breaking in
-later.
+hvix64 polls its UART and gives up on a kd packet that does not arrive
+within ~70 ms. QEMU's 16550 hands received bytes over a few at a time, one
+main-loop round trip each, so kd's larger packets (`SetContext`, 1.3 KB,
+sent on every `g` after a break-in) never made it and the VM hung in the
+hypervisor. qfa's QEMU therefore carries `patches/0002-serial-rx-fifo-size.patch`:
+`isa-serial,rx-fifo-size=N` buffers up to N received bytes whether or not
+the guest enabled the FIFO, and VBS VMs get `rx-fifo-size=4096` on COM3
+(VMs created before need recreating). The link also forwards whole kdcom
+packets, stops break-ins at the hypervisor's first exception state change
+(a break-in byte between packets makes kdcom ask for a resend), and resumes
+again when a `g` stops on a break-in byte left in the UART's buffer.
+
+**Over the network.** On a VM created with `vbs=true no_hyperv=true`,
+`kd_configure hypervisor=on transport=net` puts hvix64's debugger on the
+VM's e1000e (KDNET, `hypervisorbusparams` pinned, `hypervisordhcp no`) and
+`kd_attach target=hypervisor transport=net` reaches it through the same
+bridge as the kernel's KDNET; the kernel's kd then uses com. With QEMU's
+Hyper-V enlightenments hvix64 never sends on the e1000e (the boot just
+stalls ~4 min). Measured on the same build:
+
+| | serial (patched QEMU) | KDNET |
+|---|---|---|
+| `kd_attach` (reboot + break-in) | ~140 s | ~36 s |
+| break-in while Windows runs | 0.4 s | 0.1 s |
+| `db` 4 KB | 0.3 s | < 0.1 s |
+
+Serial works on any VBS VM (the `securekernel` profile keeps the
+enlightenments); KDNET is faster but needs `no_hyperv`.
 
 ### Building and loading Windows drivers
 
