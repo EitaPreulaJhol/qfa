@@ -76,6 +76,19 @@ type Bugcheck struct {
 	Bucket     string   `json:"failure_bucket,omitempty"`
 	Module     string   `json:"module,omitempty"`
 	Symbol     string   `json:"symbol,omitempty"`
+	// Description and Args come from the debugger's own documentation of
+	// the stop code (!analyze -show CODE P1..P4).
+	Description string        `json:"description,omitempty"`
+	Args        []BugcheckArg `json:"args,omitempty"`
+}
+
+// BugcheckArg is one bugcheck parameter with its documented meaning.
+type BugcheckArg struct {
+	Value   string `json:"value"`
+	Meaning string `json:"meaning"`
+	// Decoded is the matching entry when the meaning is a list of values
+	// (e.g. 0x109's Arg4: "1: Modification of a function or .pdata").
+	Decoded string `json:"decoded,omitempty"`
 }
 
 // SignatureSeen counts the crash_reports with a signature since the server
@@ -825,6 +838,79 @@ func parseAnalyze(out string, bc *Bugcheck) string {
 	return st
 }
 
+var (
+	bcArgRe   = regexp.MustCompile(`^Arg([1-4]):\s*([0-9a-fA-F` + "`" + `]+),?\s*(.*)$`)
+	bcEnumRe  = regexp.MustCompile(`^\s*(?:0x)?([0-9a-fA-F]+)\s*:\s*(\S.*)$`)
+	bcTitleRe = regexp.MustCompile(`^[A-Z0-9_]+ \(([0-9a-fA-F]+)\)$`)
+)
+
+// parseBugcheckDoc reads the stop code documentation that kd prints in
+// !analyze -v and !analyze -show: "NAME (code)", a description, then
+// "Arguments:" with one "ArgN: value, meaning" each, possibly followed by
+// indented lists of values ("1 : Modification of a function").
+func parseBugcheckDoc(out string) (desc string, args []BugcheckArg) {
+	lines := strings.Split(strings.ReplaceAll(out, "\r", ""), "\n")
+	start := -1
+	for i, l := range lines {
+		if bcTitleRe.MatchString(strings.TrimSpace(l)) {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return "", nil
+	}
+	var d []string
+	i := start + 1
+	for ; i < len(lines) && strings.TrimSpace(lines[i]) != "Arguments:"; i++ {
+		if t := strings.TrimSpace(lines[i]); t != "" {
+			d = append(d, t)
+		}
+		if i-start > 60 {
+			return "", nil
+		}
+	}
+	desc = strings.Join(d, " ")
+	var cur *BugcheckArg
+	var enum []string
+	finish := func() {
+		if cur == nil {
+			return
+		}
+		if v, err := strconv.ParseUint(strings.TrimPrefix(cur.Value, "0x"), 16, 64); err == nil {
+			for _, e := range enum {
+				if m := bcEnumRe.FindStringSubmatch(e); m != nil {
+					if n, err := strconv.ParseUint(m[1], 16, 64); err == nil && n == v {
+						cur.Decoded = fmt.Sprintf("0x%x: %s", n, m[2])
+						break
+					}
+				}
+			}
+		}
+		args = append(args, *cur)
+		cur, enum = nil, nil
+	}
+	for i++; i < len(lines); i++ {
+		l := strings.TrimRight(lines[i], " \t")
+		t := strings.TrimSpace(l)
+		if m := bcArgRe.FindStringSubmatch(t); m != nil {
+			finish()
+			cur = &BugcheckArg{Value: "0x" + strings.ToLower(strings.ReplaceAll(m[2], "`", "")), Meaning: m[3]}
+			continue
+		}
+		if cur == nil || t == "" || strings.HasSuffix(t, "kd>") || !(strings.HasPrefix(l, "\t") || strings.HasPrefix(l, " ")) {
+			break
+		}
+		if bcEnumRe.MatchString(t) {
+			enum = append(enum, t)
+		} else if len(enum) == 0 {
+			cur.Meaning += " " + t
+		}
+	}
+	finish()
+	return desc, args
+}
+
 func hexArg(v any) (uint64, bool) {
 	switch x := v.(type) {
 	case json.Number:
@@ -859,17 +945,35 @@ func (m *Manager) windowsCrash(ctx context.Context, vm *VM, ev events.Event, r *
 		}
 	}
 	if vm.kdSession() != nil {
+		// kd's state is only read while a command waits: an empty command
+		// picks up the prompt the bugcheck left (it may still be arriving).
+		if !kdBroken(vm) {
+			_, _ = m.KDCommand(ctx, vm.ID, "", 30*time.Second)
+		}
 		res, err := m.KDCommand(ctx, vm.ID, "!analyze -v", 4*time.Minute)
 		if err != nil {
 			r.Notes = append(r.Notes, "!analyze -v: "+err.Error())
 		} else {
 			r.Report = parseAnalyze(res.Output, bc)
+			bc.Description, bc.Args = parseBugcheckDoc(res.Output)
+		}
+		if len(bc.Args) == 0 && bc.Code != "" && kdBroken(vm) {
+			cmd := "!analyze -show " + strings.TrimPrefix(bc.Code, "0x")
+			for _, p := range bc.Parameters {
+				cmd += " " + strings.TrimPrefix(p, "0x")
+			}
+			if res, err := m.KDCommand(ctx, vm.ID, cmd, time.Minute); err == nil {
+				bc.Description, bc.Args = parseBugcheckDoc(res.Output)
+			}
 		}
 	} else {
 		r.Notes = append(r.Notes, "no kd session: the bucket and stack need one (kd_dump opens the crash dump; then call crash_report again)")
 	}
 	if n, ok := hexArg(bc.Code); ok {
 		bc.Name = bugcheckNames[n]
+		if n == 0x109 && vm.kdSession() != nil {
+			r.Notes = append(r.Notes, "0x109 (PatchGuard) with kd attached: software breakpoints ('bp') in kernel code trigger it when kd was not attached at boot; use hardware breakpoints ('ba e1') or a profile that attaches kd at boot before blaming the driver")
+		}
 	}
 	r.Bugcheck = bc
 	switch {
@@ -891,4 +995,45 @@ func (m *Manager) windowsCrash(ctx context.Context, vm *VM, ev events.Event, r *
 		mod, fn, _ := strings.Cut(bc.Symbol, "!")
 		r.Culprit = &CrashFrame{Function: fn, Module: mod}
 	}
+	if n, _ := hexArg(bc.Code); n == 0x109 {
+		m.patchGuardRegion(ctx, vm, r)
+	}
+}
+
+// patchGuardRegion names what PatchGuard found modified. !analyze buckets
+// 0x109 by whatever driver was on the stack when the check ran (e.g.
+// viogpudo), which is not the culprit; Arg3 is the modified code's address
+// when Arg4 is 0x1 (a function was modified). The signature becomes
+// that function, so the same corruption deduplicates across runs.
+func (m *Manager) patchGuardRegion(ctx context.Context, vm *VM, r *CrashReport) {
+	bc := r.Bugcheck
+	if len(bc.Parameters) != 4 || len(bc.Args) != 4 || !kdBroken(vm) {
+		return
+	}
+	typ, ok := hexArg(bc.Parameters[3])
+	if !ok || typ != 1 { // Arg4 0x1: a function or .pdata was modified
+		return
+	}
+	res, err := m.KDCommand(ctx, vm.ID, "ln "+strings.TrimPrefix(bc.Parameters[2], "0x"), time.Minute)
+	if err != nil {
+		return
+	}
+	sym := lnFirst(res.Output)
+	if sym == "" {
+		return
+	}
+	bc.Args[2].Decoded = "modified code: " + sym
+	r.Signature = fmt.Sprintf("0x109_%x_%s", typ, sym)
+	r.Title = fmt.Sprintf("BUGCHECK 0x109 CRITICAL_STRUCTURE_CORRUPTION: %s modified", sym)
+	mod, fn, _ := strings.Cut(sym, "!")
+	r.Culprit = &CrashFrame{Function: fn, Module: mod}
+	r.Notes = append(r.Notes, fmt.Sprintf("PatchGuard found %s modified; a kd 'bp' there (bl lists them) is the usual cause when kd attached after boot", sym))
+}
+
+// lnFirst returns the symbol kd's "ln" puts at or before the address.
+func lnFirst(out string) string {
+	if m := kdLnRe.FindStringSubmatch(out); m != nil {
+		return m[2]
+	}
+	return ""
 }

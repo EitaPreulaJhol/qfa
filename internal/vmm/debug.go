@@ -736,3 +736,9 @@ func spaced(h string) string {
 	}
 	return sb.String()
 }
+
+// DebugStopped reports whether gdb is attached and holds the guest stopped.
+func (vm *VM) DebugStopped() bool {
+	dbg, err := vm.debugger()
+	return err == nil && !dbg.s.Running()
+}

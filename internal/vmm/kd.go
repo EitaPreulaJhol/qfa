@@ -65,6 +65,9 @@ type KD struct {
 	Transport  string    `json:"transport"` // com | net | syndbg | dump
 	AttachedAt time.Time `json:"attached_at"`
 	DumpFile   string    `json:"dump_file,omitempty"` // host path (dump sessions)
+	// Hypervisor: this session debugs the Windows hypervisor (hvix64) over
+	// the target's COM3 instead of its kernel over COM2.
+	Hypervisor bool `json:"hypervisor,omitempty"`
 
 	target, host net.Conn
 	twmu         sync.Mutex // writes to target
@@ -125,6 +128,61 @@ func (w kdTargetWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// kdcomFramer forwards whole kdcom packets. The hypervisor's debugger polls
+// its UART and drops a packet whose bytes arrive spaced out, as they do
+// from the debugger VM's emulated UART: it then answers every GetVersion
+// with a reset and kd never connects. Bytes outside packets (the 'b'
+// break-in) go through at once.
+type kdcomFramer struct {
+	w    io.Writer
+	pend []byte
+}
+
+const kdcomMaxData = 4096
+
+func (f *kdcomFramer) Write(p []byte) (int, error) {
+	f.pend = append(f.pend, p...)
+	for len(f.pend) > 0 {
+		n := kdcomFrameLen(f.pend)
+		if n == 0 {
+			break // a packet still arriving
+		}
+		if _, err := f.w.Write(f.pend[:n]); err != nil {
+			return 0, err
+		}
+		f.pend = f.pend[n:]
+	}
+	return len(p), nil
+}
+
+// kdcomFrameLen returns how many leading bytes of b form a unit to forward:
+// a whole packet, or 1 for a byte that does not start one; 0 if b starts
+// with a packet that is still incomplete.
+func kdcomFrameLen(b []byte) int {
+	for i, c := range b {
+		if i == 4 {
+			break
+		}
+		if c != b[0] || (c != '0' && c != 'i') {
+			return 1
+		}
+	}
+	if len(b) < 16 {
+		return 0
+	}
+	if b[0] == 'i' { // control packet: no data, no trailer
+		return 16
+	}
+	cnt := int(b[6]) | int(b[7])<<8
+	if cnt > kdcomMaxData {
+		return 1
+	}
+	if len(b) < 16+cnt+1 {
+		return 0
+	}
+	return 16 + cnt + 1
+}
+
 type countWriter struct {
 	w io.Writer
 	n *atomic.Int64
@@ -143,16 +201,54 @@ type KDResult struct {
 	Message string `json:"message,omitempty"`
 }
 
-func (vm *VM) kdSession() *KD {
+// HypervisorSuffix appended to a VM id names the VM's hypervisor kd session
+// (kd tools with target=hypervisor) instead of its kernel's.
+const HypervisorSuffix = "/hv"
+
+// splitKDID returns the VM id and whether the hypervisor session is meant.
+func splitKDID(id string) (string, bool) {
+	if base, ok := strings.CutSuffix(id, HypervisorSuffix); ok {
+		return base, true
+	}
+	return id, false
+}
+
+// kdOf returns the VM and the kd session an id (possibly with
+// HypervisorSuffix) names.
+func (m *Manager) kdOf(id string) (*VM, *KD, bool, error) {
+	base, hv := splitKDID(id)
+	vm, err := m.Get(base)
+	if err != nil {
+		return nil, nil, hv, err
+	}
+	return vm, vm.kdSessionOf(hv), hv, nil
+}
+
+func (vm *VM) kdSession() *KD { return vm.kdSessionOf(false) }
+
+func (vm *VM) kdSessionOf(hv bool) *KD {
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
+	if hv {
+		return vm.hvkd
+	}
 	return vm.kd
 }
 
+// killKD ends both kd sessions (the VM is going away).
 func (vm *VM) killKD() {
+	vm.killKDOf(false)
+	vm.killKDOf(true)
+}
+
+func (vm *VM) killKDOf(hv bool) {
 	vm.mu.Lock()
 	k := vm.kd
-	vm.kd = nil
+	if hv {
+		k, vm.hvkd = vm.hvkd, nil
+	} else {
+		vm.kd = nil
+	}
 	vm.mu.Unlock()
 	if k != nil {
 		k.close()
@@ -201,7 +297,16 @@ func (m *Manager) KDAttach(ctx context.Context, targetID string, o KDAttachOptio
 
 	kdArgs := []string{"-k", "com:port=com3,baud=115200"}
 	tsock, hsock := "kd.sock", "kdhost.sock"
-	k := &KD{DebuggerVM: dvm.ID, Transport: o.Transport, AttachedAt: time.Now().UTC()}
+	_, hv := splitKDID(targetID)
+	k := &KD{DebuggerVM: dvm.ID, Transport: o.Transport, AttachedAt: time.Now().UTC(), Hypervisor: hv}
+	if hv {
+		if o.Transport != "com" {
+			return nil, errors.New("the hypervisor debug link is serial only (transport com)")
+		}
+		// The target's COM3 (kdhost.sock) carries hvix64's debugger
+		// (bcdedit /hypervisorsettings serial debugport:3).
+		tsock = "kdhost.sock"
+	}
 	if o.Transport != "com" {
 		if err := kdnetPrepareDebugger(ctx, dvm); err != nil {
 			return nil, err
@@ -275,12 +380,24 @@ func (m *Manager) KDAttach(ctx context.Context, targetID string, o KDAttachOptio
 		ready.Message = "kd did not open its port; see output"
 		return ready, nil
 	}
-	k.cmdmu.Lock()
-	res := m.kdBreakLocked(wctx, k)
-	k.cmdmu.Unlock()
+	var res *KDResult
+	if k.Hypervisor {
+		// Always from boot: a running hypervisor often ignores a new
+		// debugger, and resuming from a break-in sends the 1.3 KB
+		// SetContext packet it fails to receive; from its initial break,
+		// 'g' needs no such packet.
+		res = m.kdHypervisorBoot(ctx, tvm, k)
+	} else {
+		k.cmdmu.Lock()
+		res = m.kdBreakLocked(wctx, k)
+		k.cmdmu.Unlock()
+	}
 	res.Output = ready.Output + res.Output
 	if res.State != "broken" {
 		res.Message = "kd is running but the target did not answer a break-in; is it booted with debugging on COM2?"
+		if k.Hypervisor {
+			res.Message = "the hypervisor did not stop at boot for kd; was it configured with kd_configure hypervisor=on?"
+		}
 		return res, nil
 	}
 	if !o.BreakIn {
@@ -291,6 +408,7 @@ func (m *Manager) KDAttach(ctx context.Context, targetID string, o KDAttachOptio
 
 // kdVMs checks a target/debugger VM pair for a new kd session.
 func (m *Manager) kdVMs(targetID, debuggerID string) (tvm, dvm *VM, err error) {
+	targetID, hv := splitKDID(targetID)
 	if tvm, err = m.Get(targetID); err != nil {
 		return nil, nil, err
 	}
@@ -305,12 +423,18 @@ func (m *Manager) kdVMs(targetID, debuggerID string) (tvm, dvm *VM, err error) {
 			return nil, nil, fmt.Errorf("VM %s is not a Windows VM", v.ID)
 		}
 	}
-	if tvm.kdSession() != nil {
-		return nil, nil, errors.New("kd is already attached to this VM; use kd_detach first")
+	if tvm.kdSessionOf(hv) != nil {
+		return nil, nil, fmt.Errorf("kd is already attached to this VM's %s; use kd_detach first", strings.TrimSpace(kdWhat(hv)))
 	}
 	for _, v := range m.List() {
-		if k := v.kdSession(); k != nil && k.DebuggerVM == dvm.ID {
-			return nil, nil, fmt.Errorf("VM %s is already the debugger of VM %s", dvm.ID, v.ID)
+		for _, h := range []bool{false, true} {
+			k := v.kdSessionOf(h)
+			if k != nil && k.DebuggerVM == dvm.ID {
+				return nil, nil, fmt.Errorf("VM %s is already the debugger of VM %s", dvm.ID, v.ID)
+			}
+			if hv && k != nil && k.DebuggerVM == tvm.ID && k.Transport == "com" {
+				return nil, nil, fmt.Errorf("VM %s debugs VM %s over its COM3, which a hypervisor session needs", tvm.ID, v.ID)
+			}
 		}
 	}
 	return tvm, dvm, nil
@@ -413,13 +537,17 @@ func (m *Manager) kdStart(ctx context.Context, tvm, dvm *VM, k *KD, kdArgs, fetc
 		return fmt.Errorf("start kd: %w", err)
 	}
 	tvm.mu.Lock()
-	tvm.kd = k
+	if k.Hypervisor {
+		tvm.hvkd = k
+	} else {
+		tvm.kd = k
+	}
 	tvm.mu.Unlock()
 	detail := "kd running in VM " + dvm.ID
 	if k.Transport == "dump" {
 		detail = "kd opened a dump of this VM in VM " + dvm.ID
 	}
-	tvm.Events.Publish(events.Event{Class: ClassDebug, Type: "kd_attached", Source: "qfa", Detail: detail})
+	tvm.Events.Publish(events.Event{Class: ClassDebug, Type: "kd_attached", Source: "qfa", Detail: kdWhat(k.Hypervisor) + detail})
 	return nil
 }
 
@@ -471,11 +599,10 @@ func (m *Manager) kdWait(ctx context.Context, k *KD, re *regexp.Regexp) *KDResul
 // KDCommand runs a kd command and waits for the next prompt. An empty command
 // just reads output (e.g. after "g", to wait for a breakpoint).
 func (m *Manager) KDCommand(ctx context.Context, id, cmd string, wait time.Duration) (*KDResult, error) {
-	vm, err := m.Get(id)
+	vm, k, _, err := m.kdOf(id)
 	if err != nil {
 		return nil, err
 	}
-	k := vm.kdSession()
 	if k == nil {
 		return nil, errors.New("kd is not attached to this VM; use kd_attach")
 	}
@@ -535,11 +662,10 @@ func lastLine(s string) string {
 
 // KDBreak breaks into a running target by sending the kdcom break-in byte.
 func (m *Manager) KDBreak(ctx context.Context, id string, wait time.Duration) (*KDResult, error) {
-	vm, err := m.Get(id)
+	_, k, _, err := m.kdOf(id)
 	if err != nil {
 		return nil, err
 	}
-	k := vm.kdSession()
 	if k == nil {
 		return nil, errors.New("kd is not attached to this VM; use kd_attach")
 	}
@@ -620,11 +746,10 @@ func (m *Manager) kdBreakLocked(ctx context.Context, k *KD) *KDResult {
 // VM and drops the link. The target keeps running with debugging enabled and
 // no debugger (a later breakpoint or bugcheck waits for one).
 func (m *Manager) KDDetach(ctx context.Context, id string) (string, error) {
-	vm, err := m.Get(id)
+	vm, k, hv, err := m.kdOf(id)
 	if err != nil {
 		return "", err
 	}
-	k := vm.kdSession()
 	if k == nil {
 		return "kd was not attached", nil
 	}
@@ -657,8 +782,8 @@ func (m *Manager) KDDetach(ctx context.Context, id string) (string, error) {
 			}()
 		}
 	}
-	vm.killKD()
-	vm.Events.Publish(events.Event{Class: ClassDebug, Type: "kd_detached", Source: "qfa"})
+	vm.killKDOf(hv)
+	vm.Events.Publish(events.Event{Class: ClassDebug, Type: "kd_detached", Source: "qfa", Detail: kdWhat(hv)})
 	return msg, nil
 }
 
@@ -674,8 +799,11 @@ type KDStatus struct {
 	ToDebugger int64     `json:"bytes_to_debugger"`
 }
 
-func (vm *VM) KDStatus() KDStatus {
-	k := vm.kdSession()
+func (vm *VM) KDStatus() KDStatus { return vm.KDStatusOf(false) }
+
+// KDStatusOf describes the kernel (hv=false) or hypervisor kd session.
+func (vm *VM) KDStatusOf(hv bool) KDStatus {
+	k := vm.kdSessionOf(hv)
 	if k == nil {
 		return KDStatus{}
 	}
@@ -691,19 +819,18 @@ func (vm *VM) KDStatus() KDStatus {
 // snapshot restore, which replaces the target's side of the kdcom session).
 // It reports whether a session existed.
 func (m *Manager) KDDrop(ctx context.Context, id string) bool {
-	vm, err := m.Get(id)
+	vm, k, hv, err := m.kdOf(id)
 	if err != nil {
 		return false
 	}
-	k := vm.kdSession()
 	if k == nil || k.Transport == "dump" {
 		return false // a dump does not depend on the VM's current state
 	}
 	if dvm, err := m.Get(k.DebuggerVM); err == nil {
 		_, _ = dvm.QGA().Exec(ctx, `C:\Windows\System32\taskkill.exe`, []string{"/f", "/im", "kd.exe"}, nil, 4096)
 	}
-	vm.killKD()
-	vm.Events.Publish(events.Event{Class: ClassDebug, Type: "kd_detached", Source: "qfa", Detail: "dropped for snapshot restore"})
+	vm.killKDOf(hv)
+	vm.Events.Publish(events.Event{Class: ClassDebug, Type: "kd_detached", Source: "qfa", Detail: kdWhat(hv) + "dropped for snapshot restore"})
 	return true
 }
 
@@ -821,7 +948,11 @@ func (m *Manager) KDConfigure(ctx context.Context, id, transport string) (string
 // bridgeCopy bridges a byte-stream link (serial, or stream-netdev frames).
 func (k *KD) bridgeCopy() {
 	go func() {
-		_, _ = io.Copy(kdTargetWriter{k}, k.host)
+		var w io.Writer = kdTargetWriter{k}
+		if k.Hypervisor {
+			w = &kdcomFramer{w: w}
+		}
+		_, _ = io.Copy(w, k.host)
 		k.close()
 	}()
 	go func() {
@@ -943,4 +1074,95 @@ func waitAgent(ctx context.Context, vm *VM, timeout time.Duration) error {
 		}
 		time.Sleep(3 * time.Second)
 	}
+}
+
+// KDReboot reboots a Windows target with kd attached, so that the debugger
+// is present while the kernel boots. PatchGuard only initializes when no
+// debugger is attached at boot; with one, software breakpoints ("bp") in
+// kernel code are safe (attached later, they lead to a 0x109 bugcheck
+// minutes after). Boot-time breaks are resumed; the session stays attached.
+func (m *Manager) KDReboot(ctx context.Context, id string, timeout time.Duration) error {
+	vm, err := m.Get(id)
+	if err != nil {
+		return err
+	}
+	k := vm.kdSession()
+	if k == nil || k.Transport == "dump" {
+		return errors.New("kd is not attached to this VM's kernel")
+	}
+	if k.broken.Load() {
+		if _, err := m.KDCommand(ctx, id, "g", 2*time.Second); err != nil {
+			return err
+		}
+	}
+	after := vm.Events.Last()
+	vm.Events.Publish(events.Event{Class: events.ClassLifecycle, Type: "reboot_requested", Source: "qfa", Detail: "kd attached at boot"})
+	if _, err := vm.QGA().Exec(ctx, `C:\Windows\System32\shutdown.exe`, []string{"/r", "/t", "0"}, nil, 4096); err != nil {
+		return err
+	}
+	wctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if ev := vm.Events.Wait(wctx, after, []string{"reset"}); ev == nil {
+		return fmt.Errorf("no reset within %s", timeout)
+	}
+	for i := 0; wctx.Err() == nil; i++ {
+		// A break during boot (an initial breakpoint, a debug print
+		// asking for input) would hold the boot: look for kd's prompt.
+		if i%5 == 4 {
+			m.KDCommand(wctx, id, "", time.Second)
+		}
+		if k.broken.Load() {
+			m.KDCommand(wctx, id, "g", 2*time.Second)
+		}
+		pctx, pcancel := context.WithTimeout(wctx, 5*time.Second)
+		err := vm.QGA().Ping(pctx)
+		pcancel()
+		if err == nil {
+			time.Sleep(5 * time.Second)
+			return nil
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return fmt.Errorf("the guest agent did not answer within %s after the reboot", timeout)
+}
+
+// kdWhat prefixes event details of hypervisor sessions.
+func kdWhat(hv bool) string {
+	if hv {
+		return "hypervisor: "
+	}
+	return ""
+}
+
+// kdHypervisorBoot reboots the target with kd on the hypervisor's port and
+// breaks in while hvix64 starts: it answers a break-in then (and resuming
+// from that break works), not reliably once Windows runs. A target whose
+// agent does not answer (e.g. hung in an earlier hypervisor session) is
+// reset.
+func (m *Manager) kdHypervisorBoot(ctx context.Context, tvm *VM, k *KD) *KDResult {
+	tvm.Events.Publish(events.Event{Class: events.ClassLifecycle, Type: "reboot_requested", Source: "qfa",
+		Detail: "hypervisor debugging attaches at boot"})
+	after := tvm.Events.Last()
+	reset := func() {
+		if q, err := tvm.QMP(); err == nil {
+			_ = q.Execute(ctx, "system_reset", nil, nil)
+		}
+	}
+	qctx, qcancel := context.WithTimeout(ctx, 15*time.Second)
+	_, err := tvm.QGA().Exec(qctx, `C:\Windows\System32\shutdown.exe`, []string{"/r", "/t", "0"}, nil, 4096)
+	qcancel()
+	if err != nil {
+		reset()
+	}
+	rctx, rcancel := context.WithTimeout(ctx, 3*time.Minute)
+	ev := tvm.Events.Wait(rctx, after, []string{"reset"})
+	rcancel()
+	if ev == nil {
+		reset() // Windows did not get to restart
+	}
+	wctx, cancel := context.WithTimeout(ctx, 8*time.Minute)
+	defer cancel()
+	k.cmdmu.Lock()
+	defer k.cmdmu.Unlock()
+	return m.kdBreakLocked(wctx, k)
 }

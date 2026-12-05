@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"qfa/internal/gdbmi"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -138,12 +140,14 @@ func (m *Manager) SaveSnapshot(ctx context.Context, id, name string, overwrite b
 	if err != nil {
 		return 0, err
 	}
+	meta := SnapMeta{SK: vm.currentSK(), DebugStop: vm.debugStop(ctx)}
 	q, _ := vm.QMP()
 	start := time.Now()
 	if err := q.RunJob(ctx, "snapshot-save", map[string]any{"tag": name, "vmstate": nodes[0], "devices": nodes}); err != nil {
 		return 0, err
 	}
 	d := time.Since(start)
+	vm.setSnapMeta(name, meta)
 	vm.Events.Publish(events.Event{Class: events.ClassSnapshot, Type: "snapshot_saved", Source: "qfa",
 		Detail: fmt.Sprintf("%s (%s)", name, d.Round(time.Millisecond))})
 	return d, nil
@@ -169,8 +173,13 @@ func (m *Manager) LoadSnapshot(ctx context.Context, id, name string) (time.Durat
 	if err != nil {
 		return 0, err
 	}
+	meta := vm.readSnapMeta()[name]
 	q, _ := vm.QMP()
 	start := time.Now()
+	if meta.DebugStop != "" {
+		// Taken at a debugger stop: stay paused there for dbg_attach.
+		_ = q.Execute(ctx, "stop", nil, nil)
+	}
 	if err := q.RunJob(ctx, "snapshot-load", map[string]any{"tag": name, "vmstate": nodes[0], "devices": nodes}); err != nil {
 		return 0, err
 	}
@@ -179,10 +188,11 @@ func (m *Manager) LoadSnapshot(ctx context.Context, id, name string) (time.Durat
 	var st struct {
 		Status string `json:"status"`
 	}
-	if q.Execute(ctx, "query-status", nil, &st) == nil && st.Status != "running" && st.Status != "paused" {
+	if meta.DebugStop == "" && q.Execute(ctx, "query-status", nil, &st) == nil && st.Status != "running" && st.Status != "paused" {
 		_ = q.Execute(ctx, "cont", nil, nil)
 	}
 	d := time.Since(start)
+	vm.restoreSnapSK(meta)
 	vm.Events.Publish(events.Event{Class: events.ClassSnapshot, Type: "snapshot_restored", Source: "qfa",
 		Detail: fmt.Sprintf("%s (%s)", name, d.Round(time.Millisecond))})
 	return d, nil
@@ -199,7 +209,11 @@ func (m *Manager) DeleteSnapshot(ctx context.Context, id, name string) error {
 		return err
 	}
 	q, _ := vm.QMP()
-	return q.RunJob(ctx, "snapshot-delete", map[string]any{"tag": name, "devices": nodes})
+	if err := q.RunJob(ctx, "snapshot-delete", map[string]any{"tag": name, "devices": nodes}); err != nil {
+		return err
+	}
+	vm.setSnapMeta(name, SnapMeta{})
+	return nil
 }
 
 // Screenshot returns a PNG of the VM display.
@@ -219,4 +233,35 @@ func (m *Manager) Screenshot(ctx context.Context, id string) ([]byte, error) {
 	p := filepath.Join(vm.RunDir(), name)
 	defer os.Remove(p)
 	return os.ReadFile(p)
+}
+
+// SnapshotDebugStop returns where gdb held the guest when snapshot name was
+// taken ("" if it was not stopped by gdb).
+func (vm *VM) SnapshotDebugStop(name string) string { return vm.readSnapMeta()[name].DebugStop }
+
+// debugStop describes the instruction gdb holds the guest stopped at, or ""
+// when no debugger is attached or the guest runs.
+func (vm *VM) debugStop(ctx context.Context) string {
+	dbg, err := vm.debugger()
+	if err != nil || dbg.s.Running() {
+		return ""
+	}
+	rip, err := evalRIP(ctx, dbg)
+	if err != nil || rip == "" {
+		return "stopped"
+	}
+	return "rip " + rip
+}
+
+func evalRIP(ctx context.Context, dbg *Debugger) (string, error) {
+	rec, _, err := dbg.s.Exec(ctx, "-data-evaluate-expression "+gdbmi.Quote("(unsigned long long)$pc"))
+	if err != nil {
+		return "", err
+	}
+	v, _ := rec.Data["value"].(string)
+	n, err := strconv.ParseUint(v, 10, 64)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("0x%x", n), nil
 }

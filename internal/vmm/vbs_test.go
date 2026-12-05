@@ -1,6 +1,9 @@
 package vmm
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 func TestParseSKLine(t *testing.T) {
 	sk, ok := parseSKLine("SecureKernel virtual image base = 0xFFFFF8062E429000 Image size = 0x175000 Entry point = 0xFFFFF8062E4B03C8\r")
@@ -36,3 +39,85 @@ func TestKDSymbols(t *testing.T) {
 		t.Fatalf("got %q", mm)
 	}
 }
+
+func TestLnTarget(t *testing.T) {
+	out := "(fffff807`eb4c1200)   nt!VslCreateSecureSection+0x5c   |  (fffff807`eb4c1400)   nt!VslOther\r\n"
+	mm := kdLnRe.FindAllStringSubmatch(out, -1)
+	if len(mm) != 2 {
+		t.Fatalf("got %q", mm)
+	}
+	if a, ok := lnTarget(mm[0][1], mm[0][2]); !ok || a != "0xfffff807eb4c125c" || mm[0][2] != "nt!VslCreateSecureSection+0x5c" {
+		t.Fatalf("got %s %v", a, ok)
+	}
+	if a, _ := lnTarget(mm[1][1], mm[1][2]); a != "0xfffff807eb4c1400" {
+		t.Fatalf("got %s", a)
+	}
+}
+
+func TestWalk(t *testing.T) {
+	// cr3 -> PML4 at 0x1000, PDPT at 0x2000, PD at 0x3000 (2M page), PT at 0x4000.
+	mem := map[uint64]uint64{}
+	va := uint64(0xfffff8062e43c7f0)
+	i4, i3, i2, i1 := (va>>39)&0x1ff, (va>>30)&0x1ff, (va>>21)&0x1ff, (va>>12)&0x1ff
+	mem[0x1000+i4*8] = 0x2000 | 0x3
+	mem[0x2000+i3*8] = 0x3000 | 0x3
+	mem[0x3000+i2*8] = 0x4000 | 0x3
+	mem[0x4000+i1*8] = 0x8000000000777000 | 0x1 // read-only, NX
+	read := func(pa uint64) (uint64, error) { return mem[pa], nil }
+	w, err := walk(0x1002, va, read) // PCID bits in CR3 are ignored
+	if err != nil || w.PA != "0x7777f0" || w.PageSize != "4K" || w.Writable || !w.NX || len(w.Steps) != 4 {
+		t.Fatalf("4K: %+v %v", w, err)
+	}
+	mem[0x3000+i2*8] = 0x40000000 | 0x83 // 2M page
+	if w, _ := walk(0x1000, va, read); w.PA != fmt.Sprintf("0x%x", 0x40000000|va&0x1fffff) || w.PageSize != "2M" || !w.Writable {
+		t.Fatalf("2M: %+v", w)
+	}
+	delete(mem, 0x2000+i3*8)
+	if w, _ := walk(0x1000, va, read); w.PA != "" || w.Fault != "PDPTE not present" {
+		t.Fatalf("fault: %+v", w)
+	}
+}
+
+func TestSplitKDID(t *testing.T) {
+	if id, hv := splitKDID("abcd1234"); id != "abcd1234" || hv {
+		t.Fatal(id, hv)
+	}
+	if id, hv := splitKDID("abcd1234" + HypervisorSuffix); id != "abcd1234" || !hv {
+		t.Fatal(id, hv)
+	}
+}
+
+func TestHMPCR3(t *testing.T) {
+	out := "CPU#0\nRAX=0 RBX=0\nCR0=80010031 CR2=000002f648912030 CR3=0000000100fc5000 CR4=000422e0\n" +
+		"CPU#1\nCR0=80010031 CR2=000001d2048b4000 CR3=0000000114736000 CR4=000422e0\n"
+	all := hmpCR3Re.FindAllStringSubmatch(out, -1)
+	if len(all) != 2 || all[0][1] != "0000000100fc5000" || all[1][1] != "0000000114736000" {
+		t.Fatalf("got %v", all)
+	}
+}
+
+func TestKDComFramer(t *testing.T) {
+	var out [][]byte
+	f := &kdcomFramer{w: writerFunc(func(p []byte) (int, error) {
+		out = append(out, append([]byte(nil), p...))
+		return len(p), nil
+	})}
+	ctrl := append([]byte("iiii"), 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	data := append([]byte("0000"), 2, 0, 3, 0, 1, 0, 0x80, 0x80, 6, 0, 0, 0, 1, 2, 3, 0xaa)
+	stream := append(append([]byte{'b'}, ctrl...), data...)
+	for _, c := range stream { // byte by byte, as from a UART
+		if _, err := f.Write([]byte{c}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(out) != 3 || string(out[0]) != "b" || len(out[1]) != 16 || len(out[2]) != len(data) {
+		t.Fatalf("got %d writes: %q", len(out), out)
+	}
+	if kdcomFrameLen([]byte("00i")) != 1 || kdcomFrameLen([]byte("000")) != 0 {
+		t.Fatal("leader handling")
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

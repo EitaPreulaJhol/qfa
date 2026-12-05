@@ -225,6 +225,16 @@ func (s *Server) createProfile(ctx context.Context, in createIn) (createOut, err
 		po.KD = tail(r.Output, 1500)
 		timed("kd_attach", t)
 		step("kd attached over %s from %s; target running", transport, dbgVM.ID)
+		// With kd present at boot PatchGuard stays off, so 'bp' in kernel
+		// code is safe. win_securekernel reboots with kd attached anyway.
+		if !p.SecureKernel {
+			t := time.Now()
+			if err := s.mgr.KDReboot(ctx, vm.ID, 10*time.Minute); err != nil {
+				return fail(fmt.Errorf("reboot with kd attached: %w", err))
+			}
+			timed("kd_boot", t)
+			step("rebooted with kd attached (PatchGuard off: software breakpoints are safe)")
+		}
 	}
 
 	if p.SecureKernel {
@@ -293,6 +303,13 @@ type winSKIn struct {
 	WaitS   int      `json:"wait_s,omitempty" jsonschema:"timeout for the reboot (default 600, max 1800)"`
 }
 
+type winSKTraceIn struct {
+	VMID    string `json:"vm_id" jsonschema:"Windows VM id (VBS running, kd attached, gdb not attached)"`
+	Seconds int    `json:"seconds,omitempty" jsonschema:"how long to trace (default 30, max 600); with shell, its timeout"`
+	MaxHits int    `json:"max_hits,omitempty" jsonschema:"stop counting after this many calls (default 5000)"`
+	Shell   string `json:"shell,omitempty" jsonschema:"cmd.exe command run in the guest while tracing (the trace ends with it), to see which secure calls an action makes"`
+}
+
 func (s *Server) registerProfiles() {
 	ro := &mcp.ToolAnnotations{ReadOnlyHint: true}
 	addTool(s, &mcp.Tool{Name: "vm_profiles", Description: "List the VM profiles: standard setups that vm_create profile=NAME builds in one call (image, kernel preset, network, debugger VM with kd, VBS, snapshot 'clean'), each with a playbook of next steps. Start here to pick the setup for a task. Custom profiles: JSON files in custom_dir.", Annotations: ro},
@@ -318,6 +335,13 @@ func (s *Server) registerProfiles() {
 	addTool(s, &mcp.Tool{Name: "win_vbs", Description: "Virtualization-Based Security in a Windows VM: status (Win32_DeviceGuard: vbs off / configured / running, hypervisor, services such as HVCI), enable or disable (registry + hypervisorlaunchtype, then a reboot, ~2-3 min). enable needs a VM created with vbs=true (VT-x exposed). Profile securekernel does all of this."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in winVBSIn) (*mcp.CallToolResult, *vmm.VBSResult, error) {
 			r, err := s.mgr.WinVBS(ctx, in.VMID, vmm.WinVBSOptions{Action: in.Action, HVCI: in.HVCI})
+			return nil, r, err
+		})
+
+	addTool(s, &mcp.Tool{Name: "win_sk_trace", Description: "Trace the secure calls (VTL0 -> VTL1) Windows makes: counts per secure service call number (SSCN), with the NT functions that made them (e.g. nt!VslCreateSecureSection+0x5c), over a time window or while a guest command runs. A gdb hardware breakpoint on nt!VslpEnterIumSecureMode counts calls without stopping the guest; kd names the callers. SSCNs change between Windows builds: this maps them on the guest's own build. Use it to find the secure service an action reaches before setting VTL1 breakpoints (win_securekernel, dbg_break hardware=true)."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in winSKTraceIn) (*mcp.CallToolResult, *vmm.SKTraceResult, error) {
+			r, err := s.mgr.WinSKTrace(ctx, in.VMID, vmm.SKTraceOptions{Duration: time.Duration(capInt(in.Seconds, 30, 600)) * time.Second,
+				MaxHits: in.MaxHits, Shell: in.Shell})
 			return nil, r, err
 		})
 

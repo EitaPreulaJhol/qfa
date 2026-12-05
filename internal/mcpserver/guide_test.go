@@ -34,3 +34,14 @@ func TestApplyProfile(t *testing.T) {
 		t.Fatalf("got %+v", in)
 	}
 }
+
+func TestKDID(t *testing.T) {
+	for in, want := range map[string]string{"": "v", "kernel": "v", "hypervisor": "v/hv"} {
+		if got, err := kdID("v", in); err != nil || got != want {
+			t.Errorf("%q: %q %v", in, got, err)
+		}
+	}
+	if _, err := kdID("v", "vtl1"); err == nil {
+		t.Error("accepted vtl1")
+	}
+}

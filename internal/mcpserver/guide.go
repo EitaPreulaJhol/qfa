@@ -48,6 +48,32 @@ Without a matching profile, use vm_create with explicit fields and follow the sa
   is debugged through QEMU's gdbstub with hardware breakpoints (dbg_attach + dbg_break
   hardware=true) at the addresses win_securekernel resolves. Detach one debugger before
   using the other when they would both stop the guest.
+
+## Windows debugging pitfalls
+- PatchGuard: a software breakpoint ('bp') in nt or another protected image, set by a kd
+  that was not attached at boot, leads to bugcheck 0x109 minutes later. Profiles reboot the
+  target with kd attached (PatchGuard off); kd_attach at_boot=true does the same. Otherwise
+  use hardware breakpoints ('ba e1 ADDR'). crash_report decodes every bugcheck parameter
+  (bugcheck.args) from the debugger's own documentation (!analyze -show).
+- Hypervisor (hvix64): kd_configure hypervisor=on, then kd_attach target=hypervisor with a
+  second debugger VM; it reboots the target and breaks in while the hypervisor starts. No
+  public symbols for hv. Resuming after a later break can hang the VM (large kd packets time
+  out on the emulated UART): set breakpoints at the boot break and snapshot before breaking in.
+- VTL1: kd cannot read or break there. win_sk_trace maps secure call numbers (SSCNs, which
+  change between builds) to the NT functions that make them; win_securekernel resolves
+  securekernel! symbols; mem_translate/mem_read with VTL1's CR3 (dbg_registers at a VTL1
+  breakpoint) read its memory after the guest went back to VTL0. snapshot_create while gdb
+  holds the guest at a VTL1 breakpoint saves that stop; snapshot_restore brings it back paused
+  there (dbg_attach, change the input, dbg_continue): replay one secure call many times.
+
+## Further reading (VBS, Secure Kernel)
+- A. Ionescu, "Battle of the SKM and IUM" (Black Hat 2015): VSM, SKM and IUM design.
+- S. Amar, "VBS and VSM Internals" (BlueHat IL 2018); S. Amar & D. King, "Breaking VSM by
+  Attacking SecureKernel" (Black Hat 2020): the secure call interface and its bugs.
+- ERNW, "Virtual Secure Mode: architecture, initialization, communication interfaces";
+  BSI, "Work Package 6: Virtual Secure Mode": independent analyses of VTL calls and SSCNs.
+- J. Jagt, "Analysis of Windows Secure Kernel security bugs" (Radboud MSc, 2025): the
+  QEMU/KVM setup qfa automates, and snapshot-based fuzzing of IumInvokeSecureService.
 `
 
 // renderGuide returns the guide with the current profiles.

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -385,4 +387,97 @@ func (m *Manager) WinSecureKernel(ctx context.Context, id string, o SKOptions) (
 	msgs = append(msgs, "kd has securekernel symbols loaded (x securekernel!..., ln ADDR); break in VTL1 with dbg_attach + dbg_break location=*ADDR hardware=true (software breakpoints do not work there)")
 	res.Message = strings.Join(msgs, "; ")
 	return res, nil
+}
+
+// KDConfigureHypervisor turns debugging of the Windows hypervisor (hvix64)
+// on or off: serial on the target's COM3, which qfa bridges to a debugger
+// VM (kd_attach target=hypervisor). It reboots the VM.
+func (m *Manager) KDConfigureHypervisor(ctx context.Context, id string, on bool) (string, error) {
+	vm, err := m.Get(id)
+	if err != nil {
+		return "", err
+	}
+	if vm.OS != "windows" {
+		return "", errors.New("not a Windows VM")
+	}
+	if on && !vm.VBS {
+		return "", errors.New("the Windows hypervisor needs VT-x: create the VM with vbs=true")
+	}
+	if vm.kdSessionOf(true) != nil {
+		return "", errors.New("the hypervisor's kd is attached; kd_detach target=hypervisor first")
+	}
+	script := `$ErrorActionPreference='Stop'
+& bcdedit /hypervisorsettings serial debugport:3 baudrate:115200 | Out-Null; if ($LASTEXITCODE) { throw 'bcdedit /hypervisorsettings failed' }
+& bcdedit /set '{current}' hypervisordebug on | Out-Null; if ($LASTEXITCODE) { throw 'bcdedit hypervisordebug failed' }
+& bcdedit /set '{current}' hypervisorlaunchtype auto | Out-Null`
+	done := "hypervisor debugging on (COM3, 115200)"
+	if !on {
+		script = `& bcdedit /set '{current}' hypervisordebug off | Out-Null; if ($LASTEXITCODE) { throw 'bcdedit failed' }`
+		done = "hypervisor debugging off"
+	}
+	if _, err := psRun(ctx, vm, script, time.Minute); err != nil {
+		return "", err
+	}
+	start := time.Now()
+	if vm.kdSession() != nil {
+		err = m.KDReboot(ctx, id, 10*time.Minute)
+	} else {
+		err = m.winReboot(ctx, vm)
+	}
+	if err != nil {
+		return "", fmt.Errorf("%s, but the reboot did not complete: %w", done, err)
+	}
+	vm.Events.Publish(events.Event{Class: ClassDebug, Type: "kd_configured", Source: "qfa", Detail: done})
+	return fmt.Sprintf("%s; rebooted in %s", done, time.Since(start).Round(time.Second)), nil
+}
+
+// snapMetaFile records, per snapshot, what QEMU's snapshot does not: the
+// Secure Kernel location of the boot it captured, and whether gdb held the
+// guest stopped when it was taken.
+const snapMetaFile = "snapshot-meta.json"
+
+// SnapMeta is qfa's record of a snapshot.
+type SnapMeta struct {
+	SK *SecureKernel `json:"sk,omitempty"`
+	// DebugStop is set for a snapshot taken while gdb held the guest
+	// stopped (e.g. at a VTL1 breakpoint): it restores paused there.
+	DebugStop string `json:"debug_stop,omitempty"`
+}
+
+func (vm *VM) readSnapMeta() map[string]SnapMeta {
+	out := map[string]SnapMeta{}
+	if b, err := os.ReadFile(filepath.Join(vm.dir, snapMetaFile)); err == nil {
+		_ = json.Unmarshal(b, &out)
+	}
+	return out
+}
+
+// setSnapMeta records meta for snapshot name; the zero value removes it.
+func (vm *VM) setSnapMeta(name string, meta SnapMeta) {
+	all := vm.readSnapMeta()
+	if _, ok := all[name]; !ok && meta == (SnapMeta{}) {
+		return
+	}
+	if meta == (SnapMeta{}) {
+		delete(all, name)
+	} else {
+		all[name] = meta
+	}
+	if b, err := json.Marshal(all); err == nil {
+		_ = os.WriteFile(filepath.Join(vm.dir, snapMetaFile), b, 0o644)
+	}
+}
+
+// restoreSnapSK makes the Secure Kernel location the one of the restored
+// snapshot's boot, or unknown.
+func (vm *VM) restoreSnapSK(meta SnapMeta) {
+	sk := meta.SK
+	if sk != nil {
+		c := *sk
+		c.Seq = vm.Events.Last() // valid until the next reset
+		sk = &c
+	}
+	vm.mu.Lock()
+	vm.sk = sk
+	vm.mu.Unlock()
 }

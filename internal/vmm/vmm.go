@@ -120,6 +120,7 @@ type VM struct {
 	dbg     *Debugger
 	sk      *SecureKernel // where winload put securekernel.exe (seen by kd)
 	kd      *KD
+	hvkd    *KD // the hypervisor's debugger (kd target=hypervisor)
 	// kdHelper is where qfa-winhelper.exe was last installed, when this VM
 	// serves as a debugger VM.
 	kdHelper string
@@ -778,6 +779,9 @@ type Status struct {
 	LastEvent  int64     `json:"last_event_seq"`
 	SerialEnd  int64     `json:"serial_cursor"`
 	KD         *KDStatus `json:"kd,omitempty"`
+	// HypervisorKD is the session debugging the hypervisor (kd_attach
+	// target=hypervisor).
+	HypervisorKD *KDStatus `json:"hypervisor_kd,omitempty"`
 }
 
 // Status inspects the container, QEMU and the guest agent.
@@ -789,6 +793,9 @@ func (m *Manager) Status(ctx context.Context, id string) (*Status, error) {
 	st := &Status{Meta: vm.Meta, LastEvent: vm.Events.Last()}
 	if kd := vm.KDStatus(); kd.Attached {
 		st.KD = &kd
+	}
+	if kd := vm.KDStatusOf(true); kd.Attached {
+		st.HypervisorKD = &kd
 	}
 	if cs, err := m.cfg.Docker.Inspect(ctx, vm.ContainerID); err == nil {
 		st.Container = cs.Status
@@ -886,7 +893,14 @@ func (vm *VM) onQMPEvent(e qmp.Event) {
 		ev.Detail = "guest reported a panic via pvpanic/hv-crash; VM is paused (panic=pause) for inspection"
 	case "WATCHDOG":
 		ev.Class = events.ClassCrash
-	case "SHUTDOWN", "RESET", "STOP", "RESUME", "POWERDOWN", "SUSPEND", "WAKEUP":
+	case "STOP", "RESUME":
+		if vm.Debugging() {
+			// gdb's stops: published as debug events, and a tracing
+			// breakpoint (win_sk_trace) makes thousands of them.
+			return
+		}
+		ev.Class = events.ClassLifecycle
+	case "SHUTDOWN", "RESET", "POWERDOWN", "SUSPEND", "WAKEUP":
 		ev.Class = events.ClassLifecycle
 	case "DEVICE_DELETED":
 		// device_del completes when the guest has released the device.

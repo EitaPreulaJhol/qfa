@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -75,6 +77,7 @@ type memReadIn struct {
 	Len    int    `json:"len" jsonschema:"bytes to read (max 1048576)"`
 	Phys   bool   `json:"phys,omitempty" jsonschema:"treat addr as a guest physical address"`
 	CPU    int    `json:"cpu,omitempty" jsonschema:"vCPU whose page tables translate virtual addresses (default 0)"`
+	CR3    string `json:"cr3,omitempty" jsonschema:"hex CR3: translate with these page tables instead of a vCPU's current ones, e.g. the Secure Kernel's (VTL1) CR3 from dbg_registers at a VTL1 breakpoint, or another process's directory base"`
 	Format string `json:"format,omitempty" jsonschema:"hexdump (default), u64 (little-endian words) or base64"`
 }
 
@@ -161,7 +164,19 @@ func (s *Server) registerDebug() {
 
 	addTool(s, &mcp.Tool{Name: "mem_read", Description: "Read guest memory (virtual or physical) through QEMU, with or without a debugger attached, even while the guest runs or after a panic.", Annotations: ro},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in memReadIn) (*mcp.CallToolResult, memReadOut, error) {
-			addr, b, err := s.mgr.ReadMemory(ctx, in.VMID, in.Addr, in.Len, in.Phys, in.CPU)
+			var addr uint64
+			var b []byte
+			var err error
+			if in.CR3 != "" && !in.Phys {
+				var cr3 uint64
+				if addr, err = parseHex(in.Addr); err == nil {
+					if cr3, err = parseHex(in.CR3); err == nil {
+						b, err = s.mgr.ReadVirtualCR3(ctx, in.VMID, cr3, addr, in.Len)
+					}
+				}
+			} else {
+				addr, b, err = s.mgr.ReadMemory(ctx, in.VMID, in.Addr, in.Len, in.Phys, in.CPU)
+			}
 			if err != nil {
 				return nil, memReadOut{}, err
 			}
@@ -278,5 +293,38 @@ func (s *Server) registerCoverage() {
 				Filter: in.Filter, MaxFuncs: in.MaxFuncs, Timeout: time.Duration(capInt(in.TimeoutSecs, 300, 3600)) * time.Second,
 			})
 			return nil, res, err
+		})
+}
+
+func parseHex(s string) (uint64, error) {
+	v, err := strconv.ParseUint(strings.TrimPrefix(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(s)), "`", ""), "0x"), 16, 64)
+	if err != nil {
+		return 0, fmt.Errorf("not a hex number: %q", s)
+	}
+	return v, nil
+}
+
+type memTranslateIn struct {
+	VMID string `json:"vm_id" jsonschema:"VM id"`
+	Addr string `json:"addr" jsonschema:"hex virtual address (kd's form with a backtick between the halves is accepted)"`
+	CR3  string `json:"cr3,omitempty" jsonschema:"hex CR3 (default: vCPU cpu's current one)"`
+	CPU  int    `json:"cpu,omitempty"`
+}
+
+func (s *Server) registerPageWalk() {
+	addTool(s, &mcp.Tool{Name: "mem_translate", Description: "Walk the x86-64 page tables for a virtual address, from outside the guest: the physical address, page size, writable/user/NX, and each paging entry (PML4E..PTE). With cr3, in any address space: e.g. the Secure Kernel's (VTL1), whose memory NT cannot see; read it then with mem_read cr3=... or phys=true.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in memTranslateIn) (*mcp.CallToolResult, *vmm.PageWalk, error) {
+			va, err := parseHex(in.Addr)
+			if err != nil {
+				return nil, nil, err
+			}
+			var cr3 uint64
+			if in.CR3 != "" {
+				if cr3, err = parseHex(in.CR3); err != nil {
+					return nil, nil, err
+				}
+			}
+			w, err := s.mgr.WalkPage(ctx, in.VMID, cr3, va, in.CPU)
+			return nil, w, err
 		})
 }

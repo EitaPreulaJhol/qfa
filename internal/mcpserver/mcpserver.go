@@ -150,6 +150,7 @@ func New(mgr *vmm.Manager, bld *build.Builder, bis *bisect.Bisector, al *audit.L
 	s.registerBisect()
 	s.registerOps()
 	s.registerProfiles()
+	s.registerPageWalk()
 	s.registerGuide()
 	return s
 }
@@ -903,7 +904,7 @@ func (s *Server) register() {
 			return nil, out, waitBoot(ctx, vm, cursor, in.bootWait, &out)
 		})
 
-	addTool(s, &mcp.Tool{Name: "snapshot_create", Description: "Save the full VM state (RAM, CPU, devices, disk) under a name. Takes a few seconds; the guest pauses meanwhile."},
+	addTool(s, &mcp.Tool{Name: "snapshot_create", Description: "Save the full VM state (RAM, CPU, devices, disk) under a name. Takes a few seconds; the guest pauses meanwhile. With gdb holding the guest stopped (a dbg_* breakpoint), the debugger stays attached and the snapshot captures that exact stop."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in snapIn) (*mcp.CallToolResult, snapOut, error) {
 			note := s.detachForSnapshot(ctx, in.VMID, false)
 			d, err := s.mgr.SaveSnapshot(ctx, in.VMID, in.Name, in.Overwrite)
@@ -913,12 +914,17 @@ func (s *Server) register() {
 			return nil, snapOut{OK: true, DurationMS: d.Milliseconds(), Note: note + "UEFI variable store is not part of snapshots"}, nil
 		})
 
-	addTool(s, &mcp.Tool{Name: "snapshot_restore", Description: "Restore a snapshot in place (no reboot): the guest continues exactly from the saved instant. Use after a crash to retry quickly."},
+	addTool(s, &mcp.Tool{Name: "snapshot_restore", Description: "Restore a snapshot in place (no reboot): the guest continues exactly from the saved instant. Use after a crash to retry quickly. A snapshot taken while gdb held the guest stopped (snapshot_create during a dbg_* stop, e.g. at a VTL1 breakpoint) restores paused at that instruction: dbg_attach and continue from there, e.g. to replay one secure call with different input."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in snapIn) (*mcp.CallToolResult, snapOut, error) {
 			note := s.detachForSnapshot(ctx, in.VMID, true)
 			d, err := s.mgr.LoadSnapshot(ctx, in.VMID, in.Name)
 			if err != nil {
 				return nil, snapOut{}, err
+			}
+			if vm, err := s.mgr.Get(in.VMID); err == nil {
+				if at := vm.SnapshotDebugStop(in.Name); at != "" {
+					note += "taken at a debugger stop (" + at + "): the guest is paused there; dbg_attach, set breakpoints, then dbg_continue; "
+				}
 			}
 			return nil, snapOut{OK: true, DurationMS: d.Milliseconds(), Note: note}, nil
 		})
@@ -1211,6 +1217,11 @@ func (s *Server) detachForSnapshot(ctx context.Context, id string, restore bool)
 		return ""
 	}
 	note := ""
+	if !restore && vm.DebugStopped() {
+		// QEMU saves a guest gdb holds stopped without resuming it: gdb
+		// stays in sync, and the snapshot restores paused at that stop.
+		return "debugger stays attached; the snapshot restores paused at this stop (dbg_attach there); "
+	}
 	if vm.Debugging() {
 		_ = s.mgr.DebugDetach(ctx, id)
 		note = "debugger was detached (call dbg_attach again; breakpoints must be set again); "
@@ -1219,6 +1230,9 @@ func (s *Server) detachForSnapshot(ctx context.Context, id string, restore bool)
 	// out of sync. Saving a snapshot with kd attached is fine.
 	if restore && s.mgr.KDDrop(ctx, id) {
 		note += "kd was detached (call kd_attach again; breakpoints must be set again); "
+	}
+	if restore && s.mgr.KDDrop(ctx, id+vmm.HypervisorSuffix) {
+		note += "the hypervisor's kd was detached (kd_attach target=hypervisor again); "
 	}
 	return note
 }

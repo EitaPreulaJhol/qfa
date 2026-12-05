@@ -253,7 +253,12 @@ cannot be forked.
   module sources map from the build container's `/work` back to the
   workspace), plus KASAN's allocation and free stacks;
 - on Windows, the bugcheck code, name and parameters, and, when a kd session
-  is open (e.g. after `kd_dump`), `!analyze -v`'s failure bucket and stack.
+  is open (e.g. after `kd_dump`), `!analyze -v`'s failure bucket and stack,
+  plus the stop code's own documentation from the debugger (`!analyze -show
+  CODE P1..P4`): a description and the meaning of every parameter, with the
+  matching entry decoded when a parameter is one of a list of values. For
+  `0x109` (PatchGuard), `args[3].decoded` reads e.g. `0x1: Modification of a
+  function or .pdata`, and `0x1c` is a hooked `DRIVER_OBJECT`.
 
 An oops followed by the panic it caused is one crash, reported where it
 started. The report is read once the kernel has finished printing it (its end
@@ -504,6 +509,49 @@ continue), and the base changes at every boot (KASLR) but not across
 to restore). The host needs nested virtualization (`kvm_intel nested=1`).
 Approach from J. Jagt, *Analysis of Windows Secure Kernel security bugs*
 (Radboud, 2025), and ntoseye's VBS notes.
+
+**Secure calls.** `win_sk_trace` counts the calls NT makes into VTL1 for a
+time window or while a guest command runs: a gdb hardware breakpoint on
+`nt!VslpEnterIumSecureMode` that never stops the guest reads the secure
+service call number (SSCN, in `rdx`) and the caller, and kd names the
+callers. SSCNs change between builds; this maps them on the guest's own:
+
+```sh
+qfa call win_sk_trace '{"vm_id":"<id>","seconds":30}'
+# -> 508 calls: sscn 241 from nt!VslFastFlushSecureRangeList+0xd8, ...
+qfa call win_sk_trace '{"vm_id":"<id>","shell":"sc stop beep & sc start beep"}'
+```
+
+**VTL1 memory after the fact.** At a VTL1 breakpoint, `dbg_registers`
+gives VTL1's CR3; `mem_translate` and `mem_read` with `cr3` walk those page
+tables later, from VTL0 (`mem_translate` shows each level's entry).
+
+**Replaying a secure call.** `snapshot_create` while gdb holds the guest at
+a breakpoint (e.g. `IumInvokeSecureService`) keeps the debugger attached
+and saves that exact stop; `snapshot_restore` brings it back paused there
+(the result says so): `dbg_attach`, change the input, `dbg_continue`, and
+restore again. That is the loop behind snapshot-based fuzzing of the secure
+call interface (Jagt §7.1; Amar & King, Black Hat 2020).
+
+### Debugging the Windows hypervisor (hvix64)
+
+`kd_configure hypervisor=on` sets `bcdedit /hypervisorsettings serial
+debugport:3` and `hypervisordebug on` on a VBS VM and reboots. Then
+`kd_attach target=hypervisor` with a second debugger VM (~2.5 min): hvix64
+answers a break-in reliably only while it starts, so qfa reboots the target
+and breaks in then (`hv+0x3a69e0`, one processor up, no public symbols);
+`g` lets Windows boot.
+`kd_command`/`kd_break`/`kd_detach` take `target=hypervisor` too;
+`vm_status.hypervisor_kd` shows the link.
+
+hvix64 polls its UART and drops a kd packet whose bytes arrive spaced out,
+as they do from the debugger VM's emulated UART; qfa's link therefore
+forwards whole kdcom packets. Limit: kd's largest packets (`SetContext`,
+1.3 KB, sent when resuming after a break-in) still take QEMU's UART longer
+than hvix64 waits, so `g` after a later break (`kd_break`, a breakpoint)
+can leave the VM spinning in the hypervisor; `kd_attach` again resets it.
+Set breakpoints at the boot break, and take a snapshot before breaking in
+later.
 
 ### Building and loading Windows drivers
 

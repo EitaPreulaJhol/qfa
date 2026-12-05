@@ -196,3 +196,35 @@ func TestDiffBytes(t *testing.T) {
 		t.Errorf("%d %+v %+v", n, runs, qw)
 	}
 }
+
+func TestParseBugcheckDoc(t *testing.T) {
+	out := "Loading unloaded module list\r\n...\r\nCRITICAL_STRUCTURE_CORRUPTION (109)\r\nThis BugCheck is generated when the kernel detects that critical kernel code or\r\ndata have been corrupted.\r\nArguments:\r\nArg1: a3a01f5893d0d2b9, Reserved\r\nArg2: b3b72bdee6bd3c7c, Reserved\r\nArg3: 0000000000000000, Failure type dependent information\r\nArg4: 0000000000000001, Type of corrupted region, can be\r\n\t0   : A generic data region\r\n\t1   : Modification of a function or .pdata\r\n\t1c  : Driver object corruption\r\n\r\n1: kd> "
+	desc, args := parseBugcheckDoc(out)
+	if !strings.HasPrefix(desc, "This BugCheck is generated") || !strings.HasSuffix(desc, "corrupted.") {
+		t.Fatalf("desc %q", desc)
+	}
+	if len(args) != 4 || args[0].Value != "0xa3a01f5893d0d2b9" || args[2].Meaning != "Failure type dependent information" {
+		t.Fatalf("args %+v", args)
+	}
+	if args[3].Decoded != "0x1: Modification of a function or .pdata" || args[3].Meaning != "Type of corrupted region, can be" {
+		t.Fatalf("arg4 %+v", args[3])
+	}
+	// A wrapped meaning without a list of values.
+	_, args = parseBugcheckDoc("DRIVER_IRQL_NOT_LESS_OR_EQUAL (d1)\nAn attempt was made.\nArguments:\nArg1: fffff80012345678, memory referenced\nArg2: 0000000000000002, IRQL\nArg3: 0000000000000000, value 0 = read operation, 1 = write operation\nArg4: fffff80012345678, address which referenced memory\n\nDebugging Details:\n")
+	if len(args) != 4 || args[3].Meaning != "address which referenced memory" || args[1].Decoded != "" {
+		t.Fatalf("d1 args %+v", args)
+	}
+	if d, a := parseBugcheckDoc("no documentation here"); d != "" || a != nil {
+		t.Fatal("parsed garbage")
+	}
+}
+
+func TestLnFirst(t *testing.T) {
+	out := "Browse module\nSet bu breakpoint\n\n(fffff806`dce53900)   nt!NtShutdownSystem   |  (fffff806`dce53980)   nt!HdlspUTF8Encode\nExact matches:\n"
+	if got := lnFirst(out); got != "nt!NtShutdownSystem" {
+		t.Fatalf("got %q", got)
+	}
+	if got := lnFirst("no symbols\n"); got != "" {
+		t.Fatalf("got %q", got)
+	}
+}
