@@ -619,7 +619,10 @@ const stealthAudio = " -audiodev none,id=qfasnd -device ich9-intel-hda,id=qfahda
 // virtio RNG or balloon, a VGA with a real monitor, no hypervisor CPUID.
 func stealthEnv(env map[string]string, it identity) {
 	env["VM"] = "N"
-	env["CPU_FLAGS"] = joinFlags(env["CPU_FLAGS"], "-hypervisor,kvm=off")
+	// kvm-pv-enforce-cpuid: KVM's own MSRs (kvmclock, steal time, PV EOI:
+	// 0x4b564d00-) fault as on a real CPU, rather than answer a guest
+	// that has no KVM CPUID leaves (kvm=off).
+	env["CPU_FLAGS"] = joinFlags(env["CPU_FLAGS"], "-hypervisor,kvm=off,kvm-pv-enforce-cpuid=on")
 	env["DISK_TYPE"] = "sata"
 	if it.disk.ssd {
 		env["DISK_ROTATION"] = "1"
@@ -669,6 +672,14 @@ func stealthConfig(it identity, gpuIDs bool) string {
 	id := func(v uint16) string { return fmt.Sprintf("0x%04x", v) }
 	b.WriteString(globalCfg("pcie-root-port", "x-id-vendor", "0x8086"))
 	b.WriteString(globalCfg("pcie-root-port", "x-id-device", id(cs.rootPort)))
+	// No option ROMs: QEMU's VGA BIOS ("SeaBIOS"/bochs strings) and iPXE
+	// would sit behind the PCI ROM BARs; OVMF drives both devices itself.
+	for _, d := range []string{"VGA", "e1000e"} {
+		fmt.Fprintf(&b, "[global]\n  driver = %q\n  property = \"romfile\"\n  value = \"\"\n", d)
+	}
+	// fw_cfg turns itself off once the OS runs (patch 0003's x-lock, which
+	// qfa's OVMF triggers at ExitBootServices): its ports answer "QEMU".
+	b.WriteString(globalCfg("fw_cfg_io", "x-lock", "on"))
 	// The CPU's host bridge (patches/ovmf: OVMF boots with it).
 	b.WriteString(globalCfg("mch", "x-id-device", id(it.cpu.hostBridge)))
 	if gpuIDs {

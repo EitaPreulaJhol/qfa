@@ -19,6 +19,9 @@ qfa: properties to hide what only virtual machines have (vm_create stealth=true)
   the DSDT, as real boards have (new AML helpers: ThermalZone, Timer, XOr).
 - hda-codec x-vendor-id/x-subsystem-id/x-revision-id: a real codec's ids
   (QEMU's are 1af4:00xx, Red Hat's).
+- fw_cfg_io x-lock: selecting key 0x7f4c (qfa's OVMF does at
+  ExitBootServices) turns fw_cfg's ports off until reset (reads all ones,
+  writes ignored), kept across snapshots.
 - x86 CPUs, x-tsc-frequency-host: KVM's TSC frequency for the vCPU taken
   as if given with tsc-frequency, so a VM with invtsc can be snapshotted.
 - SMBIOS type 8 tables get handles of their own (0x800 on); QEMU gave the
@@ -309,6 +312,116 @@ diff -ruN a/hw/i386/x86.c b/hw/i386/x86.c
      object_class_property_add(oc, X86_MACHINE_BUS_LOCK_RATELIMIT, "uint64_t",
                                  x86_machine_get_bus_lock_ratelimit,
                                  x86_machine_set_bus_lock_ratelimit, NULL, NULL);
+diff -ruN a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
+--- a/hw/nvram/fw_cfg.c	2026-12-05 23:26:17.507423574 -0300
++++ b/hw/nvram/fw_cfg.c	2026-12-05 23:26:17.524142035 -0300
+@@ -272,6 +272,9 @@
+     FWCfgEntry *e;
+ 
+     s->cur_offset = 0;
++    if (key == FW_CFG_X_LOCK && s->x_lock) {
++        s->locked = true;
++    }
+     if ((key & FW_CFG_ENTRY_MASK) >= fw_cfg_max_entry(s)) {
+         s->cur_entry = FW_CFG_INVALID;
+         ret = 0;
+@@ -441,6 +444,9 @@
+ static uint64_t fw_cfg_dma_mem_read(void *opaque, hwaddr addr,
+                                     unsigned size)
+ {
++    if (((FWCfgState *)opaque)->locked) {
++        return -1ULL;
++    }
+     /* Return a signature value (and handle various read sizes) */
+     return extract64(FW_CFG_DMA_SIGNATURE, (8 - addr - size) * 8, size * 8);
+ }
+@@ -450,6 +456,9 @@
+ {
+     FWCfgState *s = opaque;
+ 
++    if (s->locked) {
++        return;
++    }
+     if (size == 4) {
+         if (addr == 0) {
+             /* FWCfgDmaAccess high address */
+@@ -498,9 +507,20 @@
+     return is_write && size == 2;
+ }
+ 
++static uint64_t fw_cfg_comb_read(void *opaque, hwaddr addr, unsigned size)
++{
++    if (((FWCfgState *)opaque)->locked) {
++        return -1ULL;
++    }
++    return fw_cfg_data_read(opaque, addr, size);
++}
++
+ static void fw_cfg_comb_write(void *opaque, hwaddr addr,
+                               uint64_t value, unsigned size)
+ {
++    if (((FWCfgState *)opaque)->locked) {
++        return;
++    }
+     switch (size) {
+     case 1:
+         fw_cfg_write(opaque, (uint8_t)value);
+@@ -537,7 +557,7 @@
+ };
+ 
+ static const MemoryRegionOps fw_cfg_comb_mem_ops = {
+-    .read = fw_cfg_data_read,
++    .read = fw_cfg_comb_read,
+     .write = fw_cfg_comb_write,
+     .endianness = DEVICE_LITTLE_ENDIAN,
+     .valid.accepts = fw_cfg_comb_valid,
+@@ -556,6 +576,7 @@
+ {
+     FWCfgState *s = FW_CFG(d);
+ 
++    s->locked = false;
+     /* we never register a read callback for FW_CFG_SIGNATURE */
+     fw_cfg_select(s, FW_CFG_SIGNATURE);
+ }
+@@ -676,6 +697,22 @@
+     },
+ };
+ 
++static bool fw_cfg_locked_needed(void *opaque)
++{
++    return ((FWCfgState *)opaque)->locked;
++}
++
++static const VMStateDescription vmstate_fw_cfg_locked = {
++    .name = "fw_cfg/x-locked",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = fw_cfg_locked_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_BOOL(locked, FWCfgState),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
+ static const VMStateDescription vmstate_fw_cfg = {
+     .name = "fw_cfg",
+     .version_id = 2,
+@@ -689,6 +726,7 @@
+     .subsections = (const VMStateDescription * const []) {
+         &vmstate_fw_cfg_dma,
+         &vmstate_fw_cfg_acpi_mr,
++        &vmstate_fw_cfg_locked,
+         NULL,
+     }
+ };
+@@ -1209,6 +1247,7 @@
+                      true),
+     DEFINE_PROP_UINT16("x-file-slots", FWCfgIoState, parent_obj.file_slots,
+                        FW_CFG_FILE_SLOTS_DFLT),
++    DEFINE_PROP_BOOL("x-lock", FWCfgIoState, parent_obj.x_lock, false),
+ };
+ 
+ static void fw_cfg_io_realize(DeviceState *dev, Error **errp)
 diff -ruN a/hw/pci/pci.c b/hw/pci/pci.c
 --- a/hw/pci/pci.c	2026-12-05 13:31:50.577812108 -0300
 +++ b/hw/pci/pci.c	2026-12-05 13:48:46.949037917 -0300
@@ -715,6 +828,34 @@ diff -ruN a/include/hw/i386/x86.h b/include/hw/i386/x86.h
  #define X86_MACHINE_BUS_LOCK_RATELIMIT  "bus-lock-ratelimit"
  
  #define TYPE_X86_MACHINE   MACHINE_TYPE_NAME("x86")
+diff -ruN a/include/hw/nvram/fw_cfg.h b/include/hw/nvram/fw_cfg.h
+--- a/include/hw/nvram/fw_cfg.h	2026-12-05 23:26:17.512102932 -0300
++++ b/include/hw/nvram/fw_cfg.h	2026-12-05 23:26:17.522591852 -0300
+@@ -54,6 +54,8 @@
+ 
+ typedef struct FWCfgEntry FWCfgEntry;
+ 
++#define FW_CFG_X_LOCK 0x7f4c
++
+ struct FWCfgState {
+     /*< private >*/
+     SysBusDevice parent_obj;
+@@ -72,6 +74,15 @@
+     AddressSpace *dma_as;
+     MemoryRegion dma_iomem;
+ 
++    /*
++     * x-lock: selecting FW_CFG_X_LOCK (qfa's OVMF does at ExitBootServices)
++     * turns the device off until the next reset: the I/O ports read as
++     * nothing (all ones) and ignore writes, so the OS finds no "QEMU"
++     * signature there. Kept across snapshots.
++     */
++    bool x_lock;
++    bool locked;
++
+     /* restore during migration */
+     bool acpi_mr_restore;
+     uint64_t table_mr_size;
 diff -ruN a/include/hw/pci/pci_device.h b/include/hw/pci/pci_device.h
 --- a/include/hw/pci/pci_device.h	2026-12-05 13:31:50.575050414 -0300
 +++ b/include/hw/pci/pci_device.h	2026-12-05 13:39:05.165414783 -0300
