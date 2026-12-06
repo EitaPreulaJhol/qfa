@@ -384,6 +384,63 @@ func hostProfile(h hostCPUInfo) *CPUProfile {
 	return p
 }
 
+// pmData is a part's power management as its MSRs and ACPI P-states show
+// it (patch 0003's x-pm-*): ratios of the bus clock (133 MHz for Westmere,
+// 100 after), turbo ratios by active cores (1, 2, ...), TjMax in C, TDP in
+// W, and the last microcode Intel released for it (MSR 0x8B; QEMU's
+// default is 1).
+type pmData struct {
+	base, min  int
+	turbo      []int
+	tjmax, tdp int
+	ucode      uint32
+}
+
+var pmProfiles = map[string]pmData{
+	"westmere-i7-970":          {24, 12, []int{26, 26, 25, 25}, 100, 130, 0x1f},
+	"westmere-i7-980x":         {25, 12, []int{27, 27, 26, 26}, 100, 130, 0x1f},
+	"sandybridge-i7-2600":      {34, 16, []int{38, 37, 36, 35}, 98, 95, 0x2f},
+	"sandybridge-i7-3930k":     {32, 12, []int{38, 38, 37, 36, 36, 36}, 95, 130, 0x71a},
+	"ivybridge-i5-3470":        {32, 16, []int{36, 36, 35, 34}, 105, 77, 0x21},
+	"ivybridge-i5-3570":        {34, 16, []int{38, 38, 37, 36}, 105, 77, 0x21},
+	"haswell-i5-4570":          {32, 8, []int{36, 36, 35, 34}, 100, 84, 0x28},
+	"haswell-i7-4790":          {36, 8, []int{40, 40, 39, 38}, 100, 84, 0x28},
+	"haswell-xeon-e5-2667v3":   {32, 12, []int{36, 36, 35, 35, 34, 34, 34, 34}, 90, 135, 0x49},
+	"haswell-xeon-e5-2680v3":   {25, 12, []int{33, 33, 31, 30, 29, 29, 29, 29}, 90, 120, 0x49},
+	"broadwell-i7-5775c":       {33, 8, []int{37, 36, 35, 34}, 100, 65, 0x22},
+	"broadwell-xeon-e5-2690v4": {26, 12, []int{35, 35, 33, 32, 32, 32, 32, 32}, 90, 135, 0xb000040},
+}
+
+// pmFlags gives a stealth VM's CPU its part's power management (Intel
+// only): MSRs, CPUID thermal/power bits, ACPI P-states.
+func pmFlags(p *CPUProfile) string {
+	if p == nil || p.Vendor != "GenuineIntel" {
+		return ""
+	}
+	d, ok := pmProfiles[p.Name]
+	if !ok { // the host's CPU: its clock, a few bins of turbo
+		b := max(p.MHz/100, 12)
+		d = pmData{base: b, min: 12, turbo: []int{b + 4, b + 4, b + 3, b + 3, b + 2, b + 2, b + 2, b + 2}, tjmax: 90, tdp: 140}
+	}
+	bus := 100
+	if p.gen == 1 {
+		bus = 133
+	}
+	var turbo uint64
+	for i, r := range d.turbo {
+		turbo |= uint64(r) << (8 * i)
+	}
+	f := fmt.Sprintf("x-pm-ratio-base=%d,x-pm-ratio-min=%d,x-pm-turbo=0x%x,x-pm-tjmax=%d,x-pm-tdp=%d,x-pm-gen=%d,x-pm-bus-mhz=%d",
+		d.base, d.min, turbo, d.tjmax, d.tdp, min(max(p.gen, 1), 5), bus)
+	if p.Kind == "workstation" && p.family == famXeon {
+		f += ",x-pm-server=on"
+	}
+	if d.ucode != 0 {
+		f += fmt.Sprintf(",ucode-rev=0x%x", uint64(d.ucode)<<32)
+	}
+	return f
+}
+
 // cpuEnv sets a profile's model, flags and topology: its microarchitecture
 // with enforce, family/model/stepping, VT-x for VBS (named models lack it).
 // The brand string has spaces: it goes in the VM's config file (cpuConfig).
@@ -618,6 +675,7 @@ const stealthAudio = " -audiodev none,id=qfasnd -device ich9-intel-hda,id=qfahda
 // (AHCI) disk, an Intel e1000e NIC with the OEM's MAC, NEC's xHCI, no
 // virtio RNG or balloon, a VGA with a real monitor, no hypervisor CPUID.
 func stealthEnv(env map[string]string, it identity) {
+	env["CPU_FLAGS"] = joinFlags(env["CPU_FLAGS"], pmFlags(it.cpu))
 	env["VM"] = "N"
 	// kvm-pv-enforce-cpuid: KVM's own MSRs (kvmclock, steal time, PV EOI:
 	// 0x4b564d00-) fault as on a real CPU, rather than answer a guest

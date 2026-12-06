@@ -19,6 +19,17 @@ qfa: properties to hide what only virtual machines have (vm_create stealth=true)
   the DSDT, as real boards have (new AML helpers: ThermalZone, Timer, XOr).
 - hda-codec x-vendor-id/x-subsystem-id/x-revision-id: a real codec's ids
   (QEMU's are 1af4:00xx, Red Hat's).
+- x86 CPUs, x-pm-*: a real part's power management on stealth machines.
+  The MSR filter takes more handlers than KVM's 16 ranges (one bitmap
+  range per 256-MSR window and access type), and QEMU answers SMI count,
+  PLATFORM_INFO, PKG_CST_CONFIG_CONTROL, PERF_STATUS/CTL, clock
+  modulation, thermal status/interrupt (core and package), temperature
+  target, turbo ratio limits, energy-performance bias and RAPL (units,
+  limits, power info, package/PP0/PP1/DRAM energy), where KVM fakes or
+  faults: temperatures and energy follow the vCPU threads' CPU time,
+  written registers and energy are saved with the CPU. CPUID gains EST,
+  TM2, ACPI, TM, PBE and leaf 6's sensor, turbo, PLN, ECMD, PTM and EPB;
+  MISC_ENABLE TM1 and EIST; the DSDT each CPU's _PCT/_PSS/_PPC (FFH).
 - fw_cfg_io x-lock: selecting key 0x7f4c (qfa's OVMF does at
   ExitBootServices) turns fw_cfg's ports off until reset (reads all ones,
   writes ignored), kept across snapshots.
@@ -216,8 +227,92 @@ diff -ruN a/hw/display/edid-generate.c b/hw/display/edid-generate.c
      edid[18] = 1;
 diff -ruN a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 --- a/hw/i386/acpi-build.c	2026-12-05 13:31:50.572299003 -0300
-+++ b/hw/i386/acpi-build.c	2026-12-05 21:32:36.194347707 -0300
-@@ -1135,7 +1135,7 @@
++++ b/hw/i386/acpi-build.c	2026-12-05 23:59:14.540172748 -0300
+@@ -852,6 +852,73 @@
+     aml_append(table, scope);
+ }
+ 
++/*
++ * x-stealth with the CPU's x-pm: ACPI performance states as a board's
++ * firmware publishes them (Intel FFH: _PCT registers are IA32_PERF_CTL and
++ * IA32_PERF_STATUS; _PSS control values are ratios), so the OS runs its
++ * CPU frequency driver: a turbo state, then base down to the lowest ratio
++ * in at most 16 states.
++ */
++static void build_x_pm_pstates(Aml *dsdt, MachineState *machine)
++{
++    MachineClass *mc = MACHINE_GET_CLASS(machine);
++    const CPUArchIdList *arch_ids = mc->possible_cpu_arch_ids(machine);
++    X86CPU *cpu = X86_CPU(first_cpu);
++    static uint8_t ffh[] = { 0x82, 0x0c, 0x00, 0x7f, 0, 0, 0,
++                             0, 0, 0, 0, 0, 0, 0, 0, 0x79, 0x00 };
++    int base = cpu->x_pm_base, min = cpu->x_pm_min, bus = cpu->x_pm_bus_mhz;
++    int shift = cpu->x_pm_gen >= 2 ? 8 : 0, turbo = cpu->x_pm_turbo & 0xff;
++    int ratios[16], n = 0, step, r, i;
++    Aml *scope, *pss, *pct, *dev, *method;
++
++    if (!cpu->x_pm_base || min < 1 || min > base) {
++        return;
++    }
++    step = MAX((base - min + 13) / 14, 1);
++    for (r = base; r > min && n < 15; r -= step) {
++        ratios[n++] = r;
++    }
++    ratios[n++] = min;
++
++    scope = aml_scope("\\_SB.CPUS");
++    pct = aml_package(2);
++    aml_append(pct, aml_buffer(sizeof(ffh), ffh));
++    aml_append(pct, aml_buffer(sizeof(ffh), ffh));
++    aml_append(scope, aml_name_decl("PCT0", pct));
++    pss = aml_package(n + (turbo > base));
++    for (i = -(turbo > base); i < n; i++) {
++        Aml *st = aml_package(6);
++        int ratio = i < 0 ? turbo : ratios[i];
++        double f = (double)ratio / base, v = 0.7 + 0.3 * f;
++        int64_t mw = i < 0 ? (int64_t)cpu->x_pm_tdp * 1000 :
++                     (int64_t)(cpu->x_pm_tdp * 1000 * f * v * v + 0.5);
++
++        aml_append(st, aml_int(i < 0 ? base * bus + 1 : ratio * bus));
++        aml_append(st, aml_int(mw));
++        aml_append(st, aml_int(10));
++        aml_append(st, aml_int(10));
++        aml_append(st, aml_int((uint64_t)ratio << shift));
++        aml_append(st, aml_int((uint64_t)ratio << shift));
++        aml_append(pss, st);
++    }
++    aml_append(scope, aml_name_decl("PSS0", pss));
++    aml_append(dsdt, scope);
++
++    for (i = 0; i < arch_ids->len; i++) {
++        dev = aml_scope("\\_SB.CPUS.C%.03X", i);
++        method = aml_method("_PCT", 0, AML_NOTSERIALIZED);
++        aml_append(method, aml_return(aml_name("\\_SB.CPUS.PCT0")));
++        aml_append(dev, method);
++        method = aml_method("_PSS", 0, AML_NOTSERIALIZED);
++        aml_append(method, aml_return(aml_name("\\_SB.CPUS.PSS0")));
++        aml_append(dev, method);
++        method = aml_method("_PPC", 0, AML_NOTSERIALIZED);
++        aml_append(method, aml_return(aml_int(0)));
++        aml_append(dev, method);
++        aml_append(dsdt, dev);
++    }
++}
++
+ static void
+ build_dsdt(GArray *table_data, BIOSLinker *linker,
+            AcpiPmInfo *pm, AcpiMiscInfo *misc,
+@@ -977,6 +1044,9 @@
+                        pm->cpu_hp_io_base, "\\_SB.PCI0", "\\_GPE._E02",
+                        AML_SYSTEM_IO);
+     }
++    if (x86ms->stealth) {
++        build_x_pm_pstates(dsdt, machine);
++    }
+ 
+     if (pcms->memhp_io_base && nr_mem) {
+         build_memory_hotplug_aml(dsdt, nr_mem, "\\_SB.PCI0",
+@@ -1135,7 +1205,7 @@
      /* reserve GPE0 block resources */
      dev = aml_device("GPE0");
      aml_append(dev, aml_name_decl("_HID", aml_string("PNP0A06")));
@@ -226,7 +321,7 @@ diff -ruN a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
      /* device present, functioning, decoding, not shown in UI */
      aml_append(dev, aml_name_decl("_STA", aml_int(0xB)));
      crs = aml_resource_template();
-@@ -1188,11 +1188,33 @@
+@@ -1188,11 +1258,33 @@
      aml_append(scope, aml_name_decl("_S5", pkg));
      aml_append(dsdt, scope);
  
@@ -262,7 +357,7 @@ diff -ruN a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
      }
  
      sb_scope = aml_scope("\\_SB");
-@@ -2168,8 +2190,12 @@
+@@ -2168,8 +2260,12 @@
                         x86ms->oem_id, x86ms->oem_table_id, &pcms->cxl_devices_state);
      }
  
@@ -888,8 +983,53 @@ diff -ruN a/include/hw/usb/usb.h b/include/hw/usb/usb.h
  
 diff -ruN a/target/i386/cpu.c b/target/i386/cpu.c
 --- a/target/i386/cpu.c	2026-12-05 20:35:44.312675104 -0300
-+++ b/target/i386/cpu.c	2026-12-05 23:00:07.421334240 -0300
-@@ -10304,6 +10304,29 @@
++++ b/target/i386/cpu.c	2026-12-05 23:57:53.627596919 -0300
+@@ -8656,6 +8656,11 @@
+             *ecx |= CPUID_EXT_OSXSAVE;
+         }
+         *edx = env->features[FEAT_1_EDX];
++        if (cpu->x_pm_base) {
++            /* x-pm: Enhanced SpeedStep, thermal monitors (MSR-only) */
++            *ecx |= CPUID_EXT_EST | CPUID_EXT_TM2;
++            *edx |= CPUID_ACPI | CPUID_TM | CPUID_PBE;
++        }
+         if (threads_per_pkg > 1) {
+             uint32_t num;
+ 
+@@ -8780,6 +8785,13 @@
+         *ebx = 0;
+         *ecx = 0;
+         *edx = 0;
++        if (cpu->x_pm_base) {
++            /* x-pm: digital sensor, turbo, PLN/ECMD/PTM (SNB+), EPB */
++            *eax |= 1 | (cpu->x_pm_turbo ? 2 : 0) |
++                    (cpu->x_pm_gen >= 2 ? 0x70 : 0);
++            *ebx = 2;
++            *ecx |= 8;
++        }
+         break;
+     case 7:
+         /* Structured Extended Feature Flags Enumeration Leaf */
+@@ -9464,6 +9476,18 @@
+     }
+ 
+     env->msr_ia32_misc_enable = MSR_IA32_MISC_ENABLE_DEFAULT;
++    if (cpu->x_pm_base) {
++        /* x-pm: TM1 and Enhanced SpeedStep enabled, as firmware leaves them */
++        env->msr_ia32_misc_enable |= (1ULL << 3) | (1ULL << 16);
++        cpu->pm.perf_ctl = 0;
++        cpu->pm.clock_mod = 0;
++        cpu->pm.therm_int = 0;
++        cpu->pm.pkg_therm_int = 0;
++        cpu->pm.epb = 6;
++        cpu->pm.pkg_limit = 0;
++        cpu->pm.pp0_limit = 0;
++        cpu->pm.pp1_limit = 0;
++    }
+     if (env->features[FEAT_1_ECX] & CPUID_EXT_MONITOR) {
+         env->msr_ia32_misc_enable |= MSR_IA32_MISC_ENABLE_MWAIT;
+     }
+@@ -10304,6 +10328,29 @@
          }
      }
  
@@ -919,7 +1059,7 @@ diff -ruN a/target/i386/cpu.c b/target/i386/cpu.c
  #ifndef CONFIG_USER_ONLY
      MachineState *ms = MACHINE(qdev_get_machine());
      MachineClass *mc = MACHINE_GET_CLASS(ms);
-@@ -10825,6 +10848,11 @@
+@@ -10825,6 +10872,19 @@
       * own cache information (see x86_cpu_load_def()).
       */
      DEFINE_PROP_BOOL("legacy-cache", X86CPU, legacy_cache, true),
@@ -928,13 +1068,21 @@ diff -ruN a/target/i386/cpu.c b/target/i386/cpu.c
 +    DEFINE_PROP_UINT32("x-l3-cache-kb", X86CPU, x_l3_kb, 0),
 +    DEFINE_PROP_UINT32("x-l3-cache-ways", X86CPU, x_l3_ways, 0),
 +    DEFINE_PROP_BOOL("x-tsc-frequency-host", X86CPU, x_tsc_host, false),
++    DEFINE_PROP_UINT8("x-pm-ratio-base", X86CPU, x_pm_base, 0),
++    DEFINE_PROP_UINT8("x-pm-ratio-min", X86CPU, x_pm_min, 8),
++    DEFINE_PROP_UINT8("x-pm-tjmax", X86CPU, x_pm_tjmax, 100),
++    DEFINE_PROP_UINT8("x-pm-gen", X86CPU, x_pm_gen, 4),
++    DEFINE_PROP_UINT8("x-pm-bus-mhz", X86CPU, x_pm_bus_mhz, 100),
++    DEFINE_PROP_BOOL("x-pm-server", X86CPU, x_pm_server, false),
++    DEFINE_PROP_UINT32("x-pm-tdp", X86CPU, x_pm_tdp, 84),
++    DEFINE_PROP_UINT64("x-pm-turbo", X86CPU, x_pm_turbo, 0),
      DEFINE_PROP_BOOL("x-consistent-cache", X86CPU, consistent_cache, true),
      DEFINE_PROP_BOOL("legacy-multi-node", X86CPU, legacy_multi_node, false),
      DEFINE_PROP_BOOL("xen-vapic", X86CPU, xen_vapic, false),
 diff -ruN a/target/i386/cpu.h b/target/i386/cpu.h
 --- a/target/i386/cpu.h	2026-12-05 20:35:44.317378373 -0300
-+++ b/target/i386/cpu.h	2026-12-05 23:00:07.418756391 -0300
-@@ -2430,6 +2430,16 @@
++++ b/target/i386/cpu.h	2026-12-05 23:57:53.622970040 -0300
+@@ -2430,6 +2430,39 @@
       */
      bool legacy_cache;
  
@@ -948,13 +1096,55 @@ diff -ruN a/target/i386/cpu.h b/target/i386/cpu.h
 +     */
 +    bool x_tsc_host;
 +
++    /*
++     * x-pm-*: a real part's power management, for stealth machines (whose
++     * MSR filter hands these MSRs to QEMU, target/i386/kvm/kvm.c): ratios
++     * (base 0 = off), turbo ratio limits (MSR 0x1AD), TjMax, TDP in W,
++     * microarchitecture generation (1 Westmere .. 5 Broadwell: RAPL, PLN,
++     * PTM from 2), bus clock, server part (DRAM RAPL domain, no graphics).
++     */
++    uint8_t x_pm_base, x_pm_min, x_pm_tjmax, x_pm_gen, x_pm_bus_mhz;
++    bool x_pm_server;
++    uint32_t x_pm_tdp;
++    uint64_t x_pm_turbo;
++    struct {
++        /* guest-written registers */
++        uint64_t perf_ctl, clock_mod, therm_int, pkg_therm_int, epb;
++        uint64_t pkg_limit, pp0_limit, pp1_limit;
++        /* energy (first CPU's: the package's), in microjoules */
++        uint64_t e_pkg, e_pp0, e_pp1, e_dram;
++        /* not migrated */
++        int64_t last_ns, last_cpu_ns, pkg_last_ns, pkg_last_cpu_ns;
++        double util;
++        int temp;
++    } pm;
++
      /*
       * Compatibility bits for old machine types.
       * If true, use the same cache model in CPUID leaf 0x2
 diff -ruN a/target/i386/kvm/kvm.c b/target/i386/kvm/kvm.c
 --- a/target/i386/kvm/kvm.c	2026-12-05 22:59:58.874472817 -0300
-+++ b/target/i386/kvm/kvm.c	2026-12-05 23:00:07.422160115 -0300
-@@ -2272,6 +2272,9 @@
++++ b/target/i386/kvm/kvm.c	2026-12-06 00:01:13.556797568 -0300
+@@ -52,6 +52,8 @@
+ #include "qemu/error-report.h"
+ #include "qemu/memalign.h"
+ #include "hw/i386/x86.h"
++#include "hw/core/boards.h"
++#include "qemu/timer.h"
+ #include "hw/i386/kvm/xen_evtchn.h"
+ #include "hw/i386/pc.h"
+ #include "hw/i386/apic.h"
+@@ -197,7 +199,8 @@
+ static struct kvm_cpuid2 *hv_cpuid_cache;
+ static struct kvm_msr_list *kvm_feature_msrs;
+ 
+-static KVMMSRHandlers msr_handlers[KVM_MSR_FILTER_MAX_RANGES];
++/* More handlers than KVM's filter ranges: kvm_install_msr_filters groups them */
++static KVMMSRHandlers msr_handlers[48];
+ 
+ #define BUS_LOCK_SLICE_TIME 1000000000ULL /* ns */
+ static RateLimit bus_lock_ratelimit_ctrl;
+@@ -2272,6 +2275,9 @@
              -ENOTSUP;
          if (r > 0) {
              env->tsc_khz = r;
@@ -964,3 +1154,422 @@ diff -ruN a/target/i386/kvm/kvm.c b/target/i386/kvm/kvm.c
          }
      }
  
+@@ -3335,6 +3341,283 @@
+     return ret;
+ }
+ 
++/*
++ * x-pm (stealth machines): the power and thermal MSRs of a real Intel part,
++ * where KVM fakes some (IA32_PERF_STATUS 0x40000003e8, PLATFORM_INFO with
++ * no ratios, RAPL energy stuck at 0, no SMIs) and faults on the rest.
++ * Temperatures and energy follow how busy the vCPUs are (their threads'
++ * CPU time) over the VM's clock; written registers and energy are saved
++ * with the CPU (cpu/x-pm). Without x-pm-ratio-base they fault.
++ */
++static QemuMutex pm_lock;
++
++static int64_t pm_cpu_ns(clockid_t id)
++{
++    struct timespec ts;
++
++    clock_gettime(id, &ts);
++    return ts.tv_sec * NANOSECONDS_PER_SECOND + ts.tv_nsec;
++}
++
++static uint64_t pm_hash(uint64_t x)
++{
++    x ^= x >> 33;
++    x *= 0xff51afd7ed558ccdULL;
++    x ^= x >> 33;
++    return x;
++}
++
++/* On the vCPU's own thread: its load, averaged over ~2 s. */
++static void pm_core_update(X86CPU *cpu)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    int64_t c = pm_cpu_ns(CLOCK_THREAD_CPUTIME_ID);
++
++    if (cpu->pm.last_ns && now > cpu->pm.last_ns && c >= cpu->pm.last_cpu_ns) {
++        double dt = (now - cpu->pm.last_ns) / 1e9;
++        double u = MIN((c - cpu->pm.last_cpu_ns) / 1e9 / dt, 1.0);
++
++        cpu->pm.util += (u - cpu->pm.util) * (1 - exp(-dt / 2.0));
++    }
++    cpu->pm.last_ns = now;
++    cpu->pm.last_cpu_ns = c;
++}
++
++static int pm_core_temp(X86CPU *cpu)
++{
++    double idle = 33 + cpu->x_pm_tdp / 25.0;
++    double hot = cpu->x_pm_tjmax - 28;
++    int core = CPU(cpu)->cpu_index;
++    uint64_t step = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / (2 * NANOSECONDS_PER_SECOND);
++
++    pm_core_update(cpu);
++    cpu->pm.temp = lround(idle + (core % 4) * 0.8 + (hot - idle) * cpu->pm.util +
++                          (double)(pm_hash(step * 64 + core) % 3) - 1);
++    return cpu->pm.temp;
++}
++
++/* The package's energy, kept in the first CPU's state. */
++static void pm_pkg_update(void)
++{
++    X86CPU *c0 = X86_CPU(first_cpu);
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    int64_t pc = pm_cpu_ns(CLOCK_PROCESS_CPUTIME_ID);
++
++    qemu_mutex_lock(&pm_lock);
++    if (c0->pm.pkg_last_ns && now > c0->pm.pkg_last_ns &&
++        pc >= c0->pm.pkg_last_cpu_ns) {
++        double dt = (now - c0->pm.pkg_last_ns) / 1e9;
++        double u = MIN((pc - c0->pm.pkg_last_cpu_ns) / 1e9 /
++                       (dt * MAX(current_machine->smp.cpus, 1)), 1.0);
++        double tdp = c0->x_pm_tdp, idle = 2 + tdp * 0.08;
++        double p = idle + (tdp * 0.85 - idle) * u;
++
++        c0->pm.e_pkg += p * dt * 1e6;
++        c0->pm.e_pp0 += (0.6 * (p - idle) + 0.25 * idle) * dt * 1e6;
++        c0->pm.e_pp1 += (0.3 + 0.02 * p) * dt * 1e6;
++        c0->pm.e_dram += (2.0 + 1.5 * u) * dt * 1e6;
++    }
++    c0->pm.pkg_last_ns = now;
++    c0->pm.pkg_last_cpu_ns = pc;
++    qemu_mutex_unlock(&pm_lock);
++}
++
++static uint64_t pm_energy(X86CPU *cpu, uint64_t uj)
++{
++    int esu = cpu->x_pm_gen >= 4 ? 14 : 16;
++
++    return (uint64_t)fmod(uj / 1e6 * (1 << esu), 4294967296.0);
++}
++
++static bool kvm_rdmsr_x_pm(X86CPU *cpu, uint32_t msr, uint64_t *val)
++{
++    X86CPU *c0 = X86_CPU(first_cpu);
++    bool snb = cpu->x_pm_gen >= 2, client = !cpu->x_pm_server;
++    int shift = snb ? 8 : 0;
++    CPUState *cs;
++
++    if (!cpu->x_pm_base) {
++        return false;
++    }
++    switch (msr) {
++    case MSR_SMI_COUNT:
++        *val = 4 + qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) /
++                   (23 * NANOSECONDS_PER_SECOND);
++        return true;
++    case 0xce: /* MSR_PLATFORM_INFO */
++        *val = ((uint64_t)cpu->x_pm_base << 8) | (1ULL << 28) |
++               (snb ? 1ULL << 29 : 0) |
++               (cpu->x_pm_gen >= 3 ? 1ULL << 31 : 0) | /* CPUID faulting */
++               ((uint64_t)cpu->x_pm_min << 40);
++        return true;
++    case 0xe2: /* MSR_PKG_CST_CONFIG_CONTROL, locked by the firmware */
++        *val = snb ? 0x1e008403 : 0x8403;
++        return true;
++    case 0x198: { /* IA32_PERF_STATUS */
++        int req = (cpu->pm.perf_ctl >> shift) & 0xff, r = cpu->x_pm_base;
++        int active = 0;
++
++        pm_core_update(cpu);
++        if (req > cpu->x_pm_base && cpu->x_pm_turbo) {
++            CPU_FOREACH(cs) {
++                active += X86_CPU(cs)->pm.util > 0.3;
++            }
++            active = MIN(MAX(active, 1), 8);
++            r = (cpu->x_pm_turbo >> (8 * (active - 1))) & 0xff;
++        } else if (req) {
++            r = MAX(MIN(req, cpu->x_pm_base), cpu->x_pm_min);
++        }
++        *val = (uint64_t)r << shift;
++        if (snb) {
++            *val |= (uint64_t)lround((0.70 + 0.012 * r) * 8192) << 32;
++        }
++        return true;
++    }
++    case 0x199: /* IA32_PERF_CTL */
++        *val = cpu->pm.perf_ctl;
++        return true;
++    case 0x19a: /* IA32_CLOCK_MODULATION */
++        *val = cpu->pm.clock_mod;
++        return true;
++    case 0x19b: /* IA32_THERM_INTERRUPT */
++        *val = cpu->pm.therm_int;
++        return true;
++    case 0x19c: /* IA32_THERM_STATUS: valid, 1 C resolution, readout */
++        *val = 0x88000000ULL |
++               ((uint64_t)MAX(cpu->x_pm_tjmax - pm_core_temp(cpu), 0) << 16);
++        return true;
++    case 0x1a2: /* MSR_TEMPERATURE_TARGET */
++        *val = (uint64_t)cpu->x_pm_tjmax << 16;
++        return true;
++    case 0x1ad: /* MSR_TURBO_RATIO_LIMIT */
++        *val = cpu->x_pm_turbo;
++        return cpu->x_pm_turbo != 0;
++    case 0x1b0: /* IA32_ENERGY_PERF_BIAS */
++        *val = cpu->pm.epb;
++        return true;
++    case 0x1b1: { /* IA32_PACKAGE_THERM_STATUS */
++        int t = pm_core_temp(cpu);
++
++        CPU_FOREACH(cs) {
++            t = MAX(t, X86_CPU(cs)->pm.temp);
++        }
++        *val = 0x88000000ULL |
++               ((uint64_t)MAX(cpu->x_pm_tjmax - t, 0) << 16);
++        return snb;
++    }
++    case 0x1b2: /* IA32_PACKAGE_THERM_INTERRUPT */
++        *val = cpu->pm.pkg_therm_int;
++        return snb;
++    case MSR_RAPL_POWER_UNIT:
++        *val = cpu->x_pm_gen >= 4 ? 0xa0e03 : 0xa1003;
++        return snb;
++    case MSR_PKG_POWER_LIMIT:
++        *val = c0->pm.pkg_limit ? c0->pm.pkg_limit :
++               ((uint64_t)cpu->x_pm_tdp * 8) | (1 << 15) | (0x6eULL << 17) |
++               ((uint64_t)(cpu->x_pm_tdp * 10) << 32) | (1ULL << 47) |
++               (0x21ULL << 49);
++        return snb;
++    case MSR_PKG_ENERGY_STATUS:
++        pm_pkg_update();
++        *val = pm_energy(cpu, c0->pm.e_pkg);
++        return snb;
++    case MSR_PKG_POWER_INFO:
++        *val = ((uint64_t)cpu->x_pm_tdp * 8) |
++               ((uint64_t)cpu->x_pm_tdp * 4 << 16) |
++               ((uint64_t)cpu->x_pm_tdp * 12 << 32);
++        return snb;
++    case 0x638: /* MSR_PP0_POWER_LIMIT */
++        *val = c0->pm.pp0_limit;
++        return snb;
++    case 0x639: /* MSR_PP0_ENERGY_STATUS */
++        pm_pkg_update();
++        *val = pm_energy(cpu, c0->pm.e_pp0);
++        return snb;
++    case 0x640: /* MSR_PP1_POWER_LIMIT */
++        *val = c0->pm.pp1_limit;
++        return snb && client;
++    case 0x641: /* MSR_PP1_ENERGY_STATUS (graphics) */
++        pm_pkg_update();
++        *val = pm_energy(cpu, c0->pm.e_pp1);
++        return snb && client;
++    case 0x619: /* MSR_DRAM_ENERGY_STATUS */
++        pm_pkg_update();
++        *val = pm_energy(cpu, c0->pm.e_dram);
++        return snb && !client;
++    }
++    return false;
++}
++
++static bool kvm_wrmsr_x_pm(X86CPU *cpu, uint32_t msr, uint64_t val)
++{
++    X86CPU *c0 = X86_CPU(first_cpu);
++    bool snb = cpu->x_pm_gen >= 2;
++
++    if (!cpu->x_pm_base) {
++        return false;
++    }
++    switch (msr) {
++    case 0x199:
++        cpu->pm.perf_ctl = val & 0x10000ffffULL;
++        return true;
++    case 0x19a:
++        cpu->pm.clock_mod = val & 0x1f;
++        return true;
++    case 0x19b:
++        cpu->pm.therm_int = val & 0x1ffffffULL;
++        return true;
++    case 0x19c: /* clears log bits */
++        return true;
++    case 0x1b0:
++        cpu->pm.epb = val & 0xf;
++        return true;
++    case 0x1b1:
++        return snb;
++    case 0x1b2:
++        cpu->pm.pkg_therm_int = val & 0x1ffffffULL;
++        return snb;
++    case MSR_PKG_POWER_LIMIT:
++        c0->pm.pkg_limit = val;
++        return snb;
++    case 0x638:
++        c0->pm.pp0_limit = val;
++        return snb;
++    case 0x640:
++        c0->pm.pp1_limit = val;
++        return snb && !cpu->x_pm_server;
++    }
++    return false;
++}
++
++static int kvm_install_x_pm(KVMState *s)
++{
++    static const uint32_t rd[] = {
++        MSR_SMI_COUNT, 0xce, 0xe2, 0x198, 0x1a2, 0x1ad,
++        MSR_RAPL_POWER_UNIT, MSR_PKG_ENERGY_STATUS, MSR_PKG_POWER_INFO,
++        0x639, 0x641, 0x619,
++    };
++    static const uint32_t rw[] = {
++        0x199, 0x19a, 0x19b, 0x19c, 0x1b0, 0x1b1, 0x1b2,
++        MSR_PKG_POWER_LIMIT, 0x638, 0x640,
++    };
++    int i, ret;
++
++    qemu_mutex_init(&pm_lock);
++    for (i = 0; i < ARRAY_SIZE(rd); i++) {
++        ret = kvm_filter_msr(s, rd[i], kvm_rdmsr_x_pm, NULL);
++        if (ret < 0) {
++            return ret;
++        }
++    }
++    for (i = 0; i < ARRAY_SIZE(rw); i++) {
++        ret = kvm_filter_msr(s, rw[i], kvm_rdmsr_x_pm, kvm_wrmsr_x_pm);
++        if (ret < 0) {
++            return ret;
++        }
++    }
++    return 0;
++}
++
+ static int kvm_vm_enable_userspace_msr(KVMState *s)
+ {
+     int ret;
+@@ -3565,6 +3848,16 @@
+             return ret;
+         }
+ 
++        if (object_dynamic_cast(OBJECT(ms), TYPE_X86_MACHINE) &&
++            X86_MACHINE(ms)->stealth) {
++            ret = kvm_install_x_pm(s);
++            if (ret < 0) {
++                error_report("Could not install x-pm MSR handlers: %s",
++                             strerror(-ret));
++                return ret;
++            }
++        }
++
+         if (s->msr_energy.enable == true) {
+             ret = kvm_vm_enable_energy_msrs(s);
+             if (ret < 0) {
+@@ -6320,34 +6613,51 @@
+     }
+ }
+ 
++/*
++ * One filter range per 256-MSR window and access type, whose bitmap denies
++ * (hands to QEMU) the handled MSRs and allows the rest: more handlers than
++ * KVM_MSR_FILTER_MAX_RANGES fit.
++ */
+ static int kvm_install_msr_filters(KVMState *s)
+ {
+-    uint64_t zero = 0;
++    static uint8_t bitmaps[KVM_MSR_FILTER_MAX_RANGES][256 / 8];
+     struct kvm_msr_filter filter = {
+         .flags = KVM_MSR_FILTER_DEFAULT_ALLOW,
+     };
+-    int i, j = 0;
+-
+-    QEMU_BUILD_BUG_ON(ARRAY_SIZE(msr_handlers) != ARRAY_SIZE(filter.ranges));
+-    for (i = 0; i < ARRAY_SIZE(msr_handlers); i++) {
+-        KVMMSRHandlers *handler = &msr_handlers[i];
+-        if (handler->msr) {
+-            struct kvm_msr_filter_range *range = &filter.ranges[j++];
+-
+-            *range = (struct kvm_msr_filter_range) {
+-                .flags = 0,
+-                .nmsrs = 1,
+-                .base = handler->msr,
+-                .bitmap = (__u8 *)&zero,
+-            };
+-
+-            if (handler->rdmsr) {
+-                range->flags |= KVM_MSR_FILTER_READ;
++    static const uint32_t types[] = { KVM_MSR_FILTER_READ,
++                                      KVM_MSR_FILTER_WRITE };
++    int i, j, t, n = 0;
++
++    for (t = 0; t < ARRAY_SIZE(types); t++) {
++        for (i = 0; i < ARRAY_SIZE(msr_handlers); i++) {
++            KVMMSRHandlers *handler = &msr_handlers[i];
++            uint32_t base = handler->msr & ~0xffu;
++
++            if (!handler->msr ||
++                !(types[t] == KVM_MSR_FILTER_READ ? (void *)handler->rdmsr
++                                                  : (void *)handler->wrmsr)) {
++                continue;
+             }
+-
+-            if (handler->wrmsr) {
+-                range->flags |= KVM_MSR_FILTER_WRITE;
++            for (j = 0; j < n; j++) {
++                if (filter.ranges[j].flags == types[t] &&
++                    filter.ranges[j].base == base) {
++                    break;
++                }
++            }
++            if (j == n) {
++                if (n == KVM_MSR_FILTER_MAX_RANGES) {
++                    return -E2BIG;
++                }
++                memset(bitmaps[n], 0xff, sizeof(bitmaps[n]));
++                filter.ranges[n++] = (struct kvm_msr_filter_range) {
++                    .flags = types[t],
++                    .nmsrs = 256,
++                    .base = base,
++                    .bitmap = bitmaps[j],
++                };
+             }
++            bitmaps[j][(handler->msr - base) / 8] &=
++                ~(1u << ((handler->msr - base) % 8));
+         }
+     }
+ 
+diff -ruN a/target/i386/machine.c b/target/i386/machine.c
+--- a/target/i386/machine.c	2026-12-05 23:57:53.612365675 -0300
++++ b/target/i386/machine.c	2026-12-05 23:57:53.628169794 -0300
+@@ -636,6 +636,33 @@
+     return env->msr_ia32_feature_control != 0;
+ }
+ 
++static bool x_pm_needed(void *opaque)
++{
++    return ((X86CPU *)opaque)->x_pm_base != 0;
++}
++
++static const VMStateDescription vmstate_x_pm = {
++    .name = "cpu/x-pm",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = x_pm_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT64(pm.perf_ctl, X86CPU),
++        VMSTATE_UINT64(pm.clock_mod, X86CPU),
++        VMSTATE_UINT64(pm.therm_int, X86CPU),
++        VMSTATE_UINT64(pm.pkg_therm_int, X86CPU),
++        VMSTATE_UINT64(pm.epb, X86CPU),
++        VMSTATE_UINT64(pm.pkg_limit, X86CPU),
++        VMSTATE_UINT64(pm.pp0_limit, X86CPU),
++        VMSTATE_UINT64(pm.pp1_limit, X86CPU),
++        VMSTATE_UINT64(pm.e_pkg, X86CPU),
++        VMSTATE_UINT64(pm.e_pp0, X86CPU),
++        VMSTATE_UINT64(pm.e_pp1, X86CPU),
++        VMSTATE_UINT64(pm.e_dram, X86CPU),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static const VMStateDescription vmstate_msr_ia32_misc_enable = {
+     .name = "cpu/msr_ia32_misc_enable",
+     .version_id = 1,
+@@ -1868,6 +1895,7 @@
+         &vmstate_msr_tsc_adjust,
+         &vmstate_msr_tscdeadline,
+         &vmstate_msr_ia32_misc_enable,
++        &vmstate_x_pm,
+         &vmstate_msr_ia32_feature_control,
+         &vmstate_msr_architectural_pmu,
+         &vmstate_mpx,

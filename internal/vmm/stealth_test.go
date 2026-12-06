@@ -150,3 +150,27 @@ func TestCPUProfile(t *testing.T) {
 		t.Error("brandMHz")
 	}
 }
+
+func TestPMProfiles(t *testing.T) {
+	for _, p := range cpuProfiles {
+		d, ok := pmProfiles[p.Name]
+		if !ok {
+			t.Errorf("%s: no power data", p.Name)
+			continue
+		}
+		bus := 100
+		if p.gen == 1 {
+			bus = 133
+		}
+		if got := d.base * bus; got < p.MHz-50 || got > p.MHz+50 {
+			t.Errorf("%s: base ratio %d x %d MHz = %d, brand says %d", p.Name, d.base, bus, got, p.MHz)
+		}
+		if d.min >= d.base || len(d.turbo) == 0 || d.turbo[0] <= d.base || d.ucode == 0 {
+			t.Errorf("%s: implausible %+v", p.Name, d)
+		}
+		f := pmFlags(&p)
+		if !strings.Contains(f, "x-pm-ratio-base=") || !strings.Contains(f, "ucode-rev=0x") {
+			t.Errorf("%s: flags %q", p.Name, f)
+		}
+	}
+}
