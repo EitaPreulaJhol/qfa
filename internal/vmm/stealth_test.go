@@ -2,6 +2,7 @@ package vmm
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"regexp"
 	"strings"
 	"testing"
@@ -196,6 +197,34 @@ func TestTPMModels(t *testing.T) {
 	for _, m := range []*tpmModel{nuvotonNPCT650, infineonSLB9665} {
 		if l := len(m.manufacturer); l == 0 || l > 4 || len(m.vendor) > 16 || m.vid == 0 {
 			t.Errorf("%s: bad ids", m.name)
+		}
+	}
+}
+
+func TestSMARTData(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	all := append([]diskModel{}, diskModels...)
+	for _, d := range all {
+		if d.smart == "" || smartOffline(d) == "" || d.oui == 0 || d.ataMajor == 0 || d.transport == 0 {
+			t.Errorf("%s: incomplete", d.model)
+			continue
+		}
+		for i := 0; i < 50; i++ {
+			w := newDiskWear(r, d)
+			attrs := smartData(d, w)
+			if len(attrs) == 0 || len(attrs) > 30 {
+				t.Fatalf("%s: %d attributes", d.model, len(attrs))
+			}
+			hasPOH := false
+			for _, a := range attrs {
+				hasPOH = hasPOH || a.id == 9
+				if a.value < 0 || a.value > 253 || a.worst < 0 || a.worst > 253 || a.raw >= 1<<48 {
+					t.Errorf("%s: attribute %d out of range: %+v", d.model, a.id, a)
+				}
+			}
+			if !hasPOH {
+				t.Errorf("%s: no power-on hours", d.model)
+			}
 		}
 	}
 }

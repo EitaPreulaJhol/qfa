@@ -73,7 +73,8 @@ Without a matching profile, use vm_create with explicit fields and follow the sa
   ACPI (with a thermal zone), chipset and graphics ids, firmware (qfa's OVMF: no EDK II boot
   entries or logo; the OEM's and Microsoft's Secure Boot keys, enforced on Windows unless
   secure_boot=false, which kd_configure needs; fw_cfg's ports off once the OS runs), no
-  option ROMs, an ME (HECI), EHCI with Intel's hubs, the workstations' TPM 2.0 (Nuvoton, Infineon), the OEM's keyboard, AMI's ACPI names and
+  option ROMs, an ME (HECI), EHCI with Intel's hubs, the workstations' TPM 2.0 (Nuvoton, Infineon), the disk's SMART
+  history and SATA identity, the OEM's keyboard, AMI's ACPI names and
   legacy devices, KVM's MSRs fault, the part's power and thermal MSRs, microcode and ACPI P-states
   (the OS scales the clock), invariant TSC, HD Audio, disk, NICs, USB and
   monitor. What stays: VM-exit timing (CPUID ~2300 cycles), QEMU's

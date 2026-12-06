@@ -615,6 +615,7 @@ type identity struct {
 	memSpeed                           int
 	disk                               diskModel
 	diskSerial                         string
+	diskWear                           diskWear
 	mac, kdnetMAC                      string
 	oemID                              string
 	subsysVendor, subsysID             int // PCI subsystem of the board's devices
@@ -628,16 +629,271 @@ type diskModel struct {
 	gb                      int
 	ssd                     bool
 	era                     string // DDR3 (older desktops), DDR4 or "" (any)
+	smart                   string // SMART attribute set (smartFamilies)
+	// IDENTIFY: ATA major and minor versions (words 80, 81), SATA transport
+	// version (222), the maker's IEEE OUI (the WWN's)
+	ataMajor, ataMinor, transport uint16
+	oui                           uint64
 }
 
+// ATA major versions (word 80: ATA/ATAPI-4 to ...) and SATA transport
+// versions (word 222: SATA 1.0a to ...).
+const (
+	ata8   = 0x01f0
+	acs2   = 0x03f0
+	acs3   = 0x07f0
+	sata30 = 0x103f
+	sata31 = 0x107f
+	sata32 = 0x10ff
+)
+
 var diskModels = []diskModel{
-	{model: "Samsung SSD 840 EVO 250GB", firmware: "EXT0BB6Q", serial: "S1DBNSAD#####?", gb: 250, ssd: true, era: "DDR3"},
-	{model: "Samsung SSD 850 EVO 500GB", firmware: "EMT02B6Q", serial: "S21JNXAG#####?", gb: 500, ssd: true},
-	{model: "Crucial_CT275MX300SSD1", firmware: "M0CR040", serial: "1640%%%%%%%%", gb: 275, ssd: true},
-	{model: "ST1000DM003-1CH162", firmware: "CC47", serial: "Z1D?????", gb: 1000, era: "DDR3"},
-	{model: "WDC WD10EZEX-08WN4A0", firmware: "01.01A01", serial: "WD-WCC6Y???????", gb: 1000},
-	{model: "Samsung SSD 850 PRO 512GB", firmware: "EXM04B6Q", serial: "S250NXAG#####?", gb: 512, ssd: true, era: "DDR4"},
-	{model: "INTEL SSDSC2BB480G6", firmware: "G2010150", serial: "BTWA########480BGN", gb: 480, ssd: true, era: "DDR4"},
+	{model: "Samsung SSD 840 EVO 250GB", firmware: "EXT0BB6Q", serial: "S1DBNSAD#####?", gb: 250, ssd: true, era: "DDR3",
+		smart: "samsung", ataMajor: acs2, ataMinor: 0x0039, transport: sata31, oui: 0x002538},
+	{model: "Samsung SSD 850 EVO 500GB", firmware: "EMT02B6Q", serial: "S21JNXAG#####?", gb: 500, ssd: true,
+		smart: "samsung", ataMajor: acs2, ataMinor: 0x0039, transport: sata31, oui: 0x002538},
+	{model: "Crucial_CT275MX300SSD1", firmware: "M0CR040", serial: "1640%%%%%%%%", gb: 275, ssd: true,
+		smart: "crucial", ataMajor: acs3, ataMinor: 0x011b, transport: sata32, oui: 0x00a075},
+	{model: "ST1000DM003-1CH162", firmware: "CC47", serial: "Z1D?????", gb: 1000, era: "DDR3",
+		smart: "seagate", ataMajor: ata8, ataMinor: 0x0029, transport: sata30, oui: 0x000c50},
+	{model: "WDC WD10EZEX-08WN4A0", firmware: "01.01A01", serial: "WD-WCC6Y???????", gb: 1000,
+		smart: "wd", ataMajor: acs3, ataMinor: 0x006d, transport: sata31, oui: 0x0014ee},
+	{model: "Samsung SSD 850 PRO 512GB", firmware: "EXM04B6Q", serial: "S250NXAG#####?", gb: 512, ssd: true, era: "DDR4",
+		smart: "samsung", ataMajor: acs2, ataMinor: 0x0039, transport: sata31, oui: 0x002538},
+	{model: "INTEL SSDSC2BB480G6", firmware: "G2010150", serial: "BTWA########480BGN", gb: 480, ssd: true, era: "DDR4",
+		smart: "intel", ataMajor: acs2, ataMinor: 0x0110, transport: sata30, oui: 0x5cd2e4},
+}
+
+// diskWear is a disk's life so far, from which its SMART data is made.
+type diskWear struct {
+	hours, cycles, unsafe  int // power-on hours, power cycles, unsafe shutdowns
+	loadCycles             int // head load/unload cycles (HDD)
+	temp, tempMin, tempMax int
+	gbWritten, gbRead      int
+	readErrors, seeks      int // Seagate's raw read error and seek counters
+	spinUpMs               int
+	wwn                    uint64
+}
+
+func newDiskWear(r *rand.Rand, d diskModel) diskWear {
+	w := diskWear{hours: 6000 + r.IntN(24000)}
+	if d.ssd {
+		w.hours = 3000 + r.IntN(17000)
+	}
+	w.cycles = w.hours / (6 + r.IntN(9))
+	w.unsafe = w.cycles/40 + r.IntN(20)
+	w.loadCycles = w.cycles + r.IntN(400)
+	if d.smart == "seagate" { // the DM003's notorious head parking
+		w.loadCycles = w.hours * (2 + r.IntN(3))
+	}
+	w.temp = 28 + r.IntN(8)
+	w.tempMin, w.tempMax = w.temp-6-r.IntN(6), w.temp+4+r.IntN(8)
+	w.gbWritten = w.hours * (300 + r.IntN(900)) / 1000
+	w.gbRead = w.gbWritten * (150 + r.IntN(200)) / 100
+	w.readErrors = 50_000_000 + r.IntN(190_000_000)
+	w.seeks = w.hours*3000 + r.IntN(1_000_000)
+	w.spinUpMs = 2100 + r.IntN(400)
+	w.wwn = 5<<60 | d.oui<<36 | uint64(r.Int64N(1<<36))
+	return w
+}
+
+type smartAttr struct {
+	id                  int
+	flags               int
+	value, worst, thres int
+	raw                 uint64
+}
+
+// clampNorm keeps a normalized SMART value in 1..253.
+func clampNorm(v int) int { return max(1, min(253, v)) }
+
+// smartData is the disk's SMART attributes as its maker's firmware reports
+// them (the attributes, flags, thresholds and how values age, after
+// smartctl reports of the models), for its wear.
+func smartData(d diskModel, w diskWear) []smartAttr {
+	lba := func(gb int) uint64 { return uint64(gb) * 1_000_000_000 / 512 }
+	tmm := func(b2, b3 int) uint64 {
+		return uint64(w.temp) | uint64(w.tempMin)<<uint(8*b2) | uint64(w.tempMax)<<uint(8*b3)
+	}
+	switch d.smart {
+	case "seagate":
+		poh := clampNorm(100 - w.hours/876)
+		return []smartAttr{
+			{1, 0x000f, 110 + w.readErrors%10, 99, 6, uint64(w.readErrors)},
+			{3, 0x0003, 97, 96, 0, 0},
+			{4, 0x0032, clampNorm(100 - w.cycles/1000), clampNorm(100 - w.cycles/1000), 20, uint64(w.cycles + 13)},
+			{5, 0x0033, 100, 100, 10, 0},
+			{7, 0x000f, 78 + w.seeks%10, 60, 30, uint64(w.seeks)},
+			{9, 0x0032, poh, poh, 0, uint64(w.hours)},
+			{10, 0x0013, 100, 100, 97, 0},
+			{12, 0x0032, clampNorm(100 - w.cycles/1000), clampNorm(100 - w.cycles/1000), 20, uint64(w.cycles)},
+			{183, 0x0032, 100, 100, 0, 0},
+			{184, 0x0032, 100, 100, 99, 0},
+			{187, 0x0032, 100, 100, 0, 0},
+			{188, 0x0032, 100, 100, 0, 0},
+			{189, 0x003a, 100, 100, 0, 0},
+			{190, 0x0022, 100 - w.temp, 100 - w.tempMax, 45, tmm(2, 3)},
+			{191, 0x0032, 100, 100, 0, 0},
+			{192, 0x0032, 100, 100, 0, uint64(w.unsafe)},
+			{193, 0x0032, clampNorm(100 - w.loadCycles/2000), clampNorm(100 - w.loadCycles/2000), 0, uint64(w.loadCycles)},
+			{194, 0x0022, w.temp, w.tempMax, 0, uint64(w.temp) | uint64(w.tempMin)<<24},
+			{197, 0x0012, 100, 100, 0, 0},
+			{198, 0x0010, 100, 100, 0, 0},
+			{199, 0x003e, 200, 200, 0, 0},
+			{240, 0x0000, 100, 253, 0, uint64(w.hours * 98 / 100)},
+			{241, 0x0000, 100, 253, 0, lba(w.gbWritten)},
+			{242, 0x0000, 100, 253, 0, lba(w.gbRead)},
+		}
+	case "wd":
+		poh := clampNorm(100 - w.hours/730)
+		return []smartAttr{
+			{1, 0x002f, 200, 200, 51, 0},
+			{3, 0x0027, 175, 171, 21, uint64(w.spinUpMs)},
+			{4, 0x0032, clampNorm(100 - w.cycles/1000), clampNorm(100 - w.cycles/1000), 0, uint64(w.cycles + 7)},
+			{5, 0x0033, 200, 200, 140, 0},
+			{7, 0x002e, 200, 200, 0, 0},
+			{9, 0x0032, poh, poh, 0, uint64(w.hours)},
+			{10, 0x0032, 100, 100, 0, 0},
+			{11, 0x0032, 100, 100, 0, 0},
+			{12, 0x0032, clampNorm(100 - w.cycles/1000), clampNorm(100 - w.cycles/1000), 0, uint64(w.cycles)},
+			{192, 0x0032, 200, 200, 0, uint64(w.unsafe)},
+			{193, 0x0032, 200, 200, 0, uint64(w.loadCycles)},
+			{194, 0x0022, 143 - w.temp, 143 - w.tempMax, 0, uint64(w.temp)},
+			{196, 0x0032, 200, 200, 0, 0},
+			{197, 0x0032, 200, 200, 0, 0},
+			{198, 0x0030, 100, 253, 0, 0},
+			{199, 0x0032, 200, 200, 0, 0},
+			{200, 0x0008, 100, 253, 0, 0},
+		}
+	case "samsung":
+		pe := w.gbWritten * 3 / 2 / d.gb // P/E cycles: writes and amplification over the capacity
+		return []smartAttr{
+			{5, 0x0033, 100, 100, 10, 0},
+			{9, 0x0032, clampNorm(99 - w.hours/4000), clampNorm(99 - w.hours/4000), 0, uint64(w.hours)},
+			{12, 0x0032, clampNorm(99 - w.cycles/1000), clampNorm(99 - w.cycles/1000), 0, uint64(w.cycles)},
+			{177, 0x0013, clampNorm(100 - pe/30), clampNorm(100 - pe/30), 0, uint64(pe)},
+			{179, 0x0013, 100, 100, 10, 0},
+			{181, 0x0032, 100, 100, 10, 0},
+			{182, 0x0032, 100, 100, 10, 0},
+			{183, 0x0013, 100, 100, 10, 0},
+			{187, 0x0032, 100, 100, 0, 0},
+			{190, 0x0032, 100 - w.temp, 100 - w.tempMax, 0, uint64(w.temp)},
+			{195, 0x001a, 200, 200, 0, 0},
+			{199, 0x003e, 100, 100, 0, 0},
+			{235, 0x0012, 99, 99, 0, uint64(w.unsafe)},
+			{241, 0x0032, 99, 99, 0, lba(w.gbWritten)},
+		}
+	case "crucial":
+		erase := w.gbWritten * 2 / d.gb
+		used := erase * 100 / 1500
+		return []smartAttr{
+			{1, 0x002f, 100, 100, 0, 0},
+			{5, 0x0032, 100, 100, 10, 0},
+			{9, 0x0032, 100, 100, 0, uint64(w.hours)},
+			{12, 0x0032, 100, 100, 0, uint64(w.cycles)},
+			{171, 0x0032, 100, 100, 0, 0},
+			{172, 0x0032, 100, 100, 0, 0},
+			{173, 0x0032, clampNorm(100 - used), clampNorm(100 - used), 0, uint64(erase)},
+			{174, 0x0032, 100, 100, 0, uint64(w.unsafe)},
+			{180, 0x0033, 0, 0, 0, 2005},
+			{183, 0x0032, 100, 100, 0, 0},
+			{184, 0x0032, 100, 100, 0, 0},
+			{187, 0x0032, 100, 100, 0, 0},
+			{194, 0x0022, 100 - w.temp, 100 - w.tempMax, 0, uint64(w.temp) | uint64(w.tempMax)<<32},
+			{196, 0x0032, 100, 100, 0, 0},
+			{197, 0x0032, 100, 100, 0, 0},
+			{198, 0x0030, 100, 100, 0, 0},
+			{199, 0x0032, 100, 100, 0, 0},
+			{202, 0x0030, clampNorm(100 - used), clampNorm(100 - used), 1, uint64(used)},
+			{206, 0x000e, 100, 100, 0, 0},
+			{210, 0x0032, 100, 100, 0, 0},
+			{246, 0x0032, 100, 100, 0, lba(w.gbWritten)},
+			{247, 0x0032, 100, 100, 0, uint64(w.gbWritten) * 1_000_000_000 / 32768},
+			{248, 0x0032, 100, 100, 0, uint64(w.gbWritten) * 1_000_000_000 / 32768 * 3 / 2},
+		}
+	case "intel":
+		mib32 := func(gb int) uint64 { return uint64(gb) * 1000 / 32 * 1000 / 1024 * 1000 / 1024 }
+		wear := w.gbWritten * 2 / d.gb / 30
+		return []smartAttr{
+			{5, 0x0032, 100, 100, 0, 0},
+			{9, 0x0032, 100, 100, 0, uint64(w.hours)},
+			{12, 0x0032, 100, 100, 0, uint64(w.cycles)},
+			{170, 0x0033, 100, 100, 10, 0},
+			{171, 0x0032, 100, 100, 0, 0},
+			{172, 0x0032, 100, 100, 0, 0},
+			{174, 0x0032, 100, 100, 0, uint64(w.unsafe)},
+			{175, 0x0033, 100, 100, 10, 0xffff00250277},
+			{183, 0x0032, 100, 100, 0, 0},
+			{184, 0x0033, 100, 100, 90, 0},
+			{187, 0x0032, 100, 100, 0, 0},
+			{190, 0x0022, 100 - w.temp, 100 - w.tempMax, 0, tmm(2, 3)},
+			{192, 0x0032, 100, 100, 0, uint64(w.unsafe)},
+			{194, 0x0022, 100, 100, 0, uint64(w.temp)},
+			{197, 0x0032, 100, 100, 0, 0},
+			{199, 0x003e, 100, 100, 0, 0},
+			{232, 0x0033, 100, 100, 10, 0},
+			{233, 0x0032, clampNorm(100 - wear), clampNorm(100 - wear), 0, 0},
+			{234, 0x0032, 100, 100, 0, 0},
+			{241, 0x0032, 100, 100, 0, mib32(w.gbWritten)},
+			{242, 0x0032, 100, 100, 0, mib32(w.gbRead)},
+		}
+	}
+	return nil
+}
+
+// smartOffline is the SMART data's off-line collection and self-test
+// fields of the model: status, seconds, capability, short, extended and
+// conveyance self-test minutes (ide-hd x-smart-offline).
+func smartOffline(d diskModel) string {
+	switch d.smart {
+	case "seagate":
+		return "82:600:73:1:106:2"
+	case "wd":
+		return "82:10980:7b:2:113:5"
+	case "samsung":
+		return fmt.Sprintf("0:0:53:2:%d:0", max(20, d.gb/6))
+	case "crucial":
+		return "80:1385:7b:2:10:3"
+	case "intel":
+		return "0:0:79:1:2:0"
+	}
+	return ""
+}
+
+// diskConfig is the drive's ide-hd and the AHCI controller's properties
+// (patch 0003): a SATA drive's IDENTIFY data, its SMART data, the link
+// speed of the board's chipset (ICH10R: 3 Gb/s), no TRIM on a hard disk,
+// whose 4 KiB physical sectors it reports.
+func diskConfig(it identity) string {
+	var b strings.Builder
+	gen := "3"
+	if it.sys.chipset == ich10r {
+		gen = "2"
+	}
+	b.WriteString(globalCfg("ich9-ahci", "x-speed", gen))
+	d := it.disk
+	if d.smart == "" {
+		return b.String()
+	}
+	b.WriteString(globalCfg("ide-hd", "x-sata-gen", gen))
+	b.WriteString(globalCfg("ide-hd", "x-ata-major", fmt.Sprintf("0x%04x", d.ataMajor)))
+	b.WriteString(globalCfg("ide-hd", "x-ata-minor", fmt.Sprintf("0x%04x", d.ataMinor)))
+	b.WriteString(globalCfg("ide-hd", "x-transport", fmt.Sprintf("0x%04x", d.transport)))
+	b.WriteString(globalCfg("ide-hd", "wwn", fmt.Sprintf("0x%016x", it.diskWear.wwn)))
+	var attrs []string
+	for _, a := range smartData(d, it.diskWear) {
+		attrs = append(attrs, fmt.Sprintf("%d:%x:%d:%d:%d:%x", a.id, a.flags, a.value, a.worst, a.thres, a.raw&(1<<48-1)))
+	}
+	b.WriteString(globalCfg("ide-hd", "x-smart", strings.Join(attrs, " ")))
+	b.WriteString(globalCfg("ide-hd", "x-smart-offline", smartOffline(d)))
+	if d.ssd {
+		b.WriteString(globalCfg("ide-hd", "x-form-factor", "3")) // 2.5"
+	} else {
+		b.WriteString(globalCfg("ide-hd", "x-form-factor", "2")) // 3.5"
+		b.WriteString(globalCfg("ide-hd", "physical_block_size", "4096"))
+		b.WriteString(globalCfg("ide-hd", "discard_granularity", "0"))
+	}
+	return b.String()
 }
 
 // monitorModel is the display the EDID describes (1920x1080).
@@ -760,7 +1016,8 @@ func newIdentity(id string, p *CPUProfile, cores, minGB int) identity {
 		}
 	}
 	if len(fits) == 0 {
-		fits = []diskModel{{model: "WDC WD20EZRZ-00Z5HB0", firmware: "80.00A80", serial: "WD-WCC4M???????", gb: max(2000, minGB)}}
+		fits = []diskModel{{model: "WDC WD20EZRZ-00Z5HB0", firmware: "80.00A80", serial: "WD-WCC4M???????", gb: max(2000, minGB),
+			smart: "wd", ataMajor: acs3, ataMinor: 0x011b, transport: sata31, oui: 0x0014ee}}
 	}
 	it.disk = fits[r.IntN(len(fits))]
 	it.diskSerial = pattern(r, it.disk.serial, 0)
@@ -772,6 +1029,7 @@ func newIdentity(id string, p *CPUProfile, cores, minGB int) identity {
 	it.monitor = monitors[s.oem]
 	it.monitorSerial = pattern(r, it.monitor.serial, 0)
 	it.monitorSerialNr = r.Uint32()
+	it.diskWear = newDiskWear(r, it.disk)
 	return it
 }
 
@@ -844,6 +1102,7 @@ func stealthConfig(it identity, gpuIDs bool) string {
 	b.WriteString(globalCfg("ide-hd", "model", it.disk.model))
 	b.WriteString(globalCfg("ide-hd", "serial", it.diskSerial))
 	b.WriteString(globalCfg("ide-hd", "ver", it.disk.firmware))
+	b.WriteString(diskConfig(it))
 	b.WriteString(globalCfg("ide-cd", "model", "HL-DT-ST DVD+-RW GHB0N"))
 	b.WriteString(globalCfg("ide-cd", "ver", "A1C0"))
 	// The tablet (absolute pointer, which VNC needs) as a Logitech mouse.

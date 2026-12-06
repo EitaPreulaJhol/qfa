@@ -43,6 +43,11 @@ qfa: properties to hide what only virtual machines have (vm_create stealth=true)
   x-revision/x-year/x-day: a real TPM chip's TIS ids and the vendor
   properties, algorithms and PCR banks TPM2_GetCapability reports,
   instead of swtpm's (IBM, libtpms' algorithms).
+  ide-hd x-sata-gen/x-ata-major/x-ata-minor/x-transport/x-form-factor:
+  a SATA drive's IDENTIFY words (with UDMA6, security frozen and the
+  integrity word); x-smart and x-smart-offline: its SMART data, power-on
+  hours advancing with the virtual clock. ich9-ahci x-speed: an Intel
+  PCH's AHCI 1.3 and link speed.
 - fw_cfg_io x-lock: selecting key 0x7f4c (qfa's OVMF does at
   ExitBootServices) turns fw_cfg's ports off until reset (reads all ones,
   writes ignored), kept across snapshots.
@@ -565,6 +570,369 @@ diff -ruN a/hw/i386/x86.c b/hw/i386/x86.c
      object_class_property_add(oc, X86_MACHINE_BUS_LOCK_RATELIMIT, "uint64_t",
                                  x86_machine_get_bus_lock_ratelimit,
                                  x86_machine_set_bus_lock_ratelimit, NULL, NULL);
+diff -ruN a/hw/ide/ahci.c b/hw/ide/ahci.c
+--- a/hw/ide/ahci.c	2026-12-06 05:53:35.645722068 -0300
++++ b/hw/ide/ahci.c	2026-12-06 06:08:07.819378228 -0300
+@@ -145,7 +145,8 @@
+     case AHCI_PORT_REG_SCR_STAT:
+         if (s->dev[port].port.ifs[0].blk) {
+             val = SATA_SCR_SSTATUS_DET_DEV_PRESENT_PHY_UP |
+-                  SATA_SCR_SSTATUS_SPD_GEN1 | SATA_SCR_SSTATUS_IPM_ACTIVE;
++                  (s->x_speed ? s->x_speed << 4 : SATA_SCR_SSTATUS_SPD_GEN1) |
++                  SATA_SCR_SSTATUS_IPM_ACTIVE;
+         } else {
+             val = SATA_SCR_SSTATUS_DET_NODEV;
+         }
+@@ -553,6 +554,16 @@
+     s->control_regs.impl = (1 << s->ports) - 1;
+ 
+     s->control_regs.version = AHCI_VERSION_1_0;
++    if (s->x_speed) {
++        /*
++         * an Intel PCH's: AHCI 1.3, activity LED, PIO multiple DRQ, not
++         * AHCI-only (GHC.AE stays set all the same)
++         */
++        s->control_regs.cap &= ~((0xf << AHCI_SUPPORTED_SPEED) | HOST_CAP_AHCI);
++        s->control_regs.cap |= (s->x_speed << AHCI_SUPPORTED_SPEED) |
++                               (1 << 25) | (1 << 15);
++        s->control_regs.version = 0x10300;
++    }
+ 
+     for (i = 0; i < s->ports; i++) {
+         s->dev[i].port_state = STATE_RUN;
+diff -ruN a/hw/ide/core.c b/hw/ide/core.c
+--- a/hw/ide/core.c	2026-12-06 05:53:35.631898721 -0300
++++ b/hw/ide/core.c	2026-12-06 06:08:07.819721385 -0300
+@@ -46,7 +46,7 @@
+ 
+ /* These values were based on a Seagate ST3500418AS but have been modified
+    to make more sense in QEMU */
+-static const int smart_attributes[][12] = {
++static const uint8_t smart_attributes[][12] = {
+     /* id,  flags, hflags, val, wrst, raw (6 bytes), threshold */
+     /* raw read error rate*/
+     { 0x01, 0x03, 0x00, 0x64, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06},
+@@ -125,6 +125,79 @@
+     put_le16(p + 103, s->nb_sectors >> 48);
+ }
+ 
++static IDEDevice *ide_x_dev(IDEState *s)
++{
++    return s->unit ? s->bus->slave : s->bus->master;
++}
++
++/* UDMA modes supported: 0-6 on a qfa SATA drive (x-sata-gen), else 0-5 */
++static uint16_t ide_udma_modes(IDEState *s)
++{
++    IDEDevice *dev = ide_x_dev(s);
++
++    return dev && dev->x_sata_gen ? 0x7f : 0x3f;
++}
++
++/* the hours a qfa drive's power-on counters advance by: the VM's run time */
++static uint32_t ide_x_hours(void)
++{
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) /
++           (3600 * NANOSECONDS_PER_SECOND);
++}
++
++/* a qfa drive's SMART attributes (x-smart), else QEMU's */
++static const uint8_t (*ide_smart_attrs(IDEState *s, int *count))[12]
++{
++    IDEDevice *dev = ide_x_dev(s);
++
++    if (dev && dev->x_smart_count) {
++        *count = dev->x_smart_count;
++        return (const uint8_t (*)[12])dev->x_smart_attrs;
++    }
++    *count = ARRAY_SIZE(smart_attributes);
++    return smart_attributes;
++}
++
++/* the current power-on hours: attribute 9's raw value (QEMU: 0x1234) */
++static uint32_t ide_smart_poh(IDEState *s)
++{
++    IDEDevice *dev = ide_x_dev(s);
++
++    for (int n = 0; dev && n < dev->x_smart_count; n++) {
++        if (dev->x_smart_attrs[n][0] == 9) {
++            return ldl_le_p(&dev->x_smart_attrs[n][5]) + ide_x_hours();
++        }
++    }
++    return 0x1234;
++}
++
++/* the words of a SATA drive's IDENTIFY data that QEMU's lack */
++static void ide_x_identify(IDEState *s, IDEDevice *dev, uint16_t *p)
++{
++    put_le16(p + 48, 0x4000);                   /* no trusted computing */
++    put_le16(p + 49, 0x2f00);   /* standby timer, IORDY, LBA, DMA */
++    put_le16(p + 50, 0x4000);
++    put_le16(p + 53, 0x0007);
++    put_le16(p + 62, 0);                        /* single word DMA: obsolete */
++    put_le16(p + 76, 0x000e | (s->ncq_queues ? (1 << 8) : 0)); /* Gen1-3 */
++    put_le16(p + 77, dev->x_sata_gen << 1);     /* current link speed */
++    put_le16(p + 78, 0x0040);                   /* settings preservation */
++    put_le16(p + 79, 0x0040);
++    put_le16(p + 80, dev->x_ata_major ?: 0x01f0);
++    put_le16(p + 81, dev->x_ata_minor);
++    /* security (1), power management (3), look-ahead (6) */
++    put_le16(p + 82, lduw_le_p(p + 82) | (1 << 1) | (1 << 3) | (1 << 6));
++    put_le16(p + 85, lduw_le_p(p + 85) | (1 << 3) | (1 << 6));
++    /* SMART error logging and self-test, which QEMU implements */
++    put_le16(p + 84, lduw_le_p(p + 84) | 0x3);
++    put_le16(p + 87, lduw_le_p(p + 87) | 0x3);
++    put_le16(p + 88, 0x7f | (1 << 14));         /* UDMA6 */
++    put_le16(p + 93, 0);                        /* no PATA reset result */
++    put_le16(p + 128, 0x0009);  /* security supported, frozen by firmware */
++    put_le16(p + 168, dev->x_form_factor);
++    put_le16(p + 222, dev->x_transport);
++}
++
+ static void ide_identify(IDEState *s)
+ {
+     uint16_t *p;
+@@ -232,12 +305,25 @@
+     if (dev) {
+         put_le16(p + 217, dev->rotation_rate); /* Nominal media rotation rate */
+     }
++    if (dev && dev->x_sata_gen) {
++        ide_x_identify(s, dev, p);
++    }
+ 
+     ide_identify_size(s);
+     s->identify_set = 1;
+ 
+ fill_buffer:
+     memcpy(s->io_buffer, p, sizeof(s->identify_data));
++    if (dev && dev->x_sata_gen) {
++        /* integrity word: signature 0xa5 and a checksum making the sum 0 */
++        uint8_t sum = 0;
++
++        s->io_buffer[510] = 0xa5;
++        for (int i = 0; i < 511; i++) {
++            sum += s->io_buffer[i];
++        }
++        s->io_buffer[511] = -sum;
++    }
+ }
+ 
+ static void ide_atapi_identify(IDEState *s)
+@@ -1720,24 +1806,24 @@
+             switch (s->nsector >> 3) {
+             case 0x00: /* pio default */
+             case 0x01: /* pio mode */
+-                put_le16(identify_data + 62, 0x07);
++                put_le16(identify_data + 62, ide_udma_modes(s) == 0x7f ? 0 : 0x07);
+                 put_le16(identify_data + 63, 0x07);
+-                put_le16(identify_data + 88, 0x3f);
++                put_le16(identify_data + 88, ide_udma_modes(s));
+                 break;
+             case 0x02: /* single word dma mode */
+                 put_le16(identify_data + 62, 0x07 | (1 << (val + 8)));
+                 put_le16(identify_data + 63, 0x07);
+-                put_le16(identify_data + 88, 0x3f);
++                put_le16(identify_data + 88, ide_udma_modes(s));
+                 break;
+             case 0x04: /* mdma mode */
+-                put_le16(identify_data + 62, 0x07);
++                put_le16(identify_data + 62, ide_udma_modes(s) == 0x7f ? 0 : 0x07);
+                 put_le16(identify_data + 63, 0x07 | (1 << (val + 8)));
+-                put_le16(identify_data + 88, 0x3f);
++                put_le16(identify_data + 88, ide_udma_modes(s));
+                 break;
+             case 0x08: /* udma mode */
+-                put_le16(identify_data + 62, 0x07);
++                put_le16(identify_data + 62, ide_udma_modes(s) == 0x7f ? 0 : 0x07);
+                 put_le16(identify_data + 63, 0x07);
+-                put_le16(identify_data + 88, 0x3f | (1 << (val + 8)));
++                put_le16(identify_data + 88, ide_udma_modes(s) | (1 << (val + 8)));
+                 break;
+             default:
+                 goto abort_cmd;
+@@ -1903,7 +1989,9 @@
+ 
+ static bool cmd_smart(IDEState *s, uint8_t cmd)
+ {
+-    int n;
++    int n, count;
++    const uint8_t (*attrs)[12] = ide_smart_attrs(s, &count);
++    IDEDevice *dev = ide_x_dev(s);
+ 
+     if (s->hcyl != 0xc2 || s->lcyl != 0x4f) {
+         goto abort_cmd;
+@@ -1949,9 +2037,9 @@
+         memset(s->io_buffer, 0, 0x200);
+         s->io_buffer[0] = 0x01; /* smart struct version */
+ 
+-        for (n = 0; n < ARRAY_SIZE(smart_attributes); n++) {
+-            s->io_buffer[2 + 0 + (n * 12)] = smart_attributes[n][0];
+-            s->io_buffer[2 + 1 + (n * 12)] = smart_attributes[n][11];
++        for (n = 0; n < count; n++) {
++            s->io_buffer[2 + 0 + (n * 12)] = attrs[n][0];
++            s->io_buffer[2 + 1 + (n * 12)] = attrs[n][11];
+         }
+ 
+         /* checksum */
+@@ -1969,10 +2057,17 @@
+         memset(s->io_buffer, 0, 0x200);
+         s->io_buffer[0] = 0x01; /* smart struct version */
+ 
+-        for (n = 0; n < ARRAY_SIZE(smart_attributes); n++) {
++        for (n = 0; n < count; n++) {
+             int i;
+             for (i = 0; i < 11; i++) {
+-                s->io_buffer[2 + i + (n * 12)] = smart_attributes[n][i];
++                s->io_buffer[2 + i + (n * 12)] = attrs[n][i];
++            }
++            /* a qfa drive's power-on hours (and head flying hours) */
++            if (dev && dev->x_smart_count &&
++                (attrs[n][0] == 9 || attrs[n][0] == 240)) {
++                uint8_t *raw = &s->io_buffer[2 + 5 + (n * 12)];
++
++                stl_le_p(raw, ldl_le_p(raw) + ide_x_hours());
+             }
+         }
+ 
+@@ -1995,6 +2090,19 @@
+         s->io_buffer[372] = 0x02; /* minutes for poll short test */
+         s->io_buffer[373] = 0x36; /* minutes for poll ext test */
+         s->io_buffer[374] = 0x01; /* minutes for poll conveyance */
++        if (dev && dev->x_offline_set) {
++            const uint32_t *o = dev->x_offline;
++
++            s->io_buffer[362] = o[0] | (s->smart_autosave ? 0x80 : 0x00);
++            stw_le_p(&s->io_buffer[364], o[1]);
++            s->io_buffer[367] = o[2];
++            s->io_buffer[372] = o[3];
++            s->io_buffer[373] = MIN(o[4], 0xff);
++            if (o[4] >= 0xff) {
++                stw_le_p(&s->io_buffer[375], o[4]);
++            }
++            s->io_buffer[374] = o[5];
++        }
+ 
+         for (n = 0; n < 511; n++) {
+             s->io_buffer[511] += s->io_buffer[n];
+@@ -2057,8 +2165,8 @@
+             n = 2 + (s->smart_selftest_count - 1) * 24;
+             s->smart_selftest_data[n] = s->sector;
+             s->smart_selftest_data[n + 1] = 0x00; /* OK and finished */
+-            s->smart_selftest_data[n + 2] = 0x34; /* hour count lsb */
+-            s->smart_selftest_data[n + 3] = 0x12; /* hour count msb */
++            /* hour count (QEMU: 0x1234) */
++            stw_le_p(&s->smart_selftest_data[n + 2], ide_smart_poh(s));
+             break;
+         default:
+             goto abort_cmd;
+diff -ruN a/hw/ide/ich.c b/hw/ide/ich.c
+--- a/hw/ide/ich.c	2026-12-06 05:53:35.650276325 -0300
++++ b/hw/ide/ich.c	2026-12-06 05:54:24.471079831 -0300
+@@ -68,6 +68,7 @@
+ #include "hw/isa/isa.h"
+ #include "system/dma.h"
+ #include "hw/ide/pci.h"
++#include "hw/core/qdev-properties.h"
+ #include "hw/ide/ahci-pci.h"
+ #include "ahci-internal.h"
+ 
+@@ -176,6 +177,10 @@
+     ahci_uninit(&d->ahci);
+ }
+ 
++static const Property ich_ahci_properties[] = {
++    DEFINE_PROP_UINT8("x-speed", AHCIPCIState, ahci.x_speed, 0),
++};
++
+ static void ich_ahci_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+@@ -188,6 +193,7 @@
+     k->revision = 0x02;
+     k->class_id = PCI_CLASS_STORAGE_SATA;
+     dc->vmsd = &vmstate_ich9_ahci;
++    device_class_set_props(dc, ich_ahci_properties);
+     device_class_set_legacy_reset(dc, pci_ich9_reset);
+     set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
+ }
+diff -ruN a/hw/ide/ide-dev.c b/hw/ide/ide-dev.c
+--- a/hw/ide/ide-dev.c	2026-12-06 05:53:35.636550757 -0300
++++ b/hw/ide/ide-dev.c	2026-12-06 05:54:24.465204378 -0300
+@@ -180,8 +180,60 @@
+     object_property_set_int(obj, "bootindex", -1, NULL);
+ }
+ 
++static bool ide_hd_x_parse(IDEDevice *dev, Error **errp)
++{
++    if (dev->x_smart && *dev->x_smart) {
++        g_auto(GStrv) attrs = g_strsplit_set(dev->x_smart, " ;", -1);
++
++        for (int i = 0; attrs[i]; i++) {
++            unsigned id, flags, val, worst, thresh;
++            unsigned long long raw;
++            uint8_t *a;
++
++            if (!*attrs[i]) {
++                continue;
++            }
++            if (dev->x_smart_count >= ARRAY_SIZE(dev->x_smart_attrs) ||
++                sscanf(attrs[i], "%u:%x:%u:%u:%u:%llx", &id, &flags, &val,
++                       &worst, &thresh, &raw) != 6 ||
++                id > 255 || val > 255 || worst > 255 || thresh > 255) {
++                error_setg(errp, "x-smart: bad attribute '%s'", attrs[i]);
++                return false;
++            }
++            a = dev->x_smart_attrs[dev->x_smart_count++];
++            a[0] = id;
++            a[1] = flags;
++            a[2] = flags >> 8;
++            a[3] = val;
++            a[4] = worst;
++            for (int b = 0; b < 6; b++) {
++                a[5 + b] = raw >> (8 * b);
++            }
++            a[11] = thresh;
++        }
++    }
++    if (dev->x_smart_offline && *dev->x_smart_offline) {
++        uint32_t *o = dev->x_offline;
++
++        if (sscanf(dev->x_smart_offline, "%x:%u:%x:%u:%u:%u", &o[0], &o[1],
++                   &o[2], &o[3], &o[4], &o[5]) != 6) {
++            error_setg(errp, "x-smart-offline: bad value");
++            return false;
++        }
++        dev->x_offline_set = true;
++    }
++    if (dev->x_sata_gen > 3) {
++        error_setg(errp, "x-sata-gen: 0 to 3");
++        return false;
++    }
++    return true;
++}
++
+ static void ide_hd_realize(IDEDevice *dev, Error **errp)
+ {
++    if (!ide_hd_x_parse(dev, errp)) {
++        return;
++    }
+     ide_dev_initfn(dev, IDE_HD, errp);
+ }
+ 
+@@ -196,6 +248,13 @@
+     DEFINE_PROP_BIOS_CHS_TRANS("bios-chs-trans",
+                 IDEDrive, dev.chs_trans, BIOS_ATA_TRANSLATION_AUTO),
+     DEFINE_PROP_UINT16("rotation_rate", IDEDrive, dev.rotation_rate, 0),
++    DEFINE_PROP_UINT8("x-sata-gen", IDEDrive, dev.x_sata_gen, 0),
++    DEFINE_PROP_UINT16("x-ata-major", IDEDrive, dev.x_ata_major, 0),
++    DEFINE_PROP_UINT16("x-ata-minor", IDEDrive, dev.x_ata_minor, 0),
++    DEFINE_PROP_UINT16("x-transport", IDEDrive, dev.x_transport, 0),
++    DEFINE_PROP_UINT16("x-form-factor", IDEDrive, dev.x_form_factor, 0),
++    DEFINE_PROP_STRING("x-smart", IDEDrive, dev.x_smart),
++    DEFINE_PROP_STRING("x-smart-offline", IDEDrive, dev.x_smart_offline),
+ };
+ 
+ static void ide_hd_class_init(ObjectClass *klass, const void *data)
 diff -ruN a/hw/isa/lpc_ich9.c b/hw/isa/lpc_ich9.c
 --- a/hw/isa/lpc_ich9.c	2026-12-06 00:33:18.216662027 -0300
 +++ b/hw/isa/lpc_ich9.c	2026-12-06 00:34:42.318229119 -0300
@@ -1868,6 +2236,49 @@ diff -ruN a/include/hw/i386/x86.h b/include/hw/i386/x86.h
  #define X86_MACHINE_BUS_LOCK_RATELIMIT  "bus-lock-ratelimit"
  
  #define TYPE_X86_MACHINE   MACHINE_TYPE_NAME("x86")
+diff -ruN a/include/hw/ide/ahci.h b/include/hw/ide/ahci.h
+--- a/include/hw/ide/ahci.h	2026-12-06 05:53:35.654915332 -0300
++++ b/include/hw/ide/ahci.h	2026-12-06 05:54:24.470019510 -0300
+@@ -44,6 +44,11 @@
+     unsigned idp_offset;    /* Offset of index in I/O port space */
+     uint32_t idp_index;     /* Current IDP index */
+     uint32_t ports;
++    /*
++     * qfa: x-speed (1-3: 1.5, 3, 6 Gb/s), a real chipset's AHCI: its speed
++     * in CAP and its links' SStatus, and AHCI 1.3; 0: QEMU's (1.0, Gen1).
++     */
++    uint8_t x_speed;
+     qemu_irq irq;
+     AddressSpace *as;
+ } AHCIState;
+diff -ruN a/include/hw/ide/ide-dev.h b/include/hw/ide/ide-dev.h
+--- a/include/hw/ide/ide-dev.h	2026-12-06 05:53:35.641173997 -0300
++++ b/include/hw/ide/ide-dev.h	2026-12-06 05:54:24.464821539 -0300
+@@ -165,6 +165,24 @@
+      */
+     uint16_t rotation_rate;
+     bool win2k_install_hack;
++    /*
++     * qfa: a real SATA drive's identity. x-sata-gen (1-3, 0: QEMU's
++     * IDENTIFY data) its link generation, with the SATA words, UDMA6, the
++     * security feature set (frozen) and the integrity word; x-ata-major and
++     * x-ata-minor (words 80, 81), x-transport (222), x-form-factor (168).
++     * x-smart: its SMART attributes, "id:flags:value:worst:threshold:raw"
++     * (hex flags and raw, the rest decimal) separated by spaces, instead
++     * of QEMU's; the raw power-on hours (9, 240) advance with the virtual
++     * clock. x-smart-offline: "status:seconds:capability:short:extended:
++     * conveyance", the SMART data's off-line collection and test fields.
++     */
++    uint8_t x_sata_gen;
++    uint16_t x_ata_major, x_ata_minor, x_transport, x_form_factor;
++    char *x_smart, *x_smart_offline;
++    int x_smart_count;
++    uint8_t x_smart_attrs[30][12];
++    bool x_offline_set;
++    uint32_t x_offline[6];
+ };
+ 
+ typedef struct IDEDrive {
 diff -ruN a/include/hw/nvram/fw_cfg.h b/include/hw/nvram/fw_cfg.h
 --- a/include/hw/nvram/fw_cfg.h	2026-12-05 23:26:17.512102932 -0300
 +++ b/include/hw/nvram/fw_cfg.h	2026-12-05 23:26:17.522591852 -0300
