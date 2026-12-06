@@ -30,6 +30,15 @@ qfa: properties to hide what only virtual machines have (vm_create stealth=true)
   written registers and energy are saved with the CPU. CPUID gains EST,
   TM2, ACPI, TM, PBE and leaf 6's sensor, turbo, PLN, ECMD, PTM and EPB;
   MISC_ENABLE TM1 and EIST; the DSDT each CPU's _PCT/_PSS/_PPC (FFH).
+- Onboard devices of an Intel board (x-stealth): ACPI names AMI firmware
+  gives the root bus's devices (GFX0, XHC, HECI, EHC1/2, HDEF, RP01..,
+  LPCB, SAT0, SBUS; PXSX behind a root port) instead of S<devfn>; the
+  hotplug and DRAM resource devices as motherboard resources (PNP0C02,
+  PDRC); under LPCB the legacy PIC, timer, DMA, speaker, FPU, firmware
+  hub and chipset ranges. usb-hub x-high-speed: a USB 2.0 hub (Intel's
+  rate matching hubs on EHCI). x-mei: an Intel MEI (HECI) with firmware
+  status and the HBM start/enumeration/stop handshake.
+  mch x-mchbar: the MCHBAR register a board's firmware sets.
 - fw_cfg_io x-lock: selecting key 0x7f4c (qfa's OVMF does at
   ExitBootServices) turns fw_cfg's ports off until reset (reads all ones,
   writes ignored), kept across snapshots.
@@ -119,10 +128,13 @@ diff -ruN a/hw/acpi/aml-build.c b/hw/acpi/aml-build.c
      assert(f->rev == 6);
 diff -ruN a/hw/acpi/cpu.c b/hw/acpi/cpu.c
 --- a/hw/acpi/cpu.c	2026-12-05 13:56:19.546453590 -0300
-+++ b/hw/acpi/cpu.c	2026-12-05 13:56:19.614741845 -0300
-@@ -363,7 +363,7 @@
++++ b/hw/acpi/cpu.c	2026-12-06 00:34:02.641214396 -0300
+@@ -361,9 +361,9 @@
+         Aml *crs;
+ 
          aml_append(cpu_ctrl_dev,
-             aml_name_decl("_HID", aml_eisaid("PNP0A06")));
+-            aml_name_decl("_HID", aml_eisaid("PNP0A06")));
++            aml_name_decl("_HID", aml_eisaid(acpi_stealth ? "PNP0C02" : "PNP0A06")));
          aml_append(cpu_ctrl_dev,
 -            aml_name_decl("_UID", aml_string("CPU Hotplug resources")));
 +            aml_name_decl("_UID", acpi_stealth ? aml_int(0x13) : aml_string("CPU Hotplug resources")));
@@ -131,16 +143,132 @@ diff -ruN a/hw/acpi/cpu.c b/hw/acpi/cpu.c
          assert((rs == AML_SYSTEM_IO) || (rs == AML_SYSTEM_MEMORY));
 diff -ruN a/hw/acpi/pcihp.c b/hw/acpi/pcihp.c
 --- a/hw/acpi/pcihp.c	2026-12-05 13:56:19.571891191 -0300
-+++ b/hw/acpi/pcihp.c	2026-12-05 13:56:19.614497964 -0300
-@@ -690,7 +690,7 @@
++++ b/hw/acpi/pcihp.c	2026-12-06 00:33:54.412267358 -0300
+@@ -688,9 +688,10 @@
+     Aml *dev, *crs;
+ 
      dev = aml_device("PHPR");
-     aml_append(dev, aml_name_decl("_HID", aml_string("PNP0A06")));
+-    aml_append(dev, aml_name_decl("_HID", aml_string("PNP0A06")));
++    aml_append(dev, aml_name_decl("_HID",
++                                  aml_string(acpi_stealth ? "PNP0C02" : "PNP0A06")));
      aml_append(dev,
 -               aml_name_decl("_UID", aml_string("PCI Hotplug resources")));
 +               aml_name_decl("_UID", acpi_stealth ? aml_int(0x12) : aml_string("PCI Hotplug resources")));
      /* device present, functioning, decoding, not shown in UI */
      aml_append(dev, aml_name_decl("_STA", aml_int(0xB)));
      crs = aml_resource_template();
+@@ -699,6 +700,43 @@
+     aml_append(scope, dev);
+ }
+ 
++/*
++ * A PCI device's ACPI name: S<devfn>, or with acpi_stealth (x-stealth) the
++ * names AMI firmware gives an Intel board's devices on the root bus, and
++ * PXSX for the device behind a root port. The buffer is reused.
++ */
++const char *acpi_pci_dev_name(const PCIBus *bus, int devfn)
++{
++    static __thread char buf[8];
++    static const struct { int devfn; const char *name; } ami[] = {
++        { PCI_DEVFN(0x00, 0), "MCHC" }, { PCI_DEVFN(0x01, 0), "PEG0" },
++        { PCI_DEVFN(0x02, 0), "GFX0" }, { PCI_DEVFN(0x14, 0), "XHC" },
++        { PCI_DEVFN(0x16, 0), "HECI" }, { PCI_DEVFN(0x19, 0), "GLAN" },
++        { PCI_DEVFN(0x1a, 0), "EHC2" }, { PCI_DEVFN(0x1b, 0), "HDEF" },
++        { PCI_DEVFN(0x1d, 0), "EHC1" }, { PCI_DEVFN(0x1f, 0), "LPCB" },
++        { PCI_DEVFN(0x1f, 2), "SAT0" }, { PCI_DEVFN(0x1f, 3), "SBUS" },
++    };
++    int i;
++
++    if (acpi_stealth) {
++        if (pci_bus_is_root((PCIBus *)bus)) {
++            for (i = 0; i < ARRAY_SIZE(ami); i++) {
++                if (ami[i].devfn == devfn) {
++                    return ami[i].name;
++                }
++            }
++            if (PCI_SLOT(devfn) == 0x1c) {
++                snprintf(buf, sizeof(buf), "RP%02d", PCI_FUNC(devfn) + 1);
++                return buf;
++            }
++        } else if (devfn == 0) {
++            return "PXSX";
++        }
++    }
++    snprintf(buf, sizeof(buf), "S%.02X", devfn);
++    return buf;
++}
++
+ bool build_append_notification_callback(Aml *parent_scope, const PCIBus *bus)
+ {
+     Aml *method;
+@@ -708,7 +746,8 @@
+     GQueue *pcnt_bus_list = g_queue_new();
+ 
+     QLIST_FOREACH(sec, &bus->child, sibling) {
+-        Aml *br_scope = aml_scope("S%.02X", sec->parent_dev->devfn);
++        Aml *br_scope = aml_scope("%s",
++                                  acpi_pci_dev_name(bus, sec->parent_dev->devfn));
+         if (pci_bus_is_root(sec)) {
+             continue;
+         }
+@@ -747,7 +786,8 @@
+ 
+     /* Notify about child bus events in any case */
+     while ((sec = g_queue_pop_head(pcnt_bus_list))) {
+-        aml_append(method, aml_name("^S%.02X.PCNT", sec->parent_dev->devfn));
++        aml_append(method, aml_name("^%s.PCNT",
++                                    acpi_pci_dev_name(bus, sec->parent_dev->devfn)));
+     }
+ 
+     aml_append(parent_scope, method);
+@@ -798,13 +838,15 @@
+     return method;
+ }
+ 
+-static void build_append_pcihp_notify_entry(Aml *method, int slot)
++static void build_append_pcihp_notify_entry(Aml *method, int slot,
++                                            const PCIBus *bus)
+ {
+     Aml *if_ctx;
+     int32_t devfn = PCI_DEVFN(slot, 0);
+ 
+     if_ctx = aml_if(aml_and(aml_arg(0), aml_int(0x1U << slot), NULL));
+-    aml_append(if_ctx, aml_notify(aml_name("S%.02X", devfn), aml_arg(1)));
++    aml_append(if_ctx, aml_notify(aml_name("%s", acpi_pci_dev_name(bus, devfn)),
++                                  aml_arg(1)));
+     aml_append(method, if_ctx);
+ }
+ 
+@@ -868,9 +910,9 @@
+         }
+ 
+         if (bus->devices[devfn]) {
+-            dev = aml_scope("S%.02X", devfn);
++            dev = aml_scope("%s", acpi_pci_dev_name(bus, devfn));
+         } else {
+-            dev = aml_device("S%.02X", devfn);
++            dev = aml_device("%s", acpi_pci_dev_name(bus, devfn));
+             aml_append(dev, aml_name_decl("_ADR", aml_int(adr)));
+         }
+ 
+@@ -889,7 +931,7 @@
+         );
+         aml_append(dev, method);
+ 
+-        build_append_pcihp_notify_entry(notify_method, slot);
++        build_append_pcihp_notify_entry(notify_method, slot, bus);
+ 
+         /* device descriptor has been composed, add it into parent context */
+         aml_append(parent_scope, dev);
+@@ -912,7 +954,7 @@
+         }
+ 
+         /* start to compose PCI device descriptor */
+-        dev = aml_device("S%.02X", devfn);
++        dev = aml_device("%s", acpi_pci_dev_name(bus, devfn));
+         aml_append(dev, aml_name_decl("_ADR", aml_int(adr)));
+ 
+         call_dev_aml_func(DEVICE(bus->devices[devfn]), dev);
 diff -ruN a/hw/audio/hda-codec.c b/hw/audio/hda-codec.c
 --- a/hw/audio/hda-codec.c	2026-12-05 21:32:11.484782243 -0300
 +++ b/hw/audio/hda-codec.c	2026-12-05 21:32:36.194850742 -0300
@@ -227,8 +355,21 @@ diff -ruN a/hw/display/edid-generate.c b/hw/display/edid-generate.c
      edid[18] = 1;
 diff -ruN a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 --- a/hw/i386/acpi-build.c	2026-12-05 13:31:50.572299003 -0300
-+++ b/hw/i386/acpi-build.c	2026-12-05 23:59:14.540172748 -0300
-@@ -852,6 +852,73 @@
++++ b/hw/i386/acpi-build.c	2026-12-06 00:34:42.318563122 -0300
+@@ -801,8 +801,10 @@
+     Aml *resource_template;
+ 
+     /* DRAM controller */
+-    dev = aml_device("DRAC");
+-    aml_append(dev, aml_name_decl("_HID", aml_string("PNP0C01")));
++    /* x-stealth: AMI's PCI device resource reservation, PDRC */
++    dev = aml_device(acpi_stealth ? "PDRC" : "DRAC");
++    aml_append(dev, aml_name_decl("_HID",
++                                  aml_string(acpi_stealth ? "PNP0C02" : "PNP0C01")));
+ 
+     resource_template = aml_resource_template();
+     if (mcfg->base + mcfg->size - 1 >= (1ULL << 32)) {
+@@ -852,6 +854,73 @@
      aml_append(table, scope);
  }
  
@@ -302,7 +443,17 @@ diff -ruN a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
  static void
  build_dsdt(GArray *table_data, BIOSLinker *linker,
             AcpiPmInfo *pm, AcpiMiscInfo *misc,
-@@ -977,6 +1044,9 @@
+@@ -915,7 +984,8 @@
+         if (pm->smi_on_cpuhp) {
+             /* reserve SMI block resources, IO ports 0xB2, 0xB3 */
+             dev = aml_device("PCI0.SMI0");
+-            aml_append(dev, aml_name_decl("_HID", aml_eisaid("PNP0A06")));
++            aml_append(dev, aml_name_decl("_HID",
++                                          aml_eisaid(acpi_stealth ? "PNP0C02" : "PNP0A06")));
+             aml_append(dev, aml_name_decl("_UID", aml_string("SMI resources")));
+             crs = aml_resource_template();
+             aml_append(crs,
+@@ -977,6 +1047,9 @@
                         pm->cpu_hp_io_base, "\\_SB.PCI0", "\\_GPE._E02",
                         AML_SYSTEM_IO);
      }
@@ -312,16 +463,19 @@ diff -ruN a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
  
      if (pcms->memhp_io_base && nr_mem) {
          build_memory_hotplug_aml(dsdt, nr_mem, "\\_SB.PCI0",
-@@ -1135,7 +1205,7 @@
+@@ -1134,8 +1207,9 @@
+ 
      /* reserve GPE0 block resources */
      dev = aml_device("GPE0");
-     aml_append(dev, aml_name_decl("_HID", aml_string("PNP0A06")));
+-    aml_append(dev, aml_name_decl("_HID", aml_string("PNP0A06")));
 -    aml_append(dev, aml_name_decl("_UID", aml_string("GPE0 resources")));
++    aml_append(dev, aml_name_decl("_HID",
++                                  aml_string(acpi_stealth ? "PNP0C02" : "PNP0A06")));
 +    aml_append(dev, aml_name_decl("_UID", acpi_stealth ? aml_int(0x11) : aml_string("GPE0 resources")));
      /* device present, functioning, decoding, not shown in UI */
      aml_append(dev, aml_name_decl("_STA", aml_int(0xB)));
      crs = aml_resource_template();
-@@ -1188,11 +1258,33 @@
+@@ -1188,11 +1262,33 @@
      aml_append(scope, aml_name_decl("_S5", pkg));
      aml_append(dsdt, scope);
  
@@ -357,7 +511,7 @@ diff -ruN a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
      }
  
      sb_scope = aml_scope("\\_SB");
-@@ -2168,8 +2260,12 @@
+@@ -2168,8 +2264,12 @@
                         x86ms->oem_id, x86ms->oem_table_id, &pcms->cxl_devices_state);
      }
  
@@ -407,6 +561,433 @@ diff -ruN a/hw/i386/x86.c b/hw/i386/x86.c
      object_class_property_add(oc, X86_MACHINE_BUS_LOCK_RATELIMIT, "uint64_t",
                                  x86_machine_get_bus_lock_ratelimit,
                                  x86_machine_set_bus_lock_ratelimit, NULL, NULL);
+diff -ruN a/hw/isa/lpc_ich9.c b/hw/isa/lpc_ich9.c
+--- a/hw/isa/lpc_ich9.c	2026-12-06 00:33:18.216662027 -0300
++++ b/hw/isa/lpc_ich9.c	2026-12-06 00:34:42.318229119 -0300
+@@ -854,6 +854,85 @@
+     acpi_send_gpe_event(&s->pm.acpi_regs, s->pm.irq, ev);
+ }
+ 
++/*
++ * x-stealth: the legacy devices AMI firmware declares under an Intel
++ * board's LPC bridge (QEMU's i8259, i8254, DMA, speaker, FPU error port
++ * and firmware flash are there, just undeclared), and the chipset's I/O
++ * and memory ranges as motherboard resources.
++ */
++static Aml *ich9_legacy_dev(const char *name, const char *hid, Aml *crs)
++{
++    Aml *dev = aml_device("%s", name);
++
++    aml_append(dev, aml_name_decl("_HID", aml_eisaid(hid)));
++    aml_append(dev, aml_name_decl("_CRS", crs));
++    return dev;
++}
++
++static void build_ich9_legacy_aml(Aml *scope)
++{
++    static const struct { uint16_t base; uint8_t len; } ldrc_io[] = {
++        { 0x2e, 2 }, { 0x4e, 2 }, { 0x63, 1 }, { 0x65, 1 }, { 0x67, 1 },
++        { 0x80, 1 }, { 0x92, 1 }, { 0xb2, 2 }, { 0x600, 0x20 },
++        { 0x630, 0x50 },
++    };
++    static const struct { uint32_t base, len; } ldrc_mem[] = {
++        { 0xfed1c000, 0x4000 }, /* RCBA */
++        { 0xfed10000, 0x8000 }, /* MCHBAR */
++        { 0xfed18000, 0x1000 }, /* DMIBAR */
++        { 0xfed19000, 0x1000 }, /* EPBAR */
++        { 0xfec00000, 0x1000 }, /* I/O APIC */
++        { 0xfee00000, 0x1000 }, /* local APIC */
++    };
++    Aml *crs;
++    int i;
++
++    crs = aml_resource_template();
++    aml_append(crs, aml_io(AML_DECODE16, 0x20, 0x20, 1, 2));
++    aml_append(crs, aml_io(AML_DECODE16, 0xa0, 0xa0, 1, 2));
++    aml_append(crs, aml_io(AML_DECODE16, 0x4d0, 0x4d0, 1, 2));
++    aml_append(crs, aml_irq_no_flags(2));
++    aml_append(scope, ich9_legacy_dev("PIC", "PNP0000", crs));
++
++    crs = aml_resource_template();
++    aml_append(crs, aml_io(AML_DECODE16, 0x40, 0x40, 1, 4));
++    aml_append(crs, aml_io(AML_DECODE16, 0x50, 0x50, 1, 4));
++    aml_append(scope, ich9_legacy_dev("TIMR", "PNP0100", crs));
++
++    crs = aml_resource_template();
++    aml_append(crs, aml_io(AML_DECODE16, 0x00, 0x00, 1, 0x10));
++    aml_append(crs, aml_io(AML_DECODE16, 0x81, 0x81, 1, 0x11));
++    aml_append(crs, aml_io(AML_DECODE16, 0x93, 0x93, 1, 0x0d));
++    aml_append(crs, aml_io(AML_DECODE16, 0xc0, 0xc0, 1, 0x20));
++    aml_append(crs, aml_dma(AML_COMPATIBILITY, AML_NOTBUSMASTER,
++                            AML_TRANSFER8_16, 4));
++    aml_append(scope, ich9_legacy_dev("DMAC", "PNP0200", crs));
++
++    crs = aml_resource_template();
++    aml_append(crs, aml_io(AML_DECODE16, 0x61, 0x61, 1, 1));
++    aml_append(scope, ich9_legacy_dev("SPKR", "PNP0800", crs));
++
++    crs = aml_resource_template();
++    aml_append(crs, aml_io(AML_DECODE16, 0xf0, 0xf0, 1, 0x10));
++    aml_append(crs, aml_irq_no_flags(13));
++    aml_append(scope, ich9_legacy_dev("COPR", "PNP0C04", crs));
++
++    crs = aml_resource_template();
++    aml_append(crs, aml_memory32_fixed(0xff000000, 0x01000000, AML_READ_ONLY));
++    aml_append(scope, ich9_legacy_dev("FWHD", "INT0800", crs));
++
++    crs = aml_resource_template();
++    for (i = 0; i < ARRAY_SIZE(ldrc_io); i++) {
++        aml_append(crs, aml_io(AML_DECODE16, ldrc_io[i].base, ldrc_io[i].base,
++                               1, ldrc_io[i].len));
++    }
++    for (i = 0; i < ARRAY_SIZE(ldrc_mem); i++) {
++        aml_append(crs, aml_memory32_fixed(ldrc_mem[i].base, ldrc_mem[i].len,
++                                           AML_READ_WRITE));
++    }
++    aml_append(scope, ich9_legacy_dev("LDRC", "PNP0C02", crs));
++}
++
+ static void build_ich9_isa_aml(AcpiDevAmlIf *adev, Aml *scope)
+ {
+     Aml *field;
+@@ -864,7 +943,8 @@
+     aml_append(scope, aml_operation_region("PIRQ", AML_PCI_CONFIG,
+                                            aml_int(0x60), 0x0C));
+     /* Fields declarion has to happen *after* operation region */
+-    field = aml_field("PCI0.SF8.PIRQ", AML_BYTE_ACC, AML_NOLOCK, AML_PRESERVE);
++    field = aml_field(acpi_stealth ? "PCI0.LPCB.PIRQ" : "PCI0.SF8.PIRQ",
++                      AML_BYTE_ACC, AML_NOLOCK, AML_PRESERVE);
+     aml_append(field, aml_named_field("PRQA", 8));
+     aml_append(field, aml_named_field("PRQB", 8));
+     aml_append(field, aml_named_field("PRQC", 8));
+@@ -877,6 +957,9 @@
+     aml_append(sb_scope, field);
+     aml_append(scope, sb_scope);
+ 
++    if (acpi_stealth) {
++        build_ich9_legacy_aml(scope);
++    }
+     qbus_build_aml(bus, scope);
+ }
+ 
+diff -ruN a/hw/misc/meson.build b/hw/misc/meson.build
+--- a/hw/misc/meson.build	2026-12-06 00:37:07.574588962 -0300
++++ b/hw/misc/meson.build	2026-12-06 00:37:07.577237622 -0300
+@@ -168,3 +168,4 @@
+ 
+ # HPPA devices
+ system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
++system_ss.add(when: 'CONFIG_PCI', if_true: files('x-mei.c'))
+diff -ruN a/hw/misc/x-mei.c b/hw/misc/x-mei.c
+--- a/hw/misc/x-mei.c	1969-12-31 21:00:00.000000000 -0300
++++ b/hw/misc/x-mei.c	2026-12-06 00:46:53.637668818 -0300
+@@ -0,0 +1,306 @@
++/*
++ * x-mei: an Intel Management Engine Interface (HECI) as on the chipsets of
++ * qfa's stealth machines (PCI 00:16.0), for a guest's MEI driver to find a
++ * working ME: firmware status of a normal ME in PCI config space, and the
++ * HECI circular buffers with the host bus message (HBM) protocol's start,
++ * client enumeration (no clients) and stop. Ids come from the PCI x-id-*
++ * properties; 8086:8c3a (8 Series) by default.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/timer.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/pci/pci_device.h"
++#include "hw/pci/msi.h"
++#include "migration/vmstate.h"
++
++#define TYPE_X_MEI "x-mei"
++OBJECT_DECLARE_SIMPLE_TYPE(XMeiState, X_MEI)
++
++#define MEI_DEPTH 0x80
++
++/* H_CSR (host) and ME_CSR_HA (ME) bits */
++#define CSR_IE   0x01
++#define CSR_IS   0x02
++#define CSR_IG   0x04
++#define CSR_RDY  0x08
++#define CSR_RST  0x10
++
++struct XMeiState {
++    PCIDevice parent_obj;
++    MemoryRegion mmio;
++    QEMUTimer *ready_timer;
++
++    uint32_t h_csr;            /* IE, IS, RDY, RST as the host left them */
++    uint32_t me_csr;           /* RDY */
++    uint8_t h_wp, h_rp;        /* host -> ME buffer pointers */
++    uint8_t me_wp, me_rp;      /* ME -> host buffer pointers */
++    uint32_t h_buf[MEI_DEPTH];
++    uint32_t me_buf[MEI_DEPTH];
++    bool irq_level;
++};
++
++static void x_mei_update_irq(XMeiState *s)
++{
++    PCIDevice *pd = PCI_DEVICE(s);
++    bool level = (s->h_csr & CSR_IS) && (s->h_csr & CSR_IE);
++
++    if (msi_enabled(pd)) {
++        if (level && !s->irq_level) {
++            msi_notify(pd, 0);
++        }
++    } else {
++        pci_set_irq(pd, level);
++    }
++    s->irq_level = level;
++}
++
++static void x_mei_interrupt(XMeiState *s)
++{
++    s->h_csr |= CSR_IS;
++    x_mei_update_irq(s);
++}
++
++static void x_mei_send(XMeiState *s, const uint8_t *msg, unsigned len)
++{
++    uint32_t w;
++    unsigned i;
++
++    /* header: ME address 0, host address 0, length, message complete */
++    s->me_buf[s->me_wp++ % MEI_DEPTH] = (len << 16) | (1u << 31);
++    for (i = 0; i < len; i += 4) {
++        w = 0;
++        memcpy(&w, msg + i, MIN(4, len - i));
++        s->me_buf[s->me_wp++ % MEI_DEPTH] = le32_to_cpu(w);
++    }
++}
++
++/* The host's messages: HBM (addresses 0) gets answers, the rest nothing. */
++static void x_mei_process(XMeiState *s)
++{
++    uint8_t msg[512];
++    bool sent = false;
++
++    while ((uint8_t)(s->h_wp - s->h_rp) > 0) {
++        uint32_t hdr = s->h_buf[s->h_rp++ % MEI_DEPTH];
++        unsigned len = (hdr >> 16) & 0x1ff, slots = DIV_ROUND_UP(len, 4), i;
++
++        if ((uint8_t)(s->h_wp - s->h_rp) < slots) {
++            s->h_rp = s->h_wp;
++            break;
++        }
++        memset(msg, 0, sizeof(msg));
++        for (i = 0; i < slots; i++) {
++            uint32_t w = cpu_to_le32(s->h_buf[s->h_rp++ % MEI_DEPTH]);
++            memcpy(msg + i * 4, &w, 4);
++        }
++        if ((hdr & 0xffff) || !len) {
++            continue;
++        }
++        switch (msg[0]) {
++        case 0x01: { /* HOST_START_REQ: ME supports HBM 1.0 */
++            uint8_t res[4] = { 0x81, 0, 0, 1 };
++            res[1] = msg[3] == 1 && msg[2] == 0;
++            x_mei_send(s, res, sizeof(res));
++            sent = true;
++            break;
++        }
++        case 0x02: { /* HOST_STOP_REQ */
++            uint8_t res[4] = { 0x82, 0, 0, 0 };
++            x_mei_send(s, res, sizeof(res));
++            sent = true;
++            break;
++        }
++        case 0x04: { /* HOST_ENUM_REQ: no clients */
++            uint8_t res[36] = { 0x84 };
++            x_mei_send(s, res, sizeof(res));
++            sent = true;
++            break;
++        }
++        case 0x05: { /* HOST_CLIENT_PROPERTIES_REQ: no such client */
++            uint8_t res[4] = { 0x85, msg[1], 1, 0 };
++            x_mei_send(s, res, sizeof(res));
++            sent = true;
++            break;
++        }
++        case 0x06: { /* CLIENT_CONNECT_REQ: not found */
++            uint8_t res[4] = { 0x86, msg[1], msg[2], 1 };
++            x_mei_send(s, res, sizeof(res));
++            sent = true;
++            break;
++        }
++        }
++    }
++    if (sent) {
++        x_mei_interrupt(s);
++    }
++}
++
++static void x_mei_ready(void *opaque)
++{
++    XMeiState *s = opaque;
++
++    s->me_csr |= CSR_RDY;
++    x_mei_interrupt(s);
++}
++
++static uint64_t x_mei_read(void *opaque, hwaddr addr, unsigned size)
++{
++    XMeiState *s = opaque;
++
++    switch (addr) {
++    case 0x4:
++        return s->h_csr | ((uint32_t)s->h_rp << 8) |
++               ((uint32_t)s->h_wp << 16) | ((uint32_t)MEI_DEPTH << 24);
++    case 0x8:
++        if ((uint8_t)(s->me_wp - s->me_rp) == 0) {
++            return 0;
++        }
++        return s->me_buf[s->me_rp++ % MEI_DEPTH];
++    case 0xc:
++        return s->me_csr | ((uint32_t)s->me_rp << 8) |
++               ((uint32_t)s->me_wp << 16) | ((uint32_t)MEI_DEPTH << 24);
++    }
++    return 0;
++}
++
++static void x_mei_write(void *opaque, hwaddr addr, uint64_t val,
++                        unsigned size)
++{
++    XMeiState *s = opaque;
++
++    switch (addr) {
++    case 0x0:
++        if ((uint8_t)(s->h_wp - s->h_rp) < MEI_DEPTH) {
++            s->h_buf[s->h_wp++ % MEI_DEPTH] = val;
++        }
++        break;
++    case 0x4: {
++        bool reset = (val & CSR_RST) && !(s->h_csr & CSR_RST);
++
++        if (val & CSR_IS) {
++            s->h_csr &= ~CSR_IS;
++        }
++        s->h_csr = (s->h_csr & CSR_IS) | (val & (CSR_IE | CSR_RDY | CSR_RST));
++        if (reset) {
++            /* the ME resets, then reports ready */
++            s->me_csr &= ~CSR_RDY;
++            s->h_csr &= ~CSR_RDY;
++            s->h_wp = s->h_rp = s->me_wp = s->me_rp = 0;
++            timer_mod(s->ready_timer,
++                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
++        } else if ((val & CSR_IG) && (s->h_csr & CSR_RDY) &&
++                   (s->me_csr & CSR_RDY)) {
++            x_mei_process(s);
++        }
++        x_mei_update_irq(s);
++        break;
++    }
++    }
++}
++
++static const MemoryRegionOps x_mei_ops = {
++    .read = x_mei_read,
++    .write = x_mei_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static void x_mei_realize(PCIDevice *pd, Error **errp)
++{
++    XMeiState *s = X_MEI(pd);
++    uint8_t *c = pd->config;
++
++    pci_config_set_interrupt_pin(c, 1);
++    /* firmware status: normal working state, M0, init complete */
++    pci_set_long(c + 0x40, 0x1e000245);
++    pci_set_long(c + 0x48, 0x60000106);
++    pci_set_long(c + 0x60, 0x00000020);
++    memory_region_init_io(&s->mmio, OBJECT(s), &x_mei_ops, s, "x-mei", 0x10);
++    pci_register_bar(pd, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
++                     PCI_BASE_ADDRESS_MEM_TYPE_64, &s->mmio);
++    if (pci_pm_init(pd, 0x50, errp) < 0) {
++        return;
++    }
++    if (msi_init(pd, 0x8c, 1, true, false, errp) < 0) {
++        return;
++    }
++    s->ready_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, x_mei_ready, s);
++}
++
++static void x_mei_exit(PCIDevice *pd)
++{
++    XMeiState *s = X_MEI(pd);
++
++    timer_free(s->ready_timer);
++    msi_uninit(pd);
++}
++
++static void x_mei_reset(DeviceState *dev)
++{
++    XMeiState *s = X_MEI(dev);
++
++    timer_del(s->ready_timer);
++    s->h_csr = 0;
++    s->me_csr = CSR_RDY;
++    s->h_wp = s->h_rp = s->me_wp = s->me_rp = 0;
++    s->irq_level = false;
++}
++
++static const VMStateDescription vmstate_x_mei = {
++    .name = "x-mei",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_PCI_DEVICE(parent_obj, XMeiState),
++        VMSTATE_UINT32(h_csr, XMeiState),
++        VMSTATE_UINT32(me_csr, XMeiState),
++        VMSTATE_UINT8(h_wp, XMeiState),
++        VMSTATE_UINT8(h_rp, XMeiState),
++        VMSTATE_UINT8(me_wp, XMeiState),
++        VMSTATE_UINT8(me_rp, XMeiState),
++        VMSTATE_UINT32_ARRAY(h_buf, XMeiState, MEI_DEPTH),
++        VMSTATE_UINT32_ARRAY(me_buf, XMeiState, MEI_DEPTH),
++        VMSTATE_BOOL(irq_level, XMeiState),
++        VMSTATE_TIMER_PTR(ready_timer, XMeiState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void x_mei_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->realize = x_mei_realize;
++    k->exit = x_mei_exit;
++    k->vendor_id = PCI_VENDOR_ID_INTEL;
++    k->device_id = 0x8c3a;
++    k->revision = 0x04;
++    k->class_id = 0x0780;
++    dc->desc = "Intel MEI (HECI) for stealth machines";
++    dc->vmsd = &vmstate_x_mei;
++    device_class_set_legacy_reset(dc, x_mei_reset);
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++}
++
++static const TypeInfo x_mei_info = {
++    .name          = TYPE_X_MEI,
++    .parent        = TYPE_PCI_DEVICE,
++    .instance_size = sizeof(XMeiState),
++    .class_init    = x_mei_class_init,
++    .interfaces = (const InterfaceInfo[]) {
++        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++        { },
++    },
++};
++
++static void x_mei_register_types(void)
++{
++    type_register_static(&x_mei_info);
++}
++
++type_init(x_mei_register_types)
 diff -ruN a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
 --- a/hw/nvram/fw_cfg.c	2026-12-05 23:26:17.507423574 -0300
 +++ b/hw/nvram/fw_cfg.c	2026-12-05 23:26:17.524142035 -0300
@@ -569,6 +1150,26 @@ diff -ruN a/hw/pci/pci.c b/hw/pci/pci.c
      if (!pcie_sriov_register_device(pci_dev, errp)) {
          pci_qdev_unrealize(DEVICE(pci_dev));
          return;
+diff -ruN a/hw/pci-host/q35.c b/hw/pci-host/q35.c
+--- a/hw/pci-host/q35.c	2026-12-06 00:47:04.821840784 -0300
++++ b/hw/pci-host/q35.c	2026-12-06 00:47:17.491533088 -0300
+@@ -635,6 +635,8 @@
+     int i;
+     MCHPCIState *mch = MCH_PCI_DEVICE(d);
+ 
++    pci_set_long(d->config + 0x48, mch->x_mchbar);
++
+     if (mch->ext_tseg_mbytes > MCH_HOST_BRIDGE_EXT_TSEG_MBYTES_MAX) {
+         error_setg(errp, "invalid extended-tseg-mbytes value: %" PRIu16,
+                    mch->ext_tseg_mbytes);
+@@ -680,6 +682,7 @@
+     DEFINE_PROP_UINT16("extended-tseg-mbytes", MCHPCIState, ext_tseg_mbytes,
+                        64),
+     DEFINE_PROP_BOOL("smbase-smram", MCHPCIState, has_smram_at_smbase, true),
++    DEFINE_PROP_UINT32("x-mchbar", MCHPCIState, x_mchbar, 0),
+ };
+ 
+ static void mch_class_init(ObjectClass *klass, const void *data)
 diff -ruN a/hw/smbios/smbios.c b/hw/smbios/smbios.c
 --- a/hw/smbios/smbios.c	2026-12-05 20:03:17.939502655 -0300
 +++ b/hw/smbios/smbios.c	2026-12-05 20:04:46.503455306 -0300
@@ -835,6 +1436,93 @@ diff -ruN a/hw/usb/desc.c b/hw/usb/desc.c
      case USB_DT_CONFIG:
          if (index < dev->device->bNumConfigurations) {
              ret = usb_desc_config(dev->device->confs + index, flags,
+diff -ruN a/hw/usb/dev-hub.c b/hw/usb/dev-hub.c
+--- a/hw/usb/dev-hub.c	2026-12-06 00:35:12.136133576 -0300
++++ b/hw/usb/dev-hub.c	2026-12-06 00:35:12.146767487 -0300
+@@ -47,6 +47,7 @@
+     USBEndpoint *intr;
+     uint32_t num_ports;
+     bool port_power;
++    bool x_high_speed;
+     QEMUTimer *port_timer;
+     USBHubPort ports[MAX_PORTS];
+ };
+@@ -153,6 +154,54 @@
+     .str  = desc_strings,
+ };
+ 
++/*
++ * x-high-speed: a USB 2.0 hub as chipsets integrate on EHCI (Intel's rate
++ * matching hubs), with no strings. Its own ports stay low/full speed and
++ * there is no transaction translator: for a hub nothing is plugged into.
++ */
++static const USBDescIface desc_iface_hub_hs = {
++    .bInterfaceNumber              = 0,
++    .bNumEndpoints                 = 1,
++    .bInterfaceClass               = USB_CLASS_HUB,
++    .eps = (USBDescEndpoint[]) {
++        {
++            .bEndpointAddress      = USB_DIR_IN | 0x01,
++            .bmAttributes          = USB_ENDPOINT_XFER_INT,
++            .wMaxPacketSize        = 1 + DIV_ROUND_UP(MAX_PORTS, 8),
++            .bInterval             = 0x0c,
++        },
++    }
++};
++
++static const USBDescDevice desc_device_hub_hs = {
++    .bcdUSB                        = 0x0200,
++    .bDeviceClass                  = USB_CLASS_HUB,
++    .bDeviceProtocol               = 1, /* single TT */
++    .bMaxPacketSize0               = 64,
++    .bNumConfigurations            = 1,
++    .confs = (USBDescConfig[]) {
++        {
++            .bNumInterfaces        = 1,
++            .bConfigurationValue   = 1,
++            .bmAttributes          = USB_CFG_ATT_ONE | USB_CFG_ATT_SELFPOWER |
++                                     USB_CFG_ATT_WAKEUP,
++            .nif = 1,
++            .ifs = &desc_iface_hub_hs,
++        },
++    },
++};
++
++static const USBDesc desc_hub_hs = {
++    .id = {
++        .idVendor          = 0x0409,
++        .idProduct         = 0x55aa,
++        .bcdDevice         = 0x0000,
++    },
++    .full = &desc_device_hub,
++    .high = &desc_device_hub_hs,
++    .str  = desc_strings,
++};
++
+ static const uint8_t qemu_hub_hub_descriptor[] =
+ {
+         0x00,                   /*  u8  bLength; patched in later */
+@@ -605,7 +654,11 @@
+         return;
+     }
+ 
+-    usb_desc_create_serial(dev);
++    if (s->x_high_speed) {
++        dev->usb_desc = &desc_hub_hs;
++    } else {
++        usb_desc_create_serial(dev);
++    }
+     usb_desc_init(dev);
+     s->port_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                  usb_hub_port_update_timer, s);
+@@ -668,6 +721,7 @@
+ static const Property usb_hub_properties[] = {
+     DEFINE_PROP_UINT32("ports", USBHubState, num_ports, 8),
+     DEFINE_PROP_BOOL("port-power", USBHubState, port_power, false),
++    DEFINE_PROP_BOOL("x-high-speed", USBHubState, x_high_speed, false),
+ };
+ 
+ static void usb_hub_class_initfn(ObjectClass *klass, const void *data)
 diff -ruN a/include/hw/acpi/aml-build.h b/include/hw/acpi/aml-build.h
 --- a/include/hw/acpi/aml-build.h	2026-12-05 13:39:05.160540117 -0300
 +++ b/include/hw/acpi/aml-build.h	2026-12-05 21:32:52.560980240 -0300
@@ -868,6 +1556,17 @@ diff -ruN a/include/hw/acpi/aml-build.h b/include/hw/acpi/aml-build.h
  Aml *aml_method(const char *name, int arg_count, AmlSerializeFlag sflag);
  Aml *aml_if(Aml *predicate);
  Aml *aml_else(void);
+diff -ruN a/include/hw/acpi/pcihp.h b/include/hw/acpi/pcihp.h
+--- a/include/hw/acpi/pcihp.h	2026-12-06 00:33:36.104894633 -0300
++++ b/include/hw/acpi/pcihp.h	2026-12-06 00:33:54.412372887 -0300
+@@ -83,6 +83,7 @@
+ bool build_append_notification_callback(Aml *parent_scope, const PCIBus *bus);
+ 
+ void build_append_pci_bus_devices(Aml *parent_scope, PCIBus *bus);
++const char *acpi_pci_dev_name(const PCIBus *bus, int devfn);
+ 
+ /* Called on reset */
+ void acpi_pcihp_reset(AcpiPciHpState *s);
 diff -ruN a/include/hw/display/edid.h b/include/hw/display/edid.h
 --- a/include/hw/display/edid.h	2026-12-05 20:03:17.930254707 -0300
 +++ b/include/hw/display/edid.h	2026-12-05 20:03:17.950004273 -0300
@@ -966,6 +1665,23 @@ diff -ruN a/include/hw/pci/pci_device.h b/include/hw/pci/pci_device.h
      bool has_rom;
      MemoryRegion rom;
      int32_t rom_bar;
+diff -ruN a/include/hw/pci-host/q35.h b/include/hw/pci-host/q35.h
+--- a/include/hw/pci-host/q35.h	2026-12-06 00:47:04.826754555 -0300
++++ b/include/hw/pci-host/q35.h	2026-12-06 00:47:17.491156405 -0300
+@@ -40,6 +40,13 @@
+     PCIDevice parent_obj;
+     /*< public >*/
+ 
++    /*
++     * x-mchbar: the MCHBAR register (0x48) as a real board's firmware sets
++     * it (address | enable), which OSes check their motherboard resources
++     * against. Q35 has none; read-only.
++     */
++    uint32_t x_mchbar;
++
+     MemoryRegion *ram_memory;
+     MemoryRegion *pci_address_space;
+     MemoryRegion *system_memory;
 diff -ruN a/include/hw/usb/usb.h b/include/hw/usb/usb.h
 --- a/include/hw/usb/usb.h	2026-12-05 13:31:50.580547328 -0300
 +++ b/include/hw/usb/usb.h	2026-12-05 13:31:50.604415994 -0300

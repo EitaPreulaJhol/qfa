@@ -71,6 +71,8 @@ COPY --from=compile /out/version /out/patches /usr/share/qfa-qemu/
 #  - QFA_OVMF_CODE=<file in /usr/share/OVMF>: the UEFI firmware's code,
 #    instead of the boot mode's (OVMF_CODE_4M.qfa.fd: patches/ovmf), and
 #    QFA_OVMF_VARS its variable store template (OVMF_VARS_4M.qfa-*.fd).
+#  - QFA_EARLY_ARGS: arguments before qemux's devices (PCIe root ports
+#    that qemux's NIC goes behind).
 RUN set -e; \
     sed -i 's|^info "Booting image\${BOOT_DESC} using QEMU v\$version..." && echo$|&\nif [ -n "${QFA_ARGS_FILE:-}" ] \&\& [ -f "$QFA_ARGS_FILE" ]; then mapfile -t qfaArgs < "$QFA_ARGS_FILE"; cmd+=("${qfaArgs[@]}"); fi|' /run/entry.sh; \
     grep -q 'QFA_ARGS_FILE' /run/entry.sh; \
@@ -83,4 +85,6 @@ RUN set -e; \
     sed -i 's|bus=ahci\$diskIndex\.0,rotation_rate|bus=$(qfaSataBus "$diskIndex"),rotation_rate|' /run/disk.sh; \
     grep -q '^qfaSataBus ()' /run/disk.sh; grep -q 'qfaAhci "$diskIndex"' /run/disk.sh; grep -q 'bus=$(qfaSataBus' /run/disk.sh; \
     sed -i 's|^      OVMF="/usr/share/OVMF"$|&\n      [ -n "${QFA_OVMF_CODE:-}" ] \&\& ROM="$QFA_OVMF_CODE"\n      [ -n "${QFA_OVMF_VARS:-}" ] \&\& VARS="$QFA_OVMF_VARS"|' /run/boot.sh; \
-    grep -q 'ROM="$QFA_OVMF_CODE"' /run/boot.sh; grep -q 'VARS="$QFA_OVMF_VARS"' /run/boot.sh
+    grep -q 'ROM="$QFA_OVMF_CODE"' /run/boot.sh; grep -q 'VARS="$QFA_OVMF_VARS"' /run/boot.sh; \
+    sed -i 's|^  ARGS="-nodefaults \$MEM_OPTS |  ARGS="-nodefaults ${QFA_EARLY_ARGS:-} $MEM_OPTS |' /run/config.sh; \
+    grep -q 'ARGS="-nodefaults ${QFA_EARLY_ARGS:-} ' /run/config.sh

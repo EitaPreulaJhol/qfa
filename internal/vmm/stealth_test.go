@@ -174,3 +174,20 @@ func TestPMProfiles(t *testing.T) {
 		}
 	}
 }
+
+func TestOnboardChipsets(t *testing.T) {
+	for _, p := range cpuProfiles {
+		for _, sys := range p.systems {
+			cs := sys.chipset
+			if cs.ehci[0] == 0 || cs.ehci[1] == 0 {
+				t.Errorf("%s: %s has no EHCI ids", p.Name, cs.name)
+			}
+			if cs.uhci[0] == 0 && (cs.rmh[0] == 0 || cs.mei == 0) {
+				t.Errorf("%s: %s has neither UHCI nor hubs and ME", p.Name, cs.name)
+			}
+			if _, ok := keyboards[sys.oem]; !ok {
+				t.Errorf("%s: no keyboard for %s", p.Name, sys.oem)
+			}
+		}
+	}
+}

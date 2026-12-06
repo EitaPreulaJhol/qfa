@@ -91,19 +91,112 @@ type oemSystem struct {
 type chipset struct {
 	name                            string
 	lpc, ahci, smbus, hda, rootPort uint16
-	xhci                            uint16 // 0: none in the chipset (an add-on NEC controller)
+	xhci                            uint16    // 0: none in the chipset (an add-on NEC controller)
+	mei                             uint16    // the ME's HECI at 00:16.0; 0: none
+	ehci                            [2]uint16 // EHCI #1 (00:1d), #2 (00:1a)
+	rmh                             [2]uint16 // Intel's rate matching hubs on them (8087:...)
+	uhci                            [6]uint16 // ICH10R: UHCI companions instead of hubs
 }
 
 var (
-	ich10r = &chipset{name: "X58 + ICH10R", lpc: 0x3a16, ahci: 0x3a22, smbus: 0x3a30, hda: 0x3a3e, rootPort: 0x3a40}
-	q67    = &chipset{name: "Q67", lpc: 0x1c4e, ahci: 0x1c02, smbus: 0x1c22, hda: 0x1c20, rootPort: 0x1c10}
-	x79    = &chipset{name: "X79", lpc: 0x1d41, ahci: 0x1d02, smbus: 0x1d22, hda: 0x1d20, rootPort: 0x1d10}
-	q77    = &chipset{name: "Q77", lpc: 0x1e47, ahci: 0x1e02, smbus: 0x1e22, hda: 0x1e20, rootPort: 0x1e10, xhci: 0x1e31}
-	q87    = &chipset{name: "Q87", lpc: 0x8c4e, ahci: 0x8c02, smbus: 0x8c22, hda: 0x8c20, rootPort: 0x8c10, xhci: 0x8c31}
-	z97    = &chipset{name: "Z97", lpc: 0x8cc4, ahci: 0x8c82, smbus: 0x8ca2, hda: 0x8ca0, rootPort: 0x8c90, xhci: 0x8cb1}
-	c612   = &chipset{name: "C612", lpc: 0x8d44, ahci: 0x8d02, smbus: 0x8d22, hda: 0x8d20, rootPort: 0x8d10, xhci: 0x8d31}
-	x99    = &chipset{name: "X99", lpc: 0x8d47, ahci: 0x8d02, smbus: 0x8d22, hda: 0x8d20, rootPort: 0x8d10, xhci: 0x8d31}
+	ich10r = &chipset{name: "X58 + ICH10R", lpc: 0x3a16, ahci: 0x3a22, smbus: 0x3a30, hda: 0x3a3e, rootPort: 0x3a40,
+		ehci: [2]uint16{0x3a3a, 0x3a3c}, uhci: [6]uint16{0x3a34, 0x3a35, 0x3a36, 0x3a37, 0x3a38, 0x3a39}}
+	q67 = &chipset{name: "Q67", lpc: 0x1c4e, ahci: 0x1c02, smbus: 0x1c22, hda: 0x1c20, rootPort: 0x1c10,
+		mei: 0x1c3a, ehci: [2]uint16{0x1c26, 0x1c2d}, rmh: [2]uint16{0x0024, 0x0024}}
+	x79 = &chipset{name: "X79", lpc: 0x1d41, ahci: 0x1d02, smbus: 0x1d22, hda: 0x1d20, rootPort: 0x1d10,
+		mei: 0x1d3a, ehci: [2]uint16{0x1d26, 0x1d2d}, rmh: [2]uint16{0x0024, 0x0024}}
+	q77 = &chipset{name: "Q77", lpc: 0x1e47, ahci: 0x1e02, smbus: 0x1e22, hda: 0x1e20, rootPort: 0x1e10, xhci: 0x1e31,
+		mei: 0x1e3a, ehci: [2]uint16{0x1e26, 0x1e2d}, rmh: [2]uint16{0x0024, 0x0024}}
+	q87 = &chipset{name: "Q87", lpc: 0x8c4e, ahci: 0x8c02, smbus: 0x8c22, hda: 0x8c20, rootPort: 0x8c10, xhci: 0x8c31,
+		mei: 0x8c3a, ehci: [2]uint16{0x8c26, 0x8c2d}, rmh: [2]uint16{0x8000, 0x8008}}
+	z97 = &chipset{name: "Z97", lpc: 0x8cc4, ahci: 0x8c82, smbus: 0x8ca2, hda: 0x8ca0, rootPort: 0x8c90, xhci: 0x8cb1,
+		mei: 0x8cba, ehci: [2]uint16{0x8ca6, 0x8cad}, rmh: [2]uint16{0x8000, 0x8008}}
+	c612 = &chipset{name: "C612", lpc: 0x8d44, ahci: 0x8d02, smbus: 0x8d22, hda: 0x8d20, rootPort: 0x8d10, xhci: 0x8d31,
+		mei: 0x8d3a, ehci: [2]uint16{0x8d26, 0x8d2d}, rmh: [2]uint16{0x8002, 0x800a}}
+	x99 = &chipset{name: "X99", lpc: 0x8d47, ahci: 0x8d02, smbus: 0x8d22, hda: 0x8d20, rootPort: 0x8d10, xhci: 0x8d31,
+		mei: 0x8d3a, ehci: [2]uint16{0x8d26, 0x8d2d}, rmh: [2]uint16{0x8002, 0x800a}}
 )
+
+// keyboards: the OEM's USB keyboard (vendor, product, strings); a
+// home-built PC and Lenovo's get a Logitech K120.
+var keyboards = map[string]struct {
+	vendor, product uint16
+	mfr, name       string
+}{
+	"dell":   {0x413c, 0x2107, "Dell", "Dell USB Entry Keyboard"},
+	"hp":     {0x03f0, 0x0024, "CHICONY", "HP Basic USB Keyboard"},
+	"lenovo": {0x046d, 0xc31c, "Logitech", "USB Keyboard"},
+	"asus":   {0x046d, 0xc31c, "Logitech", "USB Keyboard"},
+}
+
+// lanPort is the PCIe root port function (00:1c.N) of the onboard NIC,
+// the next one the KDNET NIC's: after the hotplug ports.
+const lanPortID = "qfa_lan"
+
+// kdnetBus puts a stealth VM's KDNET NIC behind the second LAN port.
+func kdnetBus(stealth bool) string {
+	if !stealth {
+		return ""
+	}
+	return ",bus=" + lanPortID + "1"
+}
+
+// stealthOnboard is the rest of an Intel board's onboard devices: the
+// ME's HECI (00:16.0), the EHCI controllers (00:1d.0, 00:1a.0) with
+// Intel's rate matching hubs (ICH10R: EHCI at .7 with UHCI companions),
+// and a USB keyboard on the xHCI. Their ids are in stealthConfig.
+func stealthOnboard(it identity) string {
+	cs := it.sys.chipset
+	var b strings.Builder
+	if cs.mei != 0 {
+		b.WriteString(" -device x-mei,bus=pcie.0,addr=0x16")
+	}
+	for i, slot := range []int{0x1d, 0x1a} {
+		if cs.uhci[0] != 0 {
+			fmt.Fprintf(&b, " -device ich9-usb-ehci%d,id=ehci%d,bus=pcie.0,addr=0x%x.7,multifunction=on", i+1, i+1, slot)
+			for f := 0; f < 3; f++ {
+				mf := ""
+				if f == 0 {
+					mf = ",multifunction=on"
+				}
+				fmt.Fprintf(&b, " -device ich9-usb-uhci%d,masterbus=ehci%d.0,firstport=%d,bus=pcie.0,addr=0x%x.%d%s", i*3+f+1, i+1, f*2, slot, f, mf)
+			}
+			continue
+		}
+		ports := []int{8, 6}[i]
+		fmt.Fprintf(&b, " -device ich9-usb-ehci%d,id=ehci%d,bus=pcie.0,addr=0x%x.0", i+1, i+1, slot)
+		fmt.Fprintf(&b, " -device usb-hub,bus=ehci%d.0,port=1,x-high-speed=on,ports=%d,x-id-vendor=0x8087,x-id-product=0x%04x", i+1, ports, cs.rmh[i])
+	}
+	b.WriteString(" -device usb-kbd,bus=xhci.0")
+	return b.String()
+}
+
+// onboardConfig: the ids of stealthOnboard's devices.
+func onboardConfig(it identity) string {
+	cs := it.sys.chipset
+	id := func(v uint16) string { return fmt.Sprintf("0x%04x", v) }
+	var b strings.Builder
+	if cs.mei != 0 {
+		b.WriteString(globalCfg("x-mei", "x-id-device", id(cs.mei)))
+	}
+	for i := range cs.ehci {
+		b.WriteString(globalCfg(fmt.Sprintf("ich9-usb-ehci%d", i+1), "x-id-device", id(cs.ehci[i])))
+	}
+	for i, d := range cs.uhci {
+		if d != 0 {
+			b.WriteString(globalCfg(fmt.Sprintf("ich9-usb-uhci%d", i+1), "x-id-device", id(d)))
+		}
+	}
+	// Mice and keyboards are low/full-speed devices, not high-speed.
+	b.WriteString(globalCfg("usb-tablet", "usb_version", "1"))
+	b.WriteString(globalCfg("usb-kbd", "usb_version", "1"))
+	k := keyboards[it.sys.oem]
+	b.WriteString(globalCfg("usb-kbd", "x-id-vendor", id(k.vendor)))
+	b.WriteString(globalCfg("usb-kbd", "x-id-product", id(k.product)))
+	b.WriteString(globalCfg("usb-kbd", "x-manufacturer", k.mfr))
+	b.WriteString(globalCfg("usb-kbd", "x-product", k.name))
+	return b.String()
+}
 
 // HD Audio codecs (vendor << 16 | device).
 const (
@@ -687,7 +780,9 @@ func stealthEnv(env map[string]string, it identity) {
 	} else {
 		env["DISK_ROTATION"] = "7200"
 	}
-	env["ADAPTER"] = "e1000e"
+	// The NIC behind its own PCIe root port, as a discrete 82574L sits on
+	// a board (vmm.go declares the port).
+	env["ADAPTER"] = "e1000e,bus=" + lanPortID + "0"
 	env["MAC"] = it.mac
 	// Where Intel boards have them: graphics 00:02.0, xHCI 00:14.0, the
 	// disk on the chipset's AHCI (00:1f.2), port 0.
@@ -740,6 +835,8 @@ func stealthConfig(it identity, gpuIDs bool) string {
 	b.WriteString(globalCfg("fw_cfg_io", "x-lock", "on"))
 	// The CPU's host bridge (patches/ovmf: OVMF boots with it).
 	b.WriteString(globalCfg("mch", "x-id-device", id(it.cpu.hostBridge)))
+	// MCHBAR where Intel boards' firmware puts it (and LDRC reserves it).
+	b.WriteString(globalCfg("mch", "x-mchbar", "0xfed10001"))
 	if gpuIDs {
 		b.WriteString(globalCfg("VGA", "x-id-vendor", id(it.cpu.gpu[0])))
 		b.WriteString(globalCfg("VGA", "x-id-device", id(it.cpu.gpu[1])))
@@ -755,6 +852,7 @@ func stealthConfig(it identity, gpuIDs bool) string {
 	b.WriteString(globalCfg("hda-duplex", "x-vendor-id", fmt.Sprintf("0x%08x", it.sys.codec)))
 	b.WriteString(globalCfg("hda-duplex", "x-subsystem-id", fmt.Sprintf("0x%04x%04x", it.subsysVendor, it.subsysID)))
 	b.WriteString(globalCfg("hda-duplex", "x-revision-id", "0x00100001"))
+	b.WriteString(onboardConfig(it))
 	// Every PCI device carries the board maker's subsystem id, as onboard
 	// devices do (QEMU's is Red Hat 1af4:1100)...
 	b.WriteString(globalCfg("pci-device", "x-id-subsys-vendor", fmt.Sprintf("0x%04x", it.subsysVendor)))

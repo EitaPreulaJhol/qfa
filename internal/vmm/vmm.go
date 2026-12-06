@@ -524,17 +524,27 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	if o.HotplugPorts == 0 {
 		o.HotplugPorts = 4
 	}
-	if o.HotplugPorts > 0 {
-		// Spare PCIe root ports (the q35 root bus has no hotplug) in slot
-		// 0x1c, which qemux's devices and QEMU's automatic addresses
-		// leave free.
-		for i := 0; i < min(o.HotplugPorts, 8); i++ {
-			mf := ""
-			if i == 0 {
-				mf = ",multifunction=on"
-			}
-			env["ARGUMENTS"] += fmt.Sprintf(" -device pcie-root-port,id=%s%d,bus=pcie.0,addr=0x1c.%d,chassis=%d,slot=%d%s", hotplugPortPrefix, i, i, 0x60+i, i, mf)
+	// Spare PCIe root ports (the q35 root bus has no hotplug) in slot
+	// 0x1c, which qemux's devices and QEMU's automatic addresses leave
+	// free; a stealth VM's NICs get the next two (stealth.go, lanPortID).
+	// Before qemux's own devices (QFA_EARLY_ARGS), which the NIC is.
+	nhp := min(max(o.HotplugPorts, 0), 8)
+	var ports []string
+	if o.Stealth {
+		nhp = min(nhp, 6)
+	}
+	for i := 0; i < nhp; i++ {
+		ports = append(ports, fmt.Sprintf("%s%d", hotplugPortPrefix, i))
+	}
+	if o.Stealth {
+		ports = append(ports, lanPortID+"0", lanPortID+"1")
+	}
+	for i, id := range ports {
+		mf := ""
+		if i == 0 && len(ports) > 1 {
+			mf = ",multifunction=on"
 		}
+		env["QFA_EARLY_ARGS"] += fmt.Sprintf(" -device pcie-root-port,id=%s,bus=pcie.0,addr=0x1c.%d,chassis=%d,slot=%d%s", id, i, 0x60+i, i, mf)
 	}
 	var appendLine string
 	if o.Kernel != "" {
@@ -610,7 +620,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		// Real CPUs have an invariant TSC; QEMU allows snapshots with it
 		// when the TSC frequency is fixed (x-tsc-frequency-host: the host's).
 		env["CPU_FLAGS"] = strings.ReplaceAll(env["CPU_FLAGS"], "-invtsc", "+invtsc,x-tsc-frequency-host=on")
-		env["ARGUMENTS"] += stealthAudio
+		env["ARGUMENTS"] += stealthAudio + stealthOnboard(ident)
 		// pvpanic (ACPI QEMU0001), vmcoreinfo (fw_cfg, whose ACPI node
 		// stealth drops) and the virtio-scsi dump controller are QEMU's own.
 		for _, dev := range []string{" -device pvpanic -action panic=pause", " -device vmcoreinfo", " -device virtio-scsi-pci,id=qfascsi"} {
@@ -625,7 +635,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		env["ARGUMENTS"] += " -readconfig " + runInGuest + "/machine.cfg"
 	}
 	if o.Stealth {
-		args, blobs := stealthSMBIOS(ident, runInGuest, min(max(o.HotplugPorts, 0), 8), o.Network != "none")
+		args, blobs := stealthSMBIOS(ident, runInGuest, min(max(o.HotplugPorts, 0), 6), o.Network != "none")
 		blobs["qemu.args"] = []byte(strings.Join(args, "\n") + "\n")
 		for name, b := range blobs {
 			if err := os.WriteFile(filepath.Join(dir, "run", name), b, 0o644); err != nil {
@@ -1153,7 +1163,7 @@ func windowsEnv(env map[string]string, kdMAC string, hyperV, syndbg, vbs, stealt
 	env["ARGUMENTS"] += " -device vmcoreinfo" +
 		" -device virtio-scsi-pci,id=qfascsi" +
 		" -netdev stream,id=qfakdn,server=on,addr.type=unix,addr.path=" + runInGuest + "/kdnet.sock" +
-		" -device e1000e,netdev=qfakdn,mac=" + kdMAC
+		" -device e1000e,netdev=qfakdn,mac=" + kdMAC + kdnetBus(stealth)
 }
 
 // kdnetMACFor is the MAC of a VM's KDNET NIC: QEMU's OUI, or a stealth

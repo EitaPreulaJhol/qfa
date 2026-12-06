@@ -172,6 +172,8 @@ i5-4570). `cpu` works with or without stealth.
 | virtio-net, `52:54:00` MACs | Intel e1000e with an OUI of the OEM (also the KDNET NIC) |
 | virtio RNG, virtio balloon, pvpanic, vmcoreinfo, qfa's virtio-serial for kd's console | gone |
 | Q35's ICH9 southbridge (2007): LPC 2918, AHCI 2922, SMBus 2930; a second AHCI controller at 00:0a.0 for the disk; VGA at 00:01.0, xHCI at 00:03.0 | the board's chipset (X58/ICH10R, Q67, X79, Q77, Q87, Z97, C612 or X99): its LPC, AHCI, SMBus, HD Audio, root port and xHCI ids; the disk on the chipset's AHCI (00:1f.2, port 0), graphics at 00:02.0, xHCI at 00:14.0 as on Intel boards |
+| no Intel ME, no EHCI controllers, no keyboard; NICs on the root complex (00:01.0) | the chipset's ME interface (HECI, 00:16.0) with a working ME (firmware status, HBM handshake: Linux's `mei_me` comes up; Windows lists it without a driver, as without Intel's chipset INF), EHCI #1/#2 (00:1d.0, 00:1a.0) with Intel's rate matching hubs (8087:8000/8008...; ICH10R: UHCI companions), the OEM's USB keyboard (Dell KB212, HP KU-0316, Logitech K120), mouse and keyboard at full speed; the NICs behind root ports 5 and 6 |
+| ACPI: PCI devices named `S<devfn>` (`S10`, `SF8`...), QEMU's resource containers as "Extended IO Bus" (`PNP0A06`), `DRAC`, no legacy devices under the LPC bridge; no MCHBAR | AMI's names (`GFX0`, `XHC`, `HECI`, `EHC1`, `HDEF`, `RP01`, `LPCB`, `SAT0`, `SBUS`, `PXSX`), motherboard resources (`PNP0C02`, `PDRC`, `LDRC`), the PIC, timer, DMA controller, speaker, FPU and firmware hub; MCHBAR at 0xfed10000 |
 | no sound device | HD Audio at 00:1b.0 with the board's Realtek (or ADI) codec and its subsystem: Windows has speakers and line in |
 | no ACPI thermal zone (`MSAcpi_ThermalZoneTemperature` "not supported", no `/sys/class/thermal`) | `\_TZ.THRM`, 37–40 °C, changing every couple of seconds |
 | `qemu-xhci` (Red Hat 1b36:000d), "QEMU USB Tablet" 0627:0001 with a serial | NEC xHCI, Logitech "USB Optical Mouse" 046d:c077, no serial |
@@ -226,7 +228,8 @@ update; no idle states beyond C1 (deeper ones need MWAIT in
 the guest, which either spins a host core or needs dedicated cores) and
 no APERF/MPERF (CPUID 6 ECX[0]), so Windows' "% Processor Performance"
 is the requested state; the uncore PMU's MSRs (`0x391`...) fault, which
-Linux's `intel_uncore` logs; the SMBus controller
+Linux's `intel_uncore` logs; the ME has no clients (no MKHI: firmware
+version 0.0.0.0, no AMT); the SMBus controller
 has no driver (as on a real PC without Intel's chipset INF); sysdiag.exe's version
 resource still names the QEMU guest agent; Windows' event logs keep the
 original install's history; and uptime and usage history are those of a
@@ -460,10 +463,10 @@ changes. Current patches:
 |---|---|
 | `0001-intel-iommu-dma-opt-in.patch` | `-device intel-iommu,dma-opt-in=on` sets `DMA_CTRL_PLATFORM_OPT_IN` in the ACPI DMAR table, which Windows needs to use the emulated IOMMU for Kernel DMA Protection / VBS. Off by default. |
 | `0002-serial-rx-fifo-size.patch` | `isa-serial,rx-fifo-size=N` buffers up to N received bytes whether or not the guest enabled the FIFO, so the Windows hypervisor's kd (which gives up on a packet after ~70 ms) gets whole packets. Off by default. |
-| `0003-stealth-ids.patch` | For `stealth`: `-machine x-stealth=on` drops WAET, fw_cfg's ACPI node and the FADT hypervisor id, names the hotplug resource devices with numbers and has "AMI " create the tables; PCI `x-id-vendor`/`x-id-device`/`x-id-subsys-vendor`/`x-id-subsys` and USB `x-manufacturer`/`x-product`/`x-id-vendor`/`x-id-product` replace a device model's ids; display `x-edid-*` describe a real monitor; SMBIOS type 4 and 17 `x-*` options set caches, socket, voltage, memory type and the like; x86 CPU `x-l2-cache-kb`/`-ways` and `x-l3-cache-kb`/`-ways` put a real part's caches in CPUID leaves 4 and 2; `x-tsc-frequency-host` takes KVM's TSC frequency as if given with `tsc-frequency`, so a VM with `invtsc` can still be snapshotted; `fw_cfg_io` `x-lock` turns fw_cfg's ports off until reset once the firmware selects key 0x7f4c; x86 CPU `x-pm-*` (a stealth machine's power management): QEMU answers the power and thermal MSRs (the MSR filter now groups handlers into one range per 256-MSR window, past KVM's 16 ranges), CPUID gets EST, thermal monitor and leaf 6 bits, and the DSDT each CPU's `_PCT`/`_PSS`/`_PPC`. Fixes QEMU giving the first SMBIOS port table the BIOS table's handle. All off by default. |
+| `0003-stealth-ids.patch` | For `stealth`: `-machine x-stealth=on` drops WAET, fw_cfg's ACPI node and the FADT hypervisor id, names the hotplug resource devices with numbers and has "AMI " create the tables; PCI `x-id-vendor`/`x-id-device`/`x-id-subsys-vendor`/`x-id-subsys` and USB `x-manufacturer`/`x-product`/`x-id-vendor`/`x-id-product` replace a device model's ids; display `x-edid-*` describe a real monitor; SMBIOS type 4 and 17 `x-*` options set caches, socket, voltage, memory type and the like; x86 CPU `x-l2-cache-kb`/`-ways` and `x-l3-cache-kb`/`-ways` put a real part's caches in CPUID leaves 4 and 2; `x-tsc-frequency-host` takes KVM's TSC frequency as if given with `tsc-frequency`, so a VM with `invtsc` can still be snapshotted; `fw_cfg_io` `x-lock` turns fw_cfg's ports off until reset once the firmware selects key 0x7f4c; on stealth machines AMI's ACPI names for the board's PCI devices, motherboard resources instead of QEMU's containers and the LPC's legacy devices, `mch` `x-mchbar`, `usb-hub` `x-high-speed` (a USB 2.0 hub) and a new `x-mei` device (Intel MEI); x86 CPU `x-pm-*` (a stealth machine's power management): QEMU answers the power and thermal MSRs (the MSR filter now groups handlers into one range per 256-MSR window, past KVM's 16 ranges), CPUID gets EST, thermal monitor and leaf 6 bits, and the DSDT each CPU's `_PCT`/`_PSS`/`_PPC`. Fixes QEMU giving the first SMBIOS port table the BIOS table's handle. All off by default. |
 | `ovmf/0001-ovmf-stealth.patch` | Not QEMU's: edk2 (OVMF) for stealth VMs. Boots with an Intel host bridge id other than Q35's; drives QEMU's VGA under another id and passes the monitor's EDID to the OS (EFI EDID protocols); finds the boot disk on the onboard AHCI whatever its id; no shell, BootManagerMenuApp, "EFI Firmware Setup" entry, logo or BGRT; firmware vendor "American Megatrends". Locks fw_cfg at ExitBootServices (a no-op on stock QEMU). Built with Secure Boot; `images/qemu/sbvars.sh` makes a variable store per OEM, with Secure Boot on and off. |
 
-The image also adjusts six things in `qemux/qemu`'s scripts, each opt-in
+The image also adjusts seven things in `qemux/qemu`'s scripts, each opt-in
 (the build fails if a qemux update moves the code): `QFA_ARGS_FILE`
 appends arguments that contain spaces (one per line) to QEMU's command
 line, `BALLOON=N` drops the virtio balloon, `SMBIOS_HOST_SERIAL=N`
@@ -473,7 +476,9 @@ SATA disks on the ports of Q35's onboard AHCI (00:1f.2) instead of an AHCI
 controller each, and `QFA_OVMF_CODE` names the UEFI firmware's code file
 (stealth VMs: `OVMF_CODE_4M.qfa.fd`, qfa's OVMF, built in the image from
 edk2 with `patches/ovmf/*.patch`), and `QFA_OVMF_VARS` its variable store
-template (`OVMF_VARS_4M.qfa-<oem>[-sb].fd`).
+template (`OVMF_VARS_4M.qfa-<oem>[-sb].fd`), and `QFA_EARLY_ARGS` comes
+before qemux's devices on QEMU's command line (the PCIe root ports, which
+a stealth VM's NIC goes behind).
 
 Agents can change the emulator too (a device model to exercise a driver, a
 fix, instrumentation): `build_qemu` builds a QEMU source tree from a
