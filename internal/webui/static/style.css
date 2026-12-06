@@ -733,3 +733,8 @@ input[type="checkbox"] { accent-color: var(--dl-accent); margin: 0; }
 .dl-debug > .dl-note { margin: 0; }
 .dl-debug__buttons, .dl-debug__quick { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; }
 .dl-debug__log { block-size: 30rem; }
+
+/* Managing VMs (manage.js): section headings inside a tab, buttons that are links. */
+.dl-subhead { margin: 1rem 0 0.4rem; font-size: 0.8125rem; font-weight: 700; }
+a.dl-btn:visited { color: var(--dl-grid-text); }
+.dl-notice .dl-btn { margin-inline-start: auto; }

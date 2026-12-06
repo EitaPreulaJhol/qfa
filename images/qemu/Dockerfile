@@ -87,6 +87,9 @@ COPY --from=compile /out/version /out/patches /usr/share/qfa-qemu/
 #    QFA_OVMF_VARS its variable store template (OVMF_VARS_4M.qfa-*.fd).
 #  - QFA_EARLY_ARGS: arguments before qemux's devices (PCIe root ports
 #    that qemux's NIC goes behind).
+#  - QFA_ISO_CDROM=Y: a hybrid ISO at /boot.iso stays a read-only CD (its
+#    El Torito boot), not a writable USB disk: the ISO is qfa's store's,
+#    mounted read-only and shared by installs.
 RUN set -e; \
     sed -i 's|^info "Booting image\${BOOT_DESC} using QEMU v\$version..." && echo$|&\nif [ -n "${QFA_ARGS_FILE:-}" ] \&\& [ -f "$QFA_ARGS_FILE" ]; then mapfile -t qfaArgs < "$QFA_ARGS_FILE"; cmd+=("${qfaArgs[@]}"); fi|' /run/entry.sh; \
     grep -q 'QFA_ARGS_FILE' /run/entry.sh; \
@@ -101,4 +104,6 @@ RUN set -e; \
     sed -i 's|^      OVMF="/usr/share/OVMF"$|&\n      [ -n "${QFA_OVMF_CODE:-}" ] \&\& ROM="$QFA_OVMF_CODE"\n      [ -n "${QFA_OVMF_VARS:-}" ] \&\& VARS="$QFA_OVMF_VARS"|' /run/boot.sh; \
     grep -q 'ROM="$QFA_OVMF_CODE"' /run/boot.sh; grep -q 'VARS="$QFA_OVMF_VARS"' /run/boot.sh; \
     sed -i 's|^  ARGS="-nodefaults \$MEM_OPTS |  ARGS="-nodefaults ${QFA_EARLY_ARGS:-} $MEM_OPTS |' /run/config.sh; \
-    grep -q 'ARGS="-nodefaults ${QFA_EARLY_ARGS:-} ' /run/config.sh
+    grep -q 'ARGS="-nodefaults ${QFA_EARLY_ARGS:-} ' /run/config.sh; \
+    sed -i 's|^        if \[\[ "\${BOOT_MODE:-}" == "windows"\* \]\]; then$|        if enabled "${QFA_ISO_CDROM:-}" \|\| [[ "${BOOT_MODE:-}" == "windows"* ]]; then|' /run/disk.sh; \
+    grep -q 'if enabled "${QFA_ISO_CDROM:-}"' /run/disk.sh

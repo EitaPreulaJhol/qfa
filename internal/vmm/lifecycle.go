@@ -58,6 +58,9 @@ func (m *Manager) Start(ctx context.Context, id string) error {
 	}
 	defer release()
 	vm.closeConns()
+	vm.mu.Lock()
+	vm.links = nil // a new QEMU: every cable plugged in
+	vm.mu.Unlock()
 	if err := m.cfg.Docker.Start(ctx, vm.ContainerID); err != nil {
 		return err
 	}

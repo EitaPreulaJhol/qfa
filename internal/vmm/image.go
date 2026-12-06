@@ -54,8 +54,10 @@ func (m *Manager) CommitImage(ctx context.Context, id string, o CommitOptions) (
 	if err != nil {
 		return nil, err
 	}
-	parent, err := m.image(ctx, vm.Image)
-	if err != nil {
+	var parent *Image
+	if vm.ISO != "" {
+		parent = isoParent(vm)
+	} else if parent, err = m.image(ctx, vm.Image); err != nil {
 		return nil, fmt.Errorf("parent image: %w", err)
 	}
 	if o.Timeout <= 0 {
@@ -85,6 +87,9 @@ func (m *Manager) CommitImage(ctx context.Context, id string, o CommitOptions) (
 	meta.Name, meta.File, meta.VirtualSize = o.Name, "", 0
 	meta.Description = o.Description
 	meta.Parent = parent.Name
+	if vm.ISO != "" {
+		meta.Parent = "iso:" + vm.ISO
+	}
 	meta.Stealth = meta.Stealth || o.Stealth
 	if o.Agent != "" {
 		meta.Agent = o.Agent

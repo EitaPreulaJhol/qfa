@@ -111,6 +111,12 @@ type Meta struct {
 	// source's, since QEMU refuses to load device state whose PCI config
 	// (e1000e's serial number comes from the MAC) differs.
 	MACOf string `json:"mac_of,omitempty"`
+	// ISO: the VM boots an installation ISO (Root/isos) onto a blank disk
+	// (CreateOptions.ISO); Install, Deploy: its install options and what
+	// becomes of it.
+	ISO     string          `json:"iso,omitempty"`
+	Install *InstallOptions `json:"install,omitempty"`
+	Deploy  *Deploy         `json:"deploy,omitempty"`
 	// RR is "record" or "replay" for deterministic record/replay VMs.
 	RR        string    `json:"rr,omitempty"`
 	ReplayOf  string    `json:"replay_of,omitempty"`
@@ -143,6 +149,9 @@ type VM struct {
 	lifecycle sync.Mutex
 	// expiredStop: the janitor stopped this VM when it expired.
 	expiredStop bool
+	// links: NICs whose cable SetLink pulled (name -> down), until the
+	// next boot.
+	links map[string]bool
 }
 
 // Manager owns all VMs.
@@ -291,7 +300,18 @@ type CreateOptions struct {
 	TTL    time.Duration
 	Pinned bool
 
+	// ISO boots the VM from an installation ISO (Root/isos/<ISO>) onto a
+	// blank disk instead of an image's (iso.go): Image is then empty.
+	// Windows ISOs install unattended (dockurr/windows), others through
+	// the VM's display.
+	ISO     string
+	Install InstallOptions
+	// Deploy, for an ISO VM: what to make of it once installed (an image,
+	// and a VM of it).
+	Deploy *Deploy
+
 	kernelCmdline string      // full kernel command line (clones repeat their source's)
+	macOf         string      // the VM id NIC MACs and the stealth identity derive from (Reconfigure)
 	fork          *forkSpec   // set by Fork
 	replay        *replaySpec // set by Replay
 }
@@ -332,11 +352,19 @@ func (m *Manager) writeKernelConfig(dir string, img *Image, o CreateOptions) (st
 
 // Create provisions a copy-on-write overlay of the image, starts the VM
 // container and waits until QMP answers.
-func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
-	img, err := m.image(ctx, o.Image)
-	if err != nil {
-		return nil, err
-	}
+// createPlan is what Create derives from its options and the image: the
+// CPU profile and topology, the stealth identity, the record/replay mode.
+type createPlan struct {
+	cpu            *CPUProfile
+	cores, threads int
+	rrMode         string
+	ident          identity
+	macOf          string
+}
+
+// plan validates o against img and fills in its defaults (RAM, CPUs,
+// network, disk size, CPU profile) for the VM id.
+func (m *Manager) plan(img *Image, o *CreateOptions, id string) (*createPlan, error) {
 	ramGiven, cpusGiven := o.RAM != "", o.CPUs > 0
 	if img.Stealth {
 		o.Stealth = true
@@ -413,14 +441,8 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	if o.DiskGiB < baseGiB {
 		o.DiskGiB = baseGiB
 	}
-	// A new overlay starts small; a fork's state file is linked, not
-	// copied; a replay copies the recorded disk.
-	if err := m.checkDisk(1<<30, "a new VM"); err != nil {
-		return nil, err
-	}
 
-	id := newID()
-	macOf := ""
+	macOf := o.macOf
 	if o.fork != nil {
 		macOf = o.fork.macOf
 	}
@@ -439,60 +461,13 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 			o.RAM = ident.ramDefault()
 		}
 	}
-	release, err := m.admit(id, o.RAM, o.CPUs, true)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	m.mu.Lock()
-	m.creating[id] = true
-	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		delete(m.creating, id)
-		m.mu.Unlock()
-	}()
-	dir := filepath.Join(m.cfg.Root, "vms", id)
-	for _, d := range []string{"disk", "run"} {
-		if err := os.MkdirAll(filepath.Join(dir, d), 0o777); err != nil {
-			return nil, err
-		}
-	}
-	_ = os.Chmod(filepath.Join(dir, "run"), 0o777)
-	cleanup := func() { _ = os.RemoveAll(dir) }
+	return &createPlan{cpu: cpu, cores: cores, threads: threads, rrMode: rrMode, ident: ident, macOf: macOf}, nil
+}
 
-	overlay := filepath.Join(dir, "disk", "data.qcow2")
-	backing := "/base/" + img.File
-	if o.fork != nil {
-		for _, l := range o.fork.layers {
-			if err := os.Link(l, filepath.Join(dir, "disk", filepath.Base(l))); err != nil {
-				cleanup()
-				return nil, fmt.Errorf("link fork layer: %w", err)
-			}
-		}
-		if err := os.Link(o.fork.state, filepath.Join(dir, "run", forkStateFile)); err != nil {
-			cleanup()
-			return nil, fmt.Errorf("link fork state: %w", err)
-		}
-		backing = o.fork.top
-	}
-	if o.replay != nil {
-		// A copy: replaying writes to the disk again (from snapshot "init").
-		if err := copyFile(overlay, o.replay.disk); err != nil {
-			cleanup()
-			return nil, fmt.Errorf("copy recorded disk: %w", err)
-		}
-		if err := os.Link(o.replay.log, filepath.Join(dir, "run", rrLogFile)); err != nil {
-			cleanup()
-			return nil, fmt.Errorf("link replay log: %w", err)
-		}
-	} else if out, err := exec.CommandContext(ctx, "qemu-img", "create", "-q", "-u", "-f", "qcow2", "-F", "qcow2",
-		"-b", backing, overlay, fmt.Sprintf("%dG", o.DiskGiB)).CombinedOutput(); err != nil {
-		cleanup()
-		return nil, fmt.Errorf("qemu-img create: %v: %s", err, out)
-	}
-	_ = os.Chmod(overlay, 0o666)
-
+// containerSpec builds the VM container's configuration (environment,
+// run-dir files, mounts) for a planned VM whose directory is dir.
+func (m *Manager) containerSpec(ctx context.Context, id, dir string, img *Image, o CreateOptions, p *createPlan) (spec dockerapi.ContainerSpec, secureBoot bool, appendLine string, err error) {
+	cpu, cores, threads, rrMode, ident, macOf := p.cpu, p.cores, p.threads, p.rrMode, p.ident, p.macOf
 	env := map[string]string{
 		"BOOT":      "none",
 		"DISK_FMT":  "qcow2",
@@ -546,15 +521,15 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		}
 		env["QFA_EARLY_ARGS"] += fmt.Sprintf(" -device pcie-root-port,id=%s,bus=pcie.0,addr=0x1c.%d,chassis=%d,slot=%d%s", id, i, 0x60+i, i, mf)
 	}
-	var appendLine string
 	if o.Kernel != "" {
 		if appendLine, err = m.writeKernelConfig(dir, img, o); err != nil {
-			cleanup()
-			return nil, err
+			return spec, false, "", err
 		}
 		env["ARGUMENTS"] += " -readconfig " + runInGuest + "/kernel.cfg"
 	}
-	if img.OS == "windows" {
+	if o.ISO != "" {
+		isoEnv(env, dir, o)
+	} else if img.OS == "windows" {
 		windowsEnv(env, kdnetMACFor(firstNonEmpty(macOf, id), o.Stealth), !o.NoHyperV, o.HvSyndbg, o.VBS, o.Stealth)
 		if o.VBS {
 			// qemux hides VT-x from Windows guests by default.
@@ -588,7 +563,6 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	// CPU profile and stealth: their strings (brand, SMBIOS, models) have
 	// spaces, so they go in a config file QEMU reads.
 	var machineCfg string
-	var secureBoot bool
 	if cpu != nil {
 		cpuEnv(env, cpu, o.VBS, o.CPUs, cores, threads)
 		machineCfg += cpuConfig(cpu)
@@ -617,8 +591,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 			env["QFA_OVMF_VARS"] = "OVMF_VARS_4M.qfa-" + ident.sys.oem + sb + ".fd"
 		default:
 			if o.SecureBoot != nil && *o.SecureBoot {
-				cleanup()
-				return nil, fmt.Errorf("secure_boot: the image boots in mode %q, not plain UEFI", env["BOOT_MODE"])
+				return spec, false, "", fmt.Errorf("secure_boot: the image boots in mode %q, not plain UEFI", env["BOOT_MODE"])
 			}
 		}
 		// Real CPUs have an invariant TSC; QEMU allows snapshots with it
@@ -633,8 +606,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	}
 	if machineCfg != "" {
 		if err := os.WriteFile(filepath.Join(dir, "run", "machine.cfg"), []byte(machineCfg), 0o644); err != nil {
-			cleanup()
-			return nil, err
+			return spec, false, "", err
 		}
 		env["ARGUMENTS"] += " -readconfig " + runInGuest + "/machine.cfg"
 	}
@@ -644,8 +616,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		blobs["qemu.args"] = []byte(strings.Join(args, "\n") + "\n")
 		for name, b := range blobs {
 			if err := os.WriteFile(filepath.Join(dir, "run", name), b, 0o644); err != nil {
-				cleanup()
-				return nil, err
+				return spec, false, "", err
 			}
 		}
 		env["QFA_ARGS_FILE"] = runInGuest + "/qemu.args"
@@ -663,25 +634,22 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	var qemuBind []string
 	if o.QemuBuild != "" {
 		if !kernelBuildRe.MatchString(o.QemuBuild) {
-			cleanup()
-			return nil, fmt.Errorf("invalid qemu_build %q", o.QemuBuild)
+			return spec, false, "", fmt.Errorf("invalid qemu_build %q", o.QemuBuild)
 		}
 		bin := filepath.Join(m.cfg.Root, "artifacts", "qemu", o.QemuBuild, "qemu-system-x86_64")
 		if _, err := os.Stat(bin); err != nil {
-			cleanup()
-			return nil, fmt.Errorf("qemu_build %s: no qemu-system-x86_64 (is it a successful build_qemu build?)", o.QemuBuild)
+			return spec, false, "", fmt.Errorf("qemu_build %s: no qemu-system-x86_64 (is it a successful build_qemu build?)", o.QemuBuild)
 		}
 		qemuBind = []string{bin + ":/usr/bin/qemu-system-x86_64:ro"}
 	}
 	if err := m.cfg.Docker.PullIfMissing(ctx, cimg); err != nil {
-		cleanup()
-		return nil, fmt.Errorf("pull %s: %w", cimg, err)
+		return spec, false, "", fmt.Errorf("pull %s: %w", cimg, err)
 	}
 	stop := 5
 	if rrMode != "" {
 		entry = rrCommand(rrMode, o)
 	}
-	spec := dockerapi.ContainerSpec{
+	spec = dockerapi.ContainerSpec{
 		Image:       cimg,
 		Entrypoint:  entry,
 		Env:         envList,
@@ -693,13 +661,104 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 				filepath.Join(dir, "disk") + ":/storage",
 				filepath.Join(dir, "run") + ":" + runInGuest,
 				filepath.Join(m.cfg.Root, "artifacts") + ":/artifacts:ro",
-			}, qemuBind...),
+			}, append(qemuBind, isoBinds(m.cfg.Root, dir, o)...)...),
 			Devices: []dockerapi.Device{
 				{PathOnHost: "/dev/kvm", PathInContainer: "/dev/kvm", CgroupPermissions: "rwm"},
 				{PathOnHost: "/dev/net/tun", PathInContainer: "/dev/net/tun", CgroupPermissions: "rwm"},
 			},
 			CapAdd: []string{"NET_ADMIN"},
 		},
+	}
+	return spec, secureBoot, appendLine, nil
+}
+
+func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
+	var img *Image
+	var err error
+	if o.ISO != "" {
+		img, err = m.isoImage(&o)
+	} else {
+		img, err = m.image(ctx, o.Image)
+	}
+	if err != nil {
+		return nil, err
+	}
+	id := newID()
+	pl, err := m.plan(img, &o, id)
+	if err != nil {
+		return nil, err
+	}
+	// A new overlay starts small; a fork's state file is linked, not
+	// copied; a replay copies the recorded disk.
+	if err := m.checkDisk(1<<30, "a new VM"); err != nil {
+		return nil, err
+	}
+	rrMode, macOf := pl.rrMode, pl.macOf
+	release, err := m.admit(id, o.RAM, o.CPUs, true)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	m.mu.Lock()
+	m.creating[id] = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.creating, id)
+		m.mu.Unlock()
+	}()
+	dir := filepath.Join(m.cfg.Root, "vms", id)
+	for _, d := range []string{"disk", "run"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o777); err != nil {
+			return nil, err
+		}
+	}
+	_ = os.Chmod(filepath.Join(dir, "run"), 0o777)
+	cleanup := func() { _ = os.RemoveAll(dir) }
+
+	overlay := filepath.Join(dir, "disk", "data.qcow2")
+	backing := "/base/" + img.File
+	if o.fork != nil {
+		for _, l := range o.fork.layers {
+			if err := os.Link(l, filepath.Join(dir, "disk", filepath.Base(l))); err != nil {
+				cleanup()
+				return nil, fmt.Errorf("link fork layer: %w", err)
+			}
+		}
+		if err := os.Link(o.fork.state, filepath.Join(dir, "run", forkStateFile)); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("link fork state: %w", err)
+		}
+		backing = o.fork.top
+	}
+	if o.replay != nil {
+		// A copy: replaying writes to the disk again (from snapshot "init").
+		if err := copyFile(overlay, o.replay.disk); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("copy recorded disk: %w", err)
+		}
+		if err := os.Link(o.replay.log, filepath.Join(dir, "run", rrLogFile)); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("link replay log: %w", err)
+		}
+	} else if o.ISO != "" {
+		// The container creates the blank disk (DISK_SIZE); the install
+		// gets what it needs beside it.
+		if err := m.prepareInstall(ctx, dir, o); err != nil {
+			cleanup()
+			return nil, err
+		}
+	} else if out, err := exec.CommandContext(ctx, "qemu-img", "create", "-q", "-u", "-f", "qcow2", "-F", "qcow2",
+		"-b", backing, overlay, fmt.Sprintf("%dG", o.DiskGiB)).CombinedOutput(); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("qemu-img create: %v: %s", err, out)
+	}
+	_ = os.Chmod(overlay, 0o666)
+
+	spec, secureBoot, appendLine, err := m.containerSpec(ctx, id, dir, img, o, pl)
+	if err != nil {
+		cleanup()
+		return nil, err
 	}
 	cname := "qfa-vm-" + id
 	cid, err := m.cfg.Docker.Create(ctx, cname, spec)
@@ -713,6 +772,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 			RAM: o.RAM, CPUs: o.CPUs, Network: o.Network, DiskGiB: o.DiskGiB, CreatedAt: time.Now().UTC(),
 			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg, VBS: o.VBS, Stealth: o.Stealth, CPU: o.CPU, SecureBoot: secureBoot, Agent: img.Agent, Profile: o.Profile, QemuBuild: o.QemuBuild, HotplugPorts: max(o.HotplugPorts, 0),
 			RR: rrMode, ReplayOf: replayOf(o), Pinned: o.Pinned,
+			ISO: o.ISO, Install: installMeta(o), Deploy: o.Deploy,
 		},
 		dir: dir,
 		log: m.cfg.Log.With("vm", id),
@@ -741,6 +801,17 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	}
 	if err := m.cfg.Docker.Start(ctx, cid); err != nil {
 		return fail(err)
+	}
+	if o.ISO != "" {
+		// An install prepares its media first (dockurr/windows rebuilds the
+		// ISO with its answer file: minutes): the VM is listed meanwhile,
+		// and QMP attached when QEMU is up.
+		m.mu.Lock()
+		m.vms[id] = vm
+		m.mu.Unlock()
+		vm.Events.Publish(events.Event{Class: events.ClassLifecycle, Type: "created", Source: "qfa", Detail: "installing from " + o.ISO})
+		go m.installWatch(vm)
+		return vm, nil
 	}
 	if err := m.attach(ctx, vm, 5*time.Minute); err != nil {
 		logs, _ := m.cfg.Docker.Logs(context.WithoutCancel(ctx), cid, 30)
@@ -858,7 +929,10 @@ func (m *Manager) Recover(ctx context.Context) {
 			m.cfg.Log.Warn("recover: events log", "vm", id, "err", err)
 			vm.Events = events.NewLog(eventsKept)
 		}
-		if s.State == "running" {
+		if vm.ISO != "" && vm.Deploy != nil && vm.Deploy.State == "installing" {
+			// An install may still be preparing its media.
+			go m.installWatch(vm)
+		} else if s.State == "running" {
 			if err := m.attach(ctx, vm, 15*time.Second); err != nil {
 				m.cfg.Log.Warn("recover: attach failed", "vm", id, "err", err)
 			}

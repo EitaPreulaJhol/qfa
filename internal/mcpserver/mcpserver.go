@@ -66,6 +66,10 @@ Typical loop:
  drives Driver Verifier (including low resources simulation).
  mem_diff shows what a command (or the time between snapshots) changed in guest memory.
  net_capture records a VM's traffic (pcap) from outside the guest and summarizes it.
+ vm_network lists a VM's NICs and addresses and plugs/unplugs their cables; vm_reconfigure
+ changes a stopped VM's network, RAM or vCPUs.
+ iso_list / iso_fetch and vm_create iso=... deploy=... install an OS from an ISO into a new
+ image (Windows unattended), and a VM of it.
  session_timeline exports a VM's session (calls, events, crashes) for a human.
  device_add / device_del hot-plug devices (test devices, disks, NICs) to exercise probe/remove.
  kernel_bisect finds the commit that introduced a bug (build, boot, test per step).
@@ -152,6 +156,7 @@ func New(mgr *vmm.Manager, bld *build.Builder, bis *bisect.Bisector, al *audit.L
 	s.registerWin()
 	s.registerBisect()
 	s.registerOps()
+	s.registerISOTools()
 	s.registerProfiles()
 	s.registerPageWalk()
 	s.registerGuide()
@@ -279,28 +284,32 @@ type imagesOut struct {
 }
 
 type createIn struct {
-	Profile      string `json:"profile,omitempty" jsonschema:"build a standard setup from vm_profiles (e.g. linux-module, windows-driver, securekernel): image, kernel, network, debugger VM, snapshot 'clean'; fields given here override the profile's. Returns once the setup is ready, with the playbook in profile.next"`
-	Image        string `json:"image,omitempty" jsonschema:"base image name from vm_list_images (required without profile)"`
-	Name         string `json:"name,omitempty" jsonschema:"free-form label for humans"`
-	RAM          string `json:"ram,omitempty" jsonschema:"guest RAM, e.g. 4G (default 4G)"`
-	CPUs         int    `json:"cpus,omitempty" jsonschema:"vCPUs (default 2)"`
-	Network      string `json:"network,omitempty" jsonschema:"none (default: no network at all), isolated (internet only: the host, the LAN and private addresses are unreachable; for downloads in untrusted guests) or nat (unfiltered outbound access, including the host's network)"`
-	DiskGiB      int    `json:"disk_gib,omitempty" jsonschema:"disk size in GiB (default: base image size)"`
-	Kernel       string `json:"kernel,omitempty" jsonschema:"optional kernel build id (from build_linux_kernel) to boot directly instead of the image's own kernel"`
-	Append       string `json:"kernel_append,omitempty" jsonschema:"extra kernel command line for kernel boots (console=ttyS0, root= and nokaslr are already set)"`
-	NoHyperV     bool   `json:"no_hyperv,omitempty" jsonschema:"Windows only: disable the Hyper-V enlightenments (slower guest). Required for a KDNET target (kd_configure transport=net), since with them Windows routes KDNET to a hypervisor channel QEMU does not provide"`
-	HvSyndbg     bool   `json:"hv_syndbg,omitempty" jsonschema:"Windows only: add QEMU's Hyper-V synthetic debugger for kd transport syndbg (KDNET while keeping the enlightenments). QEMU cannot snapshot such a VM, so snapshot_create/restore will fail"`
-	VBS          bool   `json:"vbs,omitempty" jsonschema:"Windows only: expose VT-x (nested virtualization) so Windows can run its hypervisor: VBS, the Secure Kernel (VTL1), HVCI. The guest is slower; turn VBS on inside Windows with win_vbs"`
-	Stealth      bool   `json:"stealth,omitempty" jsonschema:"hide that the guest is a VM: no hypervisor CPUID bit or KVM signature, no Hyper-V enlightenments (implies no_hyperv), a real CPU (cpu, default: a desktop part at the host's clock) with its cores, threads and caches, and a real OEM machine of its era (Dell, HP, Lenovo or a home-built ASUS) in SMBIOS (BIOS, serials, memory modules, caches, ports, slots, sensors, fans) and ACPI, 8 GB of RAM (16 for workstations) unless ram is given, a SATA disk of a real model sized as such, Intel NICs with the OEM's MACs, a real monitor's EDID at 1920x1080, an invariant TSC, the OEM's and Microsoft's Secure Boot keys (secure_boot), no virtio RNG, balloon, pvpanic or QEMU USB/PCI ids. With windows-11-stealth (always stealth) the guest has no virtio device or software at all: its agent is on COM1. Images with a virtio guest agent keep that one virtio-serial device. Stays: QEMU's VGA underneath its ids (on Linux its 1234:1111), VM-exit timing. The identity is fixed per VM. No guest_panicked event (no pvpanic); cannot be a kd debugger VM"`
-	SecureBoot   *bool  `json:"secure_boot,omitempty" jsonschema:"stealth VMs: UEFI Secure Boot enforced, with the OEM's PK and KEK and Microsoft's KEK and db, as the era's OEM PCs shipped. Default: on for Windows, off for Linux (whose qfa-built modules are unsigned); the keys are enrolled either way. kd_configure needs it off (Windows blocks kernel debugging under Secure Boot)"`
-	CPU          string `json:"cpu,omitempty" jsonschema:"CPU profile the guest sees instead of the host's CPU: a real part's brand string, family/model/stepping, instruction set, cores and threads (all of them unless cpus is given, as far as the host's threads go). vm_cpu_profiles lists them with which run on this host and match its clock (the guest measures the host's TSC frequency). host keeps the host's CPU. Default: host, or with stealth a desktop part at the host's clock"`
-	Record       bool   `json:"record,omitempty" jsonschema:"deterministic record mode (forensic): the VM runs under TCG with an instruction counter and QEMU logs every non-deterministic input, so vm_replay can re-run exactly the same execution, with reverse debugging in gdb. Linux images booting a qfa kernel (kernel) only; no network, no snapshots; several times slower than KVM"`
-	QemuBuild    string `json:"qemu_build,omitempty" jsonschema:"build_qemu build id: run the VM on that QEMU instead of qfa's"`
-	HotplugPorts int    `json:"hotplug_ports,omitempty" jsonschema:"spare PCIe root ports for device_add (default 4, max 8, stealth VMs 6; -1: none)"`
-	WaitFor      string `json:"wait_for_serial,omitempty" jsonschema:"optional regex; return only after it appears on the serial console (e.g. 'login:')"`
-	WaitSecs     int    `json:"wait_timeout_s,omitempty" jsonschema:"timeout for wait_for_serial (default 180)"`
-	TTL          string `json:"ttl,omitempty" jsonschema:"lifetime, e.g. 2h or 3d (default: the server's, see system_status); none: no expiry. An expired VM is stopped, then destroyed after a grace period; vm_ttl extends it"`
-	Pinned       bool   `json:"pinned,omitempty" jsonschema:"never expire (for long-lived VMs a human relies on)"`
+	Profile      string              `json:"profile,omitempty" jsonschema:"build a standard setup from vm_profiles (e.g. linux-module, windows-driver, securekernel): image, kernel, network, debugger VM, snapshot 'clean'; fields given here override the profile's. Returns once the setup is ready, with the playbook in profile.next"`
+	Image        string              `json:"image,omitempty" jsonschema:"base image name from vm_list_images (required without profile)"`
+	Name         string              `json:"name,omitempty" jsonschema:"free-form label for humans"`
+	RAM          string              `json:"ram,omitempty" jsonschema:"guest RAM, e.g. 4G (default 4G)"`
+	CPUs         int                 `json:"cpus,omitempty" jsonschema:"vCPUs (default 2)"`
+	Network      string              `json:"network,omitempty" jsonschema:"none (default: no network at all), isolated (internet only: the host, the LAN and private addresses are unreachable; for downloads in untrusted guests) or nat (unfiltered outbound access, including the host's network)"`
+	DiskGiB      int                 `json:"disk_gib,omitempty" jsonschema:"disk size in GiB (default: base image size)"`
+	Kernel       string              `json:"kernel,omitempty" jsonschema:"optional kernel build id (from build_linux_kernel) to boot directly instead of the image's own kernel"`
+	Append       string              `json:"kernel_append,omitempty" jsonschema:"extra kernel command line for kernel boots (console=ttyS0, root= and nokaslr are already set)"`
+	NoHyperV     bool                `json:"no_hyperv,omitempty" jsonschema:"Windows only: disable the Hyper-V enlightenments (slower guest). Required for a KDNET target (kd_configure transport=net), since with them Windows routes KDNET to a hypervisor channel QEMU does not provide"`
+	HvSyndbg     bool                `json:"hv_syndbg,omitempty" jsonschema:"Windows only: add QEMU's Hyper-V synthetic debugger for kd transport syndbg (KDNET while keeping the enlightenments). QEMU cannot snapshot such a VM, so snapshot_create/restore will fail"`
+	VBS          bool                `json:"vbs,omitempty" jsonschema:"Windows only: expose VT-x (nested virtualization) so Windows can run its hypervisor: VBS, the Secure Kernel (VTL1), HVCI. The guest is slower; turn VBS on inside Windows with win_vbs"`
+	Stealth      bool                `json:"stealth,omitempty" jsonschema:"hide that the guest is a VM: no hypervisor CPUID bit or KVM signature, no Hyper-V enlightenments (implies no_hyperv), a real CPU (cpu, default: a desktop part at the host's clock) with its cores, threads and caches, and a real OEM machine of its era (Dell, HP, Lenovo or a home-built ASUS) in SMBIOS (BIOS, serials, memory modules, caches, ports, slots, sensors, fans) and ACPI, 8 GB of RAM (16 for workstations) unless ram is given, a SATA disk of a real model sized as such, Intel NICs with the OEM's MACs, a real monitor's EDID at 1920x1080, an invariant TSC, the OEM's and Microsoft's Secure Boot keys (secure_boot), no virtio RNG, balloon, pvpanic or QEMU USB/PCI ids. With windows-11-stealth (always stealth) the guest has no virtio device or software at all: its agent is on COM1. Images with a virtio guest agent keep that one virtio-serial device. Stays: QEMU's VGA underneath its ids (on Linux its 1234:1111), VM-exit timing. The identity is fixed per VM. No guest_panicked event (no pvpanic); cannot be a kd debugger VM"`
+	SecureBoot   *bool               `json:"secure_boot,omitempty" jsonschema:"stealth VMs: UEFI Secure Boot enforced, with the OEM's PK and KEK and Microsoft's KEK and db, as the era's OEM PCs shipped. Default: on for Windows, off for Linux (whose qfa-built modules are unsigned); the keys are enrolled either way. kd_configure needs it off (Windows blocks kernel debugging under Secure Boot)"`
+	CPU          string              `json:"cpu,omitempty" jsonschema:"CPU profile the guest sees instead of the host's CPU: a real part's brand string, family/model/stepping, instruction set, cores and threads (all of them unless cpus is given, as far as the host's threads go). vm_cpu_profiles lists them with which run on this host and match its clock (the guest measures the host's TSC frequency). host keeps the host's CPU. Default: host, or with stealth a desktop part at the host's clock"`
+	Record       bool                `json:"record,omitempty" jsonschema:"deterministic record mode (forensic): the VM runs under TCG with an instruction counter and QEMU logs every non-deterministic input, so vm_replay can re-run exactly the same execution, with reverse debugging in gdb. Linux images booting a qfa kernel (kernel) only; no network, no snapshots; several times slower than KVM"`
+	QemuBuild    string              `json:"qemu_build,omitempty" jsonschema:"build_qemu build id: run the VM on that QEMU instead of qfa's"`
+	HotplugPorts int                 `json:"hotplug_ports,omitempty" jsonschema:"spare PCIe root ports for device_add (default 4, max 8, stealth VMs 6; -1: none)"`
+	WaitFor      string              `json:"wait_for_serial,omitempty" jsonschema:"optional regex; return only after it appears on the serial console (e.g. 'login:')"`
+	WaitSecs     int                 `json:"wait_timeout_s,omitempty" jsonschema:"timeout for wait_for_serial (default 180)"`
+	TTL          string              `json:"ttl,omitempty" jsonschema:"lifetime, e.g. 2h or 3d (default: the server's, see system_status); none: no expiry. An expired VM is stopped, then destroyed after a grace period; vm_ttl extends it"`
+	Pinned       bool                `json:"pinned,omitempty" jsonschema:"never expire (for long-lived VMs a human relies on)"`
+	ISO          string              `json:"iso,omitempty" jsonschema:"instead of image: boot an installation ISO from iso_list onto a blank disk (disk_gib, default 64 for Windows, 32 otherwise; network default isolated). Windows ISOs install unattended (dockurr/windows); others through the VM's display (web UI). iso_list suggests every setting. The VM returns at once and installs meanwhile"`
+	Install      *vmm.InstallOptions `json:"install,omitempty" jsonschema:"ISO VMs: os (windows, linux or other; default detected) and, for Windows, agent (virtio guest tools + guest agent), debug (test signing, kd on COM2, kernel dumps), debuggers (kd.exe; needs network), user"`
+	Password     string              `json:"password,omitempty" jsonschema:"ISO VMs (Windows): the local admin's password (default admin)"`
+	Deploy       *vmm.Deploy         `json:"deploy,omitempty" jsonschema:"ISO VMs: once installed, save the disk as image (deploy.image, a new image name) and optionally create deploy.target (name, ram, cpus, network, ttl, pinned) from it, destroying the ISO VM. auto: when the guest powers off (Windows installs power off when done); else deploy_finish"`
 }
 
 type cpuProfilesOut struct {
@@ -687,8 +696,8 @@ func (s *Server) register() {
 				out, err := s.createProfile(ctx, in)
 				return nil, out, err
 			}
-			if in.Image == "" {
-				return nil, createOut{}, errors.New("image is required (or a profile: see vm_profiles)")
+			if in.Image == "" && in.ISO == "" {
+				return nil, createOut{}, errors.New("image is required (or iso, or a profile: see vm_profiles)")
 			}
 			var re *regexp.Regexp
 			if in.WaitFor != "" {
@@ -701,7 +710,7 @@ func (s *Server) register() {
 			if err != nil {
 				return nil, createOut{}, err
 			}
-			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{TTL: ttl, Pinned: in.Pinned, Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, VBS: in.VBS, Stealth: in.Stealth, CPU: in.CPU, SecureBoot: in.SecureBoot, Record: in.Record, QemuBuild: in.QemuBuild, HotplugPorts: in.HotplugPorts})
+			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{TTL: ttl, Pinned: in.Pinned, Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, VBS: in.VBS, Stealth: in.Stealth, CPU: in.CPU, SecureBoot: in.SecureBoot, Record: in.Record, QemuBuild: in.QemuBuild, HotplugPorts: in.HotplugPorts, ISO: in.ISO, Install: installOf(in), Deploy: in.Deploy})
 			if err != nil {
 				return nil, createOut{}, err
 			}

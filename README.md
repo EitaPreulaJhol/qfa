@@ -95,6 +95,7 @@ losing it:
 | `vm_reset` | The reset button: QEMU restarts the machine at once, without the guest's knowledge. Works on a hung or panicked guest; a paused VM runs again. |
 | `vm_stop` | Powers the VM off (ACPI, killed after 30 s; `force` kills it at once) and keeps its disk and snapshots. |
 | `vm_start` | Boots a stopped VM again from its disk (a cold boot). |
+| `vm_reconfigure` | Changes a stopped VM's RAM, vCPUs or network: its container is made again from the VM's settings (same disk, firmware variables, snapshots and stealth identity; a stealth VM's SMBIOS memory devices and NIC follow). `start=true` boots it afterwards. |
 
 `vm_start`, `vm_reset` and `vm_reboot` can wait for the guest to be back:
 `wait_for_serial` (a regex such as `login:`) or `wait_for_agent` (for
@@ -111,6 +112,13 @@ same actions.
 | `none` (default) | nothing: no NIC |
 | `isolated` | the internet only. A firewall in the VM's container rejects the host, the LAN and every private, link-local, CGNAT and multicast range (the guest sees "No route to host"); DNS goes only to the container's resolvers. For downloads in guests running untrusted code. |
 | `nat` | anything the host can reach, the host's own services and the LAN included |
+
+`vm_reconfigure network=` changes it later (the VM stopped). `vm_network`
+lists a VM's NICs (name, model, MAC, link) with the guest's interface and
+addresses for each (from the guest agent), and `link=down|up` unplugs or
+plugs a NIC's cable on a running VM (the guest sees the carrier change;
+qfa keeps the state, QEMU does not report it, and a boot plugs every cable
+back in).
 
 The `isolated` rules are installed before QEMU starts and fail closed: if
 they cannot be, the VM is not created. A host with a public address on its
@@ -298,11 +306,23 @@ tab for the session). It follows the system's light or dark
 theme; the button in the top bar switches to the other one, and switching
 back to the system's returns to following it. The pages:
 
-- **Overview:** tabs *Virtual machines* (with **New VM…**), *Host and
-  limits*, *Leftovers* and *Latest builds*.
+- **Overview:** tabs *Virtual machines* (with **New VM…**, **Deploy from
+  ISO…**, and bulk actions on the selected VMs: start, stop, force stop,
+  destroy, and *Set network*, which stops, changes and starts the running
+  ones), *Host and limits*, *Leftovers* and *Latest builds*.
+- **New VM:** *From an image*: every `vm_create` field, filled in from the
+  chosen image (OS, stealth, size) and from what qfa's limits leave (RAM,
+  vCPUs), with the CPU profiles that run on this host, the setup profiles,
+  and the kernel and QEMU builds there are. *Deploy from an ISO*: the ISO
+  store (upload, download from a URL, delete), and for the chosen ISO a
+  deploy form filled in from what was detected in it (see "Installing from
+  an ISO").
 - **VM:** actions and a summary line, then tabs *Display and console*,
   *Events*, *Agent activity* (the VM's own tool calls), *Debug*,
-  *Snapshots* and *Tools*.
+  *Snapshots*, *Network and hardware* (NICs, addresses, cable, traffic
+  capture; network, RAM and vCPUs, changed with a restart when the VM
+  runs) and *Tools*. An ISO VM shows its deploy's state, with *Finish
+  deploy now*.
 - **Agent activity:** every tool call, filterable by tool, VM and errors.
 - **Tools:** every MCP tool, in tabs by area (Windows kd, gdb and memory,
   snapshots, tracing, devices, guest, VM lifecycle, builds, system).
@@ -367,6 +387,53 @@ for it once and keeps it in an HttpOnly, SameSite=Strict cookie. Other sites
 may link to the UI but not fetch, embed or post to it (Fetch Metadata), and
 the page runs under a strict Content-Security-Policy: a per-request nonce
 with `'strict-dynamic'`, Trusted Types required, no framing.
+
+### Installing from an ISO
+
+Any installation ISO becomes a qfa image, and a VM of it, in one call (the
+web UI's *New VM → Deploy from an ISO* is one click). ISOs live in
+`QFA_ROOT/isos`: uploaded in the web UI, fetched with `iso_fetch url=`, or
+copied there. `iso_list` shows what qfa found in each (the ISO 9660 label
+and root directory, UDF) and what it is (`windows`, `linux` or `other`,
+and the distribution when the label says), with the suggested settings
+for installing it fitted to qfa's free resources: image name, RAM, vCPUs,
+disk, network (`isolated`) and install options.
+
+```
+vm_create {"iso": "Win11_24H2_English_x64.iso", "install": {"agent": true, "debug": true},
+           "deploy": {"image": "windows-11-mine", "auto": true,
+                      "target": {"name": "mine", "ttl": "3d"}}}
+```
+
+An ISO VM boots the ISO onto a blank disk (`disk_gib`, default 64 GiB for
+Windows, 32 otherwise; sparse). The ISO is mounted read-only and attached
+as a CD, also when it is hybrid (qfa's `QFA_ISO_CDROM`).
+
+- **Windows** installs unattended in `dockurr/windows`, which recognizes
+  the edition, writes the answer file and adds its virtio drivers. qfa
+  gives it an `install.bat` that runs at the end of setup: `agent` installs
+  the virtio guest tools (the guest agent: `guest_exec` and the others;
+  `kd_dump`'s crash dump header), `debug` sets test signing, kernel
+  debugging on COM2 (`kd_attach`), kernel dumps without auto-reboot and no
+  updates or sleep (as windows-11-dbg), `debuggers` installs kd.exe
+  (downloaded: needs a network). `install.user` and `password` set the
+  local administrator (default Docker / admin). It powers the VM off when
+  done.
+- **Other ISOs** boot in qfa's own container (plain UEFI) and install
+  through the VM's display in the web UI (or its serial console); power the
+  guest off when done. Install the distribution's `qemu-guest-agent` for
+  the agent tools.
+
+With `deploy`, once the guest powers off, the disk is saved as
+`deploy.image` (`image_create_from_vm`; its `parent` is `iso:<name>`), a VM
+is created from it if `deploy.target` says so, and the ISO VM is
+destroyed. `auto` waits for the power-off, and only finishes if the
+install looks complete (dockurr's marker of a finished Windows install,
+or a disk with an OS's worth of data); otherwise the deploy is `failed`
+and the VM stays. `deploy_finish` saves it by hand at any time (an
+installer that reboots instead of powering off) and retries a failed
+deploy. Images made this way keep their virtio drivers: they are not
+stealth (`images/windows-11-stealth/build.sh` makes stealth ones).
 
 ### Parallel forks
 

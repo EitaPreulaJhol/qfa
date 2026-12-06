@@ -104,6 +104,7 @@ func Handler(cfg Config) http.Handler {
 	mux.HandleFunc("POST /ui/api/leftovers/{kind}/{id}/remove", u.removeLeftover)
 	mux.HandleFunc("GET /ui/api/tools", u.toolList)
 	mux.HandleFunc("POST /ui/api/tools/{name}", u.toolCall)
+	mux.HandleFunc("PUT /ui/api/isos/{name}", u.isoUpload)
 	mux.HandleFunc("GET /ui/vnc/{id}", u.vnc)
 	mux.HandleFunc("GET /ui/login", u.loginForm)
 	mux.HandleFunc("POST /ui/login", u.login)
@@ -941,4 +942,19 @@ func (u *ui) toolCall(w http.ResponseWriter, r *http.Request) {
 	}
 	out.Text = strings.Join(text, "\n")
 	writeJSON(w, out)
+}
+
+// isoUpload stores an installation ISO sent as the request body (the
+// browser's File, streamed: no size limit but the disk's).
+func (u *ui) isoUpload(w http.ResponseWriter, r *http.Request) {
+	iso, err := u.cfg.Manager.SaveISO(r.PathValue("name"), r.Body, r.ContentLength)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, vmm.ErrQuota) {
+			status = http.StatusInsufficientStorage
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	writeJSON(w, iso)
 }

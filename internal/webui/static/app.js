@@ -6,7 +6,8 @@
 import {
   $, el, icon, fmtBytes, fmtDur, fmtTime, fmtDateTime, pretty, api, TONES, status, bullet, section, grid, cell, emptyRow, showing, pageHead, message, confirmDialog,
 } from './kit.js';
-import { tabs, toolsPage, vmToolsPanel, debugPanel, snapshotsPanel, updateVMList, openTool } from './tools.js';
+import { tabs, toolsPage, vmToolsPanel, debugPanel, snapshotsPanel, updateVMList, callTool } from './tools.js';
+import { newVMPage, vmNetPanel, deployBar } from './manage.js';
 
 // A VM whose container is not running is "stopped", whatever QEMU last said.
 const vmStopped = (v) => Boolean(v.container_state) && !['running', 'restarting'].includes(v.container_state);
@@ -105,7 +106,7 @@ const keyFromHash = () => {
   const h = location.hash.slice(1);
   const vm = new URLSearchParams(h).get('vm');
   if (vm) return `vm:${vm}`;
-  return ['activity', 'builds', 'tools', 'home'].includes(h) ? h : 'home';
+  return ['activity', 'builds', 'tools', 'home', 'new'].includes(h) ? h : 'home';
 };
 const hashFor = (key) => (key.startsWith('vm:') ? `#vm=${encodeURIComponent(key.slice(3))}` : `#${key}`);
 const vmByID = (id) => state.overview?.vms.find((v) => v.id === id);
@@ -114,6 +115,7 @@ const titleFor = (key) => {
   if (key === 'activity') return 'Agent activity';
   if (key === 'builds') return 'Builds';
   if (key === 'tools') return 'Tools';
+  if (key === 'new') return 'New VM';
   const v = vmByID(key.slice(3));
   return v ? `VM ${v.name || v.id}` : `VM ${key.slice(3)}`;
 };
@@ -153,7 +155,8 @@ function renderTree() {
     treeLink('home', 'Overview', { img: 'home' }),
     treeFolder('vms', `Virtual machines (${vms.length})`,
       vms.map((v) => treeLink(`vm:${v.id}`, v.name || v.id, { tone: TONES[vmState(v)] ?? 'gray' })),
-      'None. An agent creates them with vm_create.'),
+      'None yet: New VM creates one.'),
+    treeLink('new', 'New VM or ISO deploy', { img: 'computer' }),
     treeLink('activity', 'Agent activity', { img: 'history' }),
     treeLink('tools', 'Tools', { img: 'tools' }),
     treeFolder('builds', 'Builds', [
@@ -231,6 +234,7 @@ function route() {
       : key === 'activity' ? activityPage(box)
         : key === 'builds' ? buildsPage(box)
           : key === 'tools' ? toolsPage(box)
+          : key === 'new' ? newVMPage(box, { overview: () => state.overview, go: (k) => { location.hash = hashFor(k); } })
           : vmPage(box, key.slice(3));
     $('#sidebar').classList.remove('is-open');
     $('#backdrop').classList.remove('is-open');
@@ -303,7 +307,30 @@ function overviewPage(box) {
     });
     return b;
   });
-  const bulk = el('div', { class: 'hpsm-bulkbar', role: 'group', 'aria-label': 'Selected VMs', hidden: true }, count, ...bulkButtons,
+  // Network of the selected VMs: stopped ones change at once, running ones
+  // are stopped, changed and started again (after a confirmation).
+  const bulkNet = el('select', { class: 'dl-field', 'aria-label': 'Network for the selected VMs' },
+    el('option', { value: 'none', text: 'network: none' }), el('option', { value: 'isolated', text: 'network: isolated' }), el('option', { value: 'nat', text: 'network: nat' }));
+  const bulkNetBtn = el('button', { type: 'button', class: 'dl-btn dl-btn--small' }, icon('refresh'), 'Set network');
+  bulkNetBtn.addEventListener('click', async () => {
+    const net = bulkNet.value;
+    const targets = (state.overview?.vms ?? []).filter((v) => selected.has(v.id) && v.network !== net && !v.rr);
+    if (!targets.length) { message('info', `The selected VMs already have network ${net}.`); return; }
+    const running = targets.filter((v) => !vmStopped(v));
+    if (!(await confirmDialog('Change network', `Set network ${net} on ${targets.length} VM(s)?${running.length ? ` ${running.length} running one(s) are stopped, changed and started again.` : ''}`, 'Change'))) return;
+    bulkNetBtn.disabled = true;
+    for (const v of targets) {
+      try {
+        const up = !vmStopped(v);
+        if (up) await callTool('vm_stop', { vm_id: v.id });
+        await callTool('vm_reconfigure', { vm_id: v.id, network: net, start: up || undefined });
+        message('info', `${vmLabel(v)}: network ${net}.`);
+      } catch (e) { message('error', `${vmLabel(v)}: ${e.message}`); }
+    }
+    bulkNetBtn.disabled = false;
+    refresh();
+  });
+  const bulk = el('div', { class: 'hpsm-bulkbar', role: 'group', 'aria-label': 'Selected VMs', hidden: true }, count, ...bulkButtons, bulkNet, bulkNetBtn,
     el('button', { type: 'button', class: 'dl-btn dl-btn--small', onclick: () => { selected.clear(); update(state.overview); } }, 'Clear selection'));
   const renderSelection = () => {
     const list = (state.overview?.vms ?? []).filter((v) => selected.has(v.id));
@@ -322,9 +349,9 @@ function overviewPage(box) {
     for (const v of state.overview?.vms ?? []) if (all.checked) selected.add(v.id); else selected.delete(v.id);
     update(state.overview);
   });
-  const newVM = el('button', { type: 'button', class: 'dl-btn dl-btn--small' }, icon('computer'), 'New VM…');
-  newVM.addEventListener('click', () => openTool('vm_create'));
-  const vmBar = el('div', { class: 'dl-panelbar' }, newVM,
+  const newVM = el('a', { class: 'dl-btn dl-btn--small', href: '#new' }, icon('computer'), 'New VM…');
+  const deployISO = el('a', { class: 'dl-btn dl-btn--small', href: '#new', onclick: () => sessionStorage.setItem('qfa.tab.new', 'iso') }, icon('start'), 'Deploy from ISO…');
+  const vmBar = el('div', { class: 'dl-panelbar' }, newVM, deployISO,
     el('span', { class: 'dl-note', text: 'Select VMs for bulk actions; open one for its display, console, debuggers, snapshots and tools.' }));
 
   // Leftovers: VM containers and disks that no VM owns, to prune by hand.
@@ -700,6 +727,8 @@ function vmPage(box, id) {
   const ag = callGrid('Tool calls on this VM', false);
   const dbg = debugPanel(id, vmByID);
   const snaps = snapshotsPanel(id);
+  const net = vmNetPanel(id, vmByID, refresh);
+  const dep = deployBar(id, vmByID, refresh);
 
   const tb = tabs('vm', [
     { id: 'console', label: 'Display and console', content: [disp.root, ser.root] },
@@ -707,15 +736,17 @@ function vmPage(box, id) {
     { id: 'activity', label: 'Agent activity', content: [ag.wrap, ag.foot] },
     { id: 'debug', label: 'Debug', pad: true, content: dbg.root },
     { id: 'snapshots', label: 'Snapshots', content: snaps.root, onShow: snaps.load },
+    { id: 'network', label: 'Network and hardware', pad: true, content: net.root, onShow: net.load },
     { id: 'tools', label: 'Tools', pad: true, render: (p) => p.append(vmToolsPanel(id)) },
   ]);
-  box.append(head.root, toolbar, summary, notice, tb.root);
+  box.append(head.root, toolbar, summary, notice, dep.root, tb.root);
 
   const update = (o) => {
     const v = o ? o.vms.find((x) => x.id === id) : v0;
     if (!v) return;
     head.h.textContent = `VM ${v.name || v.id}`;
-    head.s.textContent = [v.id, v.image, v.profile ? `profile ${v.profile}` : null, v.kernel_build ? `kernel ${v.kernel_build}` : null,
+    dep.update(v);
+    head.s.textContent = [v.id, v.image || (v.iso ? `ISO ${v.iso}` : null), v.profile ? `profile ${v.profile}` : null, v.kernel_build ? `kernel ${v.kernel_build}` : null,
       v.fork_of ? `fork of ${v.fork_of}` : null, v.replay_of ? `replay of ${v.replay_of}` : null].filter(Boolean).join(' · ');
     const st = vmState(v);
     setButtons(v);
