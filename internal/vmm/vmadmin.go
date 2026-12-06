@@ -185,7 +185,7 @@ func cloneDisks(ctx context.Context, src, dst string) error {
 	}
 	for _, e := range ents {
 		name := e.Name()
-		if !e.Type().IsRegular() || strings.HasSuffix(name, ".mac") || strings.HasPrefix(name, ".") {
+		if !e.Type().IsRegular() || strings.HasSuffix(name, ".mac") || strings.HasSuffix(name, ".json") || strings.HasPrefix(name, ".") {
 			continue
 		}
 		from, to := filepath.Join(src, name), filepath.Join(dst, name)

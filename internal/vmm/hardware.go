@@ -352,7 +352,7 @@ func (m *Manager) rebuild(ctx context.Context, vm *VM, change func(o *CreateOpti
 			img = &Image{OS: "windows", ContainerImage: WindowsInstallImage}
 		}
 		o.HotplugPorts = -1
-	} else if img, err = m.image(ctx, o.Image); err != nil {
+	} else if img, err = m.vmImage(ctx, meta); err != nil {
 		return fmt.Errorf("the VM's image: %w", err)
 	}
 	if err := validateHardware(o.Disks, o.CDROM, o.Stealth); err != nil {
@@ -414,4 +414,15 @@ func cdBinds(root string, o CreateOptions) []string {
 		return nil
 	}
 	return []string{filepath.Join(root, isoDir) + ":" + isosInGuest + ":ro"}
+}
+
+// vmImage is a VM's image, or its description when the image is gone (a
+// restored VM: its disks are standalone).
+func (m *Manager) vmImage(ctx context.Context, meta Meta) (*Image, error) {
+	img, err := m.image(ctx, meta.Image)
+	if err != nil && meta.BaseImage != nil {
+		c := *meta.BaseImage
+		return &c, nil
+	}
+	return img, err
 }

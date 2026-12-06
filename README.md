@@ -300,7 +300,7 @@ above the free-space floor (HTTP 503 and the failing check otherwise).
 the agents working with them are doing. It follows DeepLook's visual model
 (the HP Service Manager look): a blue top bar with host usage and a "Go to"
 field (Ctrl+K), a flat navigator (Overview, New VM or ISO deploy, Storage,
-Agent activity, Tools, Builds: no folders; the VMs and builds are listed in their
+Tasks, Agent activity, Tools, Builds: no folders; the VMs and builds are listed in their
 pages, and a VM's page opens in a tab of its own), document tabs for the open pages, and record pages whose
 parts sit in tabs (arrow keys move between them; each page remembers its
 tab for the session). It follows the system's light or dark
@@ -308,7 +308,10 @@ theme; the button in the top bar switches to the other one, and switching
 back to the system's returns to following it. The pages:
 
 - **Storage:** *Images* (new VM, copy, rename, describe, delete; which
-  VMs use each), *ISOs* and *Usage* (what each kind of content takes).
+  VMs use each), *ISOs*, *Backups* (restore, delete; also of destroyed
+  VMs) and *Usage* (what each kind of content takes).
+- **Tasks:** long operations with their progress and logs (stop a running
+  one), and the host's usage graphs.
 - **Overview:** tabs *Virtual machines* (with **New VM…**, **Deploy from
   ISO…**, and bulk actions on the selected VMs: start, stop, force stop,
   destroy, and *Set network*, which stops, changes and starts the running
@@ -322,7 +325,8 @@ back to the system's returns to following it. The pages:
   an ISO").
 - **VM:** actions and a summary line, then tabs *Display and console*,
   *Events*, *Agent activity* (the VM's own tool calls), *Debug*,
-  *Snapshots*, *Hardware* (CPU profile, RAM, vCPUs; disks: grow, add,
+  *Graphs* (CPU, memory, network, disk; last hour, day or week),
+  *Snapshots*, *Backup* (back up now, schedule, restore), *Hardware* (CPU profile, RAM, vCPUs; disks: grow, add,
   remove; the CD drive: insert and eject while running, boot order;
   hot-plugged test devices), *Network* (NICs, addresses, cable, traffic
   capture, network mode), *Options* (name, notes, tags, autostart,
@@ -414,6 +418,20 @@ running VM, changes it and starts it again after asking. Extra disks and
 the CD drive go to QEMU through `QFA_ARGS_FILE` (qfa's QEMU container: not
 a Windows ISO install in `dockurr/windows`). A template, in Proxmox's
 sense, is an image: *Options → Save as image* (`image_create_from_vm`).
+
+### Backups, tasks and usage graphs
+
+| Tool | What it does |
+|---|---|
+| `backup_create` | Backs a VM up into `QFA_ROOT/backups/<vm>/<time>/`: its disks flattened (independent of the base image) and compressed, its firmware variables and settings. A running VM is paused only while its disk files are copied (`mode=suspend`, crash-consistent, like a power cut; 20 s for a Windows VM here) or shut down and started again (`mode=stop`); the compression runs afterwards. |
+| `backup_restore` | Makes a new VM from a backup (the backed-up VM, if it still exists, is left alone), with a new identity, or the old one (`same_identity`) once that VM is gone. Works when the base image is gone. |
+| `backup_list`, `backup_delete` | The backups, also of destroyed VMs. |
+| `backup_schedule` | Backs a VM up every `every` (e.g. `24h`), keeping its `keep` newest scheduled backups. |
+| `task_list`, `task_info`, `task_cancel` | Long operations (backups, restores, image copies, clones) as tasks: state, progress, log; `task_info wait=N` waits for one. One backup or restore runs at a time, the others queue. Kept in `QFA_ROOT/tasks.jsonl`. |
+| `vm_metrics` | Usage history of a VM or the host: CPU, memory, network and disk throughput (host: CPU, memory, load), over the last hour (10 s points), day (5 min) or week (30 min). Kept in `QFA_ROOT/metrics.json`. |
+
+In the web UI: a VM's *Graphs* and *Backup* tabs, *Storage → Backups*, and
+the *Tasks* page (the task log, each task's log, and the host's graphs).
 
 ### Installing from an ISO
 

@@ -268,6 +268,10 @@ type Stats struct {
 	CPUPercent float64 `json:"cpu_percent"` // of one CPU: 250 = two and a half CPUs busy
 	MemBytes   uint64  `json:"mem_bytes"`   // without the page cache
 	MemLimit   uint64  `json:"mem_limit"`
+	// NetRx and NetTx: bytes through the container's interfaces since it
+	// started (a VM's guest traffic goes through them).
+	NetRx uint64 `json:"net_rx_bytes"`
+	NetTx uint64 `json:"net_tx_bytes"`
 }
 
 // Stats samples a running container's CPU and memory use (Docker takes two
@@ -292,11 +296,19 @@ func (c *Client) Stats(ctx context.Context, id string) (*Stats, error) {
 			Limit uint64            `json:"limit"`
 			Stats map[string]uint64 `json:"stats"`
 		} `json:"memory_stats"`
+		Networks map[string]struct {
+			Rx uint64 `json:"rx_bytes"`
+			Tx uint64 `json:"tx_bytes"`
+		} `json:"networks"`
 	}
 	if err := c.do(ctx, http.MethodGet, "/containers/"+id+"/stats?stream=false", nil, &raw); err != nil {
 		return nil, err
 	}
 	st := &Stats{MemBytes: raw.Mem.Usage, MemLimit: raw.Mem.Limit}
+	for _, n := range raw.Networks {
+		st.NetRx += n.Rx
+		st.NetTx += n.Tx
+	}
 	if cache, ok := raw.Mem.Stats["inactive_file"]; ok && cache < st.MemBytes {
 		st.MemBytes -= cache
 	}

@@ -57,7 +57,7 @@ func (m *Manager) CommitImage(ctx context.Context, id string, o CommitOptions) (
 	var parent *Image
 	if vm.ISO != "" {
 		parent = isoParent(vm)
-	} else if parent, err = m.image(ctx, vm.Image); err != nil {
+	} else if parent, err = m.vmImage(ctx, vm.Meta); err != nil {
 		return nil, fmt.Errorf("parent image: %w", err)
 	}
 	if o.Timeout <= 0 {

@@ -127,6 +127,11 @@ type Meta struct {
 	Tags      []string `json:"tags,omitempty"`
 	Autostart bool     `json:"autostart,omitempty"`
 	Protected bool     `json:"protected,omitempty"`
+	// Backup: the VM's backup schedule (backup.go).
+	Backup *BackupSchedule `json:"backup_schedule,omitempty"`
+	// BaseImage: the description of the VM's image when the image itself
+	// is gone (a VM restored from a backup: its disks do not need it).
+	BaseImage *Image `json:"base_image,omitempty"`
 	// RR is "record" or "replay" for deterministic record/replay VMs.
 	RR        string    `json:"rr,omitempty"`
 	ReplayOf  string    `json:"replay_of,omitempty"`
@@ -181,6 +186,11 @@ type Manager struct {
 	// store: the last Storage measurement.
 	storeMu sync.Mutex
 	store   *Storage
+	// tasks: long operations (tasks.go); metrics: usage history
+	// (metrics.go); backupSem: one backup or restore at a time.
+	tasks     taskBook
+	metrics   metricBook
+	backupSem chan struct{}
 }
 
 // New returns a Manager. Call Recover to reattach to VMs that survived a
@@ -200,7 +210,7 @@ func New(cfg Config) (*Manager, error) {
 	if err := ensureBaseLink(cfg.Root); err != nil {
 		cfg.Log.Warn("cannot link /base to the images dir; image_create_from_vm will not work", "err", err)
 	}
-	return &Manager{cfg: cfg, vms: map[string]*VM{}, creating: map[string]bool{}, reserved: map[string]reservation{}}, nil
+	return &Manager{cfg: cfg, vms: map[string]*VM{}, creating: map[string]bool{}, reserved: map[string]reservation{}, backupSem: make(chan struct{}, 1)}, nil
 }
 
 var idRe = regexp.MustCompile(`^[0-9a-f]{8}$`)
@@ -331,7 +341,8 @@ type CreateOptions struct {
 	kernelCmdline string      // full kernel command line (clones repeat their source's)
 	macOf         string      // the VM id NIC MACs and the stealth identity derive from (Reconfigure)
 	fork          *forkSpec   // set by Fork
-	clone         *cloneSpec  // set by Clone
+	clone         *cloneSpec  // set by Clone and Restore
+	baseImage     *Image      // Restore: the image's description, the image being gone
 	replay        *replaySpec // set by Replay
 }
 
@@ -704,9 +715,12 @@ func (m *Manager) containerSpec(ctx context.Context, id, dir string, img *Image,
 func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	var img *Image
 	var err error
-	if o.ISO != "" {
+	switch {
+	case o.ISO != "":
 		img, err = m.isoImage(&o)
-	} else {
+	case o.baseImage != nil && o.clone != nil:
+		img = o.baseImage
+	default:
 		img, err = m.image(ctx, o.Image)
 	}
 	if err != nil {
@@ -815,7 +829,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 			ID: id, Name: o.Name, Image: img.Name, OS: img.OS, ContainerID: cid, ContainerName: cname,
 			RAM: o.RAM, CPUs: o.CPUs, Network: o.Network, DiskGiB: o.DiskGiB, CreatedAt: time.Now().UTC(),
 			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg, VBS: o.VBS, Stealth: o.Stealth, CPU: o.CPU, SecureBoot: secureBoot, Agent: img.Agent, Profile: o.Profile, QemuBuild: o.QemuBuild, HotplugPorts: max(o.HotplugPorts, 0),
-			Disks: o.Disks, CDROM: o.CDROM,
+			Disks: o.Disks, CDROM: o.CDROM, BaseImage: o.baseImage,
 			RR: rrMode, ReplayOf: replayOf(o), Pinned: o.Pinned,
 			ISO: o.ISO, Install: installMeta(o), Deploy: o.Deploy,
 		},

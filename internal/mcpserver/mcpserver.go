@@ -72,6 +72,8 @@ Typical loop:
  image (Windows unattended), and a VM of it.
  vm_disk / vm_cdrom add disks and a CD drive, vm_options sets notes, tags, autostart and
  protection, vm_clone copies a stopped VM; image_manage and storage_status manage images and disk.
+ backup_create / backup_restore / backup_schedule back VMs up; long operations are tasks (task_info
+ wait=...); vm_metrics is a VM's (or the host's) usage history.
  session_timeline exports a VM's session (calls, events, crashes) for a human.
  device_add / device_del hot-plug devices (test devices, disks, NICs) to exercise probe/remove.
  kernel_bisect finds the commit that introduced a bug (build, boot, test per step).
@@ -160,6 +162,7 @@ func New(mgr *vmm.Manager, bld *build.Builder, bis *bisect.Bisector, al *audit.L
 	s.registerOps()
 	s.registerISOTools()
 	s.registerAdminTools()
+	s.registerBackupTools()
 	s.registerProfiles()
 	s.registerPageWalk()
 	s.registerGuide()

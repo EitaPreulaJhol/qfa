@@ -75,7 +75,9 @@ func (s *Server) registerAdminTools() {
 			case "rename":
 				err = s.mgr.RenameImage(in.Name, in.To)
 			case "copy":
-				err = s.mgr.CopyImage(ctx, in.Name, in.To)
+				_, err = s.mgr.RunTask(ctx, "image_copy", "", "Copy of image "+in.Name+" to "+in.To, func(ctx context.Context, _ *vmm.TaskRun) (any, error) {
+					return nil, s.mgr.CopyImage(ctx, in.Name, in.To)
+				})
 			case "update":
 				out.Image, err = s.mgr.UpdateImage(ctx, in.Name, vmm.ImageUpdate{Description: in.Description})
 			default:
@@ -128,10 +130,16 @@ func (s *Server) registerAdminTools() {
 			if err != nil {
 				return nil, vmm.Meta{}, err
 			}
-			vm, err := s.mgr.Clone(ctx, in.VMID, vmm.CloneOptions{Name: in.Name, TTL: ttl, Pinned: in.Pinned})
-			if err != nil {
-				return nil, vmm.Meta{}, err
-			}
-			return nil, vm.Meta, nil
+			var meta vmm.Meta
+			_, err = s.mgr.RunTask(ctx, "clone", in.VMID, "Clone of "+in.VMID, func(ctx context.Context, t *vmm.TaskRun) (any, error) {
+				vm, err := s.mgr.Clone(ctx, in.VMID, vmm.CloneOptions{Name: in.Name, TTL: ttl, Pinned: in.Pinned})
+				if err != nil {
+					return nil, err
+				}
+				meta = vm.Meta
+				t.Logf("VM %s created", vm.ID)
+				return map[string]string{"vm_id": vm.ID}, nil
+			})
+			return nil, meta, err
 		})
 }

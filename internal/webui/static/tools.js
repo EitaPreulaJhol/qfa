@@ -91,6 +91,7 @@ const GROUPS = [
   ['trace', 'Tracing and replay', /^(trace_|cov_|vm_replay$|repro_|session_timeline$|fault_inject$|net_capture$)/],
   ['dev', 'Devices and QMP', /^(device_|qmp_)/],
   ['guest', 'Guest', /^(guest_|serial_|screen_capture$|events_wait$)/],
+  ['backup', 'Backups and tasks', /^(backup_|task_|vm_metrics$)/],
   ['vm', 'VM lifecycle', /^(vm_|image_create_from_vm$)/],
   ['build', 'Builds and bisection', /^(build_|kernel_bisect$|bisect_)/],
   ['sys', 'System', /./],

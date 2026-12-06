@@ -290,6 +290,8 @@ type overviewOut struct {
 	System any            `json:"system,omitempty"`
 	VMs    []vmView       `json:"vms"`
 	Builds []build.Status `json:"builds"`
+	// Tasks: the unfinished tasks, then the latest finished ones.
+	Tasks []vmm.Task `json:"tasks"`
 }
 
 func (u *ui) overview(w http.ResponseWriter, r *http.Request) {
@@ -316,6 +318,7 @@ func (u *ui) overview(w http.ResponseWriter, r *http.Request) {
 		builds[i].LogTail = ""
 	}
 	out.Builds = builds[:min(len(builds), 15)]
+	out.Tasks = u.cfg.Manager.Tasks("", false, 12)
 	writeJSON(w, out)
 }
 

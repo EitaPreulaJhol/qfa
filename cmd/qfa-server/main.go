@@ -114,6 +114,8 @@ func main() {
 	log.Info("limits", "max_vms", lim.MaxVMs, "max_ram_mib", lim.MaxRAMMiB, "max_cpus", lim.MaxCPUs, "max_builds", maxBuilds,
 		"min_free_gib", lim.MinFreeGiB, "default_ttl", lim.DefaultTTL, "ttl_grace", lim.TTLGrace, "gc_age", gcAge, "gc_interval", gcEvery)
 	go mgr.Janitor(ctx, time.Minute)
+	go mgr.Collect(ctx)
+	go mgr.BackupScheduler(ctx)
 
 	al, err := audit.Open(filepath.Join(*root, "audit.jsonl"))
 	if err != nil {

@@ -7,6 +7,7 @@
 import { el, icon, fmtBytes, fmtDateTime, status, message, pageHead, grid, cell, emptyRow, showing, confirmDialog, promptDialog } from './kit.js';
 import { tabs, callTool } from './tools.js';
 import { row, check, text, num, select, box, fill } from './manage.js';
+import { backupsTab } from './ops.js';
 
 const running = (v) => ['running', 'restarting'].includes(v?.container_state);
 const label = (v) => (v ? `VM ${v.name || v.id}` : 'the VM');
@@ -169,9 +170,11 @@ export function storagePage(box0, { go }) {
   };
   uRefresh.addEventListener('click', loadUsage);
 
+  const bk = backupsTab(go);
   const tb = tabs('storage', [
     { id: 'images', label: 'Images', content: [iBar, ig.wrap, ig.foot], onShow: loadImages },
     { id: 'isos', label: 'ISOs', content: [sBar, sg.wrap, sg.foot], onShow: loadISOs },
+    { id: 'backups', label: 'Backups', content: bk.content, onShow: bk.load },
     { id: 'usage', label: 'Usage', pad: true, content: [el('div', { class: 'dl-toolbar' }, uRefresh), usage, kg.wrap, kg.foot, el('h2', { class: 'dl-subhead', text: 'VM disks' }), vg.wrap, vg.foot], onShow: loadUsage },
   ]);
   box0.append(head.root, tb.root);
