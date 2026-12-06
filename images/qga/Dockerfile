@@ -33,10 +33,15 @@ RUN cd /src && for p in /patches-qga/*.patch; do echo "== qfa: applying $p"; pat
 # bundle"; none of it in qemu-ga's protocol) is renamed in place, the same
 # way at every use.
 # The DLLs it loads (transitively) from the mingw sysroot, and glib's spawn
-# helpers (guest-exec runs programs through them).
+# helper (guest-exec runs programs through it). The console helper under
+# both names, as virtio-win's qemu-ga has it: the service has no console,
+# so glib picks gspawn-win64-helper.exe, and the GUI one does not make the
+# pipes the child's standard handles (sc.exe and PowerShell then write to
+# a console of their own, and guest-exec returns no output).
 RUN set -e; bin=/usr/x86_64-w64-mingw32/sys-root/mingw/bin; \
     todo="/out/phsvc.exe $bin/gspawn-win64-helper.exe $bin/gspawn-win64-helper-console.exe"; \
-    cp $bin/gspawn-win64-helper.exe $bin/gspawn-win64-helper-console.exe /out/; \
+    cp $bin/gspawn-win64-helper-console.exe /out/; \
+    cp $bin/gspawn-win64-helper-console.exe /out/gspawn-win64-helper.exe; \
     while [ -n "$todo" ]; do \
       set -- $todo; f=$1; shift; todo="$*"; \
       for d in $(x86_64-w64-mingw32-objdump -p "$f" | sed -n 's/^\s*DLL Name: //p'); do \
