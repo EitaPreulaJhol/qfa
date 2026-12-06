@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"math/rand/v2"
 	"os"
 	"regexp"
@@ -123,25 +124,54 @@ type chipset struct {
 	ehci                            [2]uint16 // EHCI #1 (00:1d), #2 (00:1a)
 	rmh                             [2]uint16 // Intel's rate matching hubs on them (8087:...)
 	uhci                            [6]uint16 // ICH10R: UHCI companions instead of hubs
+	// The board's memory map: the MMCONFIG area's base (PCIEXBAR, which
+	// OVMF build programs it: ovmfCode), where RAM below 4 GB ends (TOLUD),
+	// and the RAM the firmware takes from the OS (TSEG, the ME's UMA, the
+	// integrated graphics' stolen memory), in MiB.
+	mmcfg, tolud uint32
+	stolenMiB    int64
 }
+
+// ovmfCode is qfa's OVMF build (images/qemu/Dockerfile) with the
+// chipset's MMCONFIG base: client boards 0xF8000000 (64 MB, buses 0-63),
+// Xeon E5 ones 0x80000000, X58 and X79 0xE0000000 (QEMU's).
+func (cs *chipset) ovmfCode() string {
+	switch cs.mmcfg {
+	case 0xF8000000:
+		return "OVMF_CODE_4M.qfa-f8.fd"
+	case 0x80000000:
+		return "OVMF_CODE_4M.qfa-80.fd"
+	}
+	return "OVMF_CODE_4M.qfa.fd"
+}
+
+// The memory maps (TOLUD, MMCONFIG) of the boards: X58/X79 3 GB of RAM
+// below 4 GB and MMCONFIG at 0xE0000000; client boards (integrated
+// graphics) RAM up to 0xDF800000 and MMCONFIG at 0xF8000000; Xeon E5 2 GB
+// and MMCONFIG at 0x80000000, the PCI window above it.
+const (
+	memX58    = 0xC0000000
+	memClient = 0xDF800000
+	memXeon   = 0x80000000
+)
 
 var (
 	ich10r = &chipset{name: "X58 + ICH10R", lpc: 0x3a16, ahci: 0x3a22, smbus: 0x3a30, hda: 0x3a3e, rootPort: 0x3a40,
-		ehci: [2]uint16{0x3a3a, 0x3a3c}, uhci: [6]uint16{0x3a34, 0x3a35, 0x3a36, 0x3a37, 0x3a38, 0x3a39}}
+		ehci: [2]uint16{0x3a3a, 0x3a3c}, uhci: [6]uint16{0x3a34, 0x3a35, 0x3a36, 0x3a37, 0x3a38, 0x3a39}, mmcfg: 0xE0000000, tolud: memX58, stolenMiB: 40}
 	q67 = &chipset{name: "Q67", lpc: 0x1c4e, ahci: 0x1c02, smbus: 0x1c22, hda: 0x1c20, rootPort: 0x1c10,
-		mei: 0x1c3a, ehci: [2]uint16{0x1c26, 0x1c2d}, rmh: [2]uint16{0x0024, 0x0024}}
+		mei: 0x1c3a, ehci: [2]uint16{0x1c26, 0x1c2d}, rmh: [2]uint16{0x0024, 0x0024}, mmcfg: 0xF8000000, tolud: memClient, stolenMiB: 136}
 	x79 = &chipset{name: "X79", lpc: 0x1d41, ahci: 0x1d02, smbus: 0x1d22, hda: 0x1d20, rootPort: 0x1d10,
-		mei: 0x1d3a, ehci: [2]uint16{0x1d26, 0x1d2d}, rmh: [2]uint16{0x0024, 0x0024}}
+		mei: 0x1d3a, ehci: [2]uint16{0x1d26, 0x1d2d}, rmh: [2]uint16{0x0024, 0x0024}, mmcfg: 0xE0000000, tolud: memX58, stolenMiB: 72}
 	q77 = &chipset{name: "Q77", lpc: 0x1e47, ahci: 0x1e02, smbus: 0x1e22, hda: 0x1e20, rootPort: 0x1e10, xhci: 0x1e31,
-		mei: 0x1e3a, ehci: [2]uint16{0x1e26, 0x1e2d}, rmh: [2]uint16{0x0024, 0x0024}}
+		mei: 0x1e3a, ehci: [2]uint16{0x1e26, 0x1e2d}, rmh: [2]uint16{0x0024, 0x0024}, mmcfg: 0xF8000000, tolud: memClient, stolenMiB: 136}
 	q87 = &chipset{name: "Q87", lpc: 0x8c4e, ahci: 0x8c02, smbus: 0x8c22, hda: 0x8c20, rootPort: 0x8c10, xhci: 0x8c31,
-		mei: 0x8c3a, ehci: [2]uint16{0x8c26, 0x8c2d}, rmh: [2]uint16{0x8000, 0x8008}}
+		mei: 0x8c3a, ehci: [2]uint16{0x8c26, 0x8c2d}, rmh: [2]uint16{0x8000, 0x8008}, mmcfg: 0xF8000000, tolud: memClient, stolenMiB: 136}
 	z97 = &chipset{name: "Z97", lpc: 0x8cc4, ahci: 0x8c82, smbus: 0x8ca2, hda: 0x8ca0, rootPort: 0x8c90, xhci: 0x8cb1,
-		mei: 0x8cba, ehci: [2]uint16{0x8ca6, 0x8cad}, rmh: [2]uint16{0x8000, 0x8008}}
+		mei: 0x8cba, ehci: [2]uint16{0x8ca6, 0x8cad}, rmh: [2]uint16{0x8000, 0x8008}, mmcfg: 0xF8000000, tolud: memClient, stolenMiB: 136}
 	c612 = &chipset{name: "C612", lpc: 0x8d44, ahci: 0x8d02, smbus: 0x8d22, hda: 0x8d20, rootPort: 0x8d10, xhci: 0x8d31,
-		mei: 0x8d3a, ehci: [2]uint16{0x8d26, 0x8d2d}, rmh: [2]uint16{0x8002, 0x800a}}
+		mei: 0x8d3a, ehci: [2]uint16{0x8d26, 0x8d2d}, rmh: [2]uint16{0x8002, 0x800a}, mmcfg: 0x80000000, tolud: memXeon, stolenMiB: 72}
 	x99 = &chipset{name: "X99", lpc: 0x8d47, ahci: 0x8d02, smbus: 0x8d22, hda: 0x8d20, rootPort: 0x8d10, xhci: 0x8d31,
-		mei: 0x8d3a, ehci: [2]uint16{0x8d26, 0x8d2d}, rmh: [2]uint16{0x8002, 0x800a}}
+		mei: 0x8d3a, ehci: [2]uint16{0x8d26, 0x8d2d}, rmh: [2]uint16{0x8002, 0x800a}, mmcfg: 0x80000000, tolud: memXeon, stolenMiB: 72}
 )
 
 // keyboards: the OEM's USB keyboard (vendor, product, strings); a
@@ -611,7 +641,8 @@ type identity struct {
 	cores                              int
 	manufacturer, boardMfr, biosVendor string
 	serial, boardSerial, uuid          string
-	memMfr, memPart, memSerial         string
+	memVendor                          int // dimmParts' maker
+	memSerial                          string
 	memSpeed                           int
 	disk                               diskModel
 	diskSerial                         string
@@ -996,17 +1027,11 @@ func newIdentity(id string, p *CPUProfile, cores, minGB int) identity {
 		it.uuid = fmt.Sprintf("4C4C4544-00%X-%X10-80%X-%XC04F%X", t[0:1], t[1:2], t[2:3], t[3:4], t[4:7])
 	}
 	// memory
+	it.memSpeed = 1600
 	if mem == "DDR4" {
-		it.memMfr, it.memPart, it.memSpeed = "Samsung", "M393A2G40DB0-CPB", 2133
-		if r.IntN(2) == 0 {
-			it.memMfr, it.memPart = "SK Hynix", "HMA42GR7AFR4N-TF"
-		}
-	} else {
-		it.memMfr, it.memPart, it.memSpeed = "Samsung", "M378B1G73QH0-CK0", 1600
-		if r.IntN(2) == 0 {
-			it.memMfr, it.memPart = "Kingston", "99U5471-031.A00LF"
-		}
+		it.memSpeed = 2133
 	}
+	it.memVendor = 1 - r.IntN(2)
 	it.memSerial = pattern(r, "%%%%%%%%", 8)
 	// disk: a model of the era that holds the image
 	var fits []diskModel
@@ -1045,6 +1070,101 @@ func (it identity) ramDefault() string {
 	return "8G"
 }
 
+// dimmPart is a memory module: unbuffered DDR3 (desktops, X58), DDR4
+// registered ECC (Xeon E5 workstations).
+type dimmPart struct {
+	mfr, part string
+	mib       int64
+	ranks     int
+}
+
+// dimmParts: per memory type, per maker, the 8 GB and 4 GB modules.
+var dimmParts = map[string][2][2]dimmPart{
+	"DDR3": {
+		{{"Samsung", "M378B1G73QH0-CK0", 8192, 2}, {"Samsung", "M378B5173QH0-CK0", 4096, 1}},
+		{{"SK Hynix", "HMT41GU6BFR8C-PB", 8192, 2}, {"SK Hynix", "HMT451U6BFR8C-PB", 4096, 1}},
+	},
+	"DDR4": {
+		{{"Samsung", "M393A1G40DB0-CPB", 8192, 1}, {"Samsung", "M393A5143DB0-CPB", 4096, 1}},
+		{{"SK Hynix", "HMA41GR7AFR4N-TF", 8192, 1}, {"SK Hynix", "HMA451R7AFR8N-TF", 4096, 1}},
+	},
+}
+
+// memSlot is a memory slot: SMBIOS type 17's device and bank locators.
+type memSlot struct{ locator, bank string }
+
+// memSlots is the board's memory slots, as its firmware names them (Dell
+// and HP: DIMM1..n; AMI's reference: ChannelA-DIMM0 / BANK 0, Asus' X79
+// and X99 boards DIMM_A1 / NODE 1), in the order they are filled (one
+// module per channel first).
+func (it identity) memSlots() []memSlot {
+	s := it.sys
+	n := 4
+	switch s.chipset {
+	case ich10r:
+		n = 6
+	case x79, x99, c612:
+		n = 8
+	}
+	if s.product == "Precision Tower 7810" { // two sockets' slots
+		n = 16
+	}
+	var slots []memSlot
+	switch {
+	case s.oem == "dell" || s.oem == "hp":
+		for i := 1; i <= n; i++ {
+			slots = append(slots, memSlot{fmt.Sprintf("DIMM%d", i), "Not Specified"})
+		}
+	case s.oem == "asus" && n == 8:
+		for _, c := range "ABCD" {
+			for j := 1; j <= 2; j++ {
+				slots = append(slots, memSlot{fmt.Sprintf("DIMM_%c%d", c, j), "NODE 1"})
+			}
+		}
+	default:
+		ch := n / 2
+		for c := 0; c < ch; c++ {
+			for d := 0; d < 2; d++ {
+				slots = append(slots, memSlot{fmt.Sprintf("Channel%c-DIMM%d", 'A'+c, d), fmt.Sprintf("BANK %d", c*2+d)})
+			}
+		}
+	}
+	return slots
+}
+
+// memModules is the modules the board's slots hold for ramMiB of RAM (in
+// slot order, 0: empty): 8 GB modules, or 4 GB ones when the RAM is not a
+// multiple of 8 GB, filled one per channel first; nil when the RAM is not
+// a multiple of 4 GB or does not fit the slots.
+func (it identity) memModules(ramMiB int64) (sizes []int64, part dimmPart) {
+	slots := it.memSlots()
+	parts := dimmParts[it.cpu.memory]
+	if it.cpu.memory != "DDR4" {
+		parts = dimmParts["DDR3"]
+	}
+	part = parts[it.memVendor][0]
+	if ramMiB%part.mib != 0 {
+		part = parts[it.memVendor][1]
+	}
+	n := ramMiB / part.mib
+	if ramMiB%part.mib != 0 || n == 0 || n > int64(len(slots)) {
+		return nil, part
+	}
+	// channels: Dell and HP's DIMMn and Asus' DIMM_xn are two per channel
+	// (DIMM1 and DIMM2 on A, ...), AMI's ChannelX-DIMMn too.
+	sizes = make([]int64, len(slots))
+	order := make([]int, 0, len(slots))
+	for d := 0; d < 2; d++ {
+		for c := 0; c < len(slots)/2; c++ {
+			order = append(order, c*2+d)
+		}
+	}
+	for _, i := range order[:n] {
+		sizes[i] = part.mib
+	}
+	return sizes, part
+}
+
 // stealthAudio is the board's onboard sound: HD Audio at 00:1b.0 (where
 // Intel's PCHs have it) with a codec, playing into nothing.
 const stealthAudio = " -audiodev none,id=qfasnd -device ich9-intel-hda,id=qfahda,bus=pcie.0,addr=0x1b -device hda-duplex,bus=qfahda.0,audiodev=qfasnd"
@@ -1074,6 +1194,11 @@ func stealthEnv(env map[string]string, it identity) {
 		env["TPM"] = "Y"
 	}
 	env["MAC"] = it.mac
+	// The RAM the OS sees: the modules' less what the firmware keeps (the
+	// SMBIOS still lists the modules).
+	if mib, err := ParseRAM(env["RAM_SIZE"]); err == nil && mib >= 1024 {
+		env["RAM_SIZE"] = fmt.Sprintf("%dM", mib-it.sys.chipset.stolenMiB)
+	}
 	// Where Intel boards have them: graphics 00:02.0, xHCI 00:14.0, the
 	// disk on the chipset's AHCI (00:1f.2), port 0.
 	env["USB"] = "nec-usb-xhci,id=xhci,addr=0x14"
@@ -1098,7 +1223,7 @@ func stealthEnv(env map[string]string, it identity) {
 // nouveau for them, which do not drive QEMU's VGA).
 func stealthConfig(it identity, gpuIDs bool) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "[machine]\n  x-stealth = \"on\"\n  x-oem-id = %q\n  x-oem-table-id = %q\n", it.oemID, fmt.Sprintf("%-8s", it.sys.oemTable))
+	fmt.Fprintf(&b, "[machine]\n  max-ram-below-4g = \"%d\"\n  x-stealth = \"on\"\n  x-oem-id = %q\n  x-oem-table-id = %q\n", it.sys.chipset.tolud, it.oemID, fmt.Sprintf("%-8s", it.sys.oemTable))
 	b.WriteString(globalCfg("ide-hd", "model", it.disk.model))
 	b.WriteString(globalCfg("ide-hd", "serial", it.diskSerial))
 	b.WriteString(globalCfg("ide-hd", "ver", it.disk.firmware))
@@ -1190,7 +1315,7 @@ const (
 // sensors, fans, onboard devices), as files the arguments load from dir
 // (in the VM's container). ports: the hotplug root ports, which become
 // the board's PCIe slots; nic: whether the VM has a network adapter (net0).
-func stealthSMBIOS(it identity, dir string, ports int, nic bool) (args []string, blobs map[string][]byte) {
+func stealthSMBIOS(it identity, dir string, ports int, nic bool, ramMiB int64) (args []string, blobs map[string][]byte) {
 	s, p := it.sys, it.cpu
 	opt := func(kv ...string) string {
 		var parts []string
@@ -1238,9 +1363,31 @@ func stealthSMBIOS(it identity, dir string, ports int, nic bool) (args []string,
 			"asset", "To Be Filled By O.E.M.", "part", "To Be Filled By O.E.M.", "max-speed", fmt.Sprint(p.MHz+400), "current-speed", fmt.Sprint(p.MHz),
 			"processor-family", fmt.Sprint(p.family), "x-l1-cache-handle", fmt.Sprint(hL1), "x-l2-cache-handle", fmt.Sprint(hL2), "x-l3-cache-handle", fmt.Sprint(hL3),
 			"x-external-clock", fmt.Sprint(extClock), "x-voltage", fmt.Sprint(voltage), "x-upgrade", fmt.Sprint(p.socket), "x-characteristics", fmt.Sprint(chars)),
-		"-smbios", opt("type", "17", "loc_pfx", "DIMM", "bank", "BANK", "manufacturer", it.memMfr, "serial", it.memSerial, "part", it.memPart, "speed", fmt.Sprint(it.memSpeed),
-			"x-memory-type", fmt.Sprint(memType), "x-type-detail", fmt.Sprint(detail), "x-width", fmt.Sprint(width), "x-voltage", fmt.Sprint(volt), "x-rank", "2"),
 	}
+	// Memory: the board's slots with modules of the RAM's size (patch
+	// 0003's x-slots), else (RAM of no module sizes) QEMU's one DIMM.
+	sizes, part := it.memModules(ramMiB)
+	var slots []string
+	for i, sl := range it.memSlots() {
+		if sizes == nil {
+			break
+		}
+		serial := ""
+		if sizes[i] != 0 {
+			serial = fmt.Sprintf("%08X", crc32.ChecksumIEEE([]byte(fmt.Sprintf("%s/%d", it.memSerial, i))))
+		}
+		slots = append(slots, fmt.Sprintf("%s|%s|%d|%s", sl.locator, sl.bank, sizes[i], serial))
+	}
+	maxMiB := int64(len(it.memSlots())) * 8192
+	if p.memory == "DDR4" {
+		maxMiB *= 4
+	}
+	t17 := []string{"type", "17", "loc_pfx", "DIMM", "bank", "BANK", "manufacturer", part.mfr, "serial", it.memSerial, "part", part.part, "speed", fmt.Sprint(it.memSpeed),
+		"x-memory-type", fmt.Sprint(memType), "x-type-detail", fmt.Sprint(detail), "x-width", fmt.Sprint(width), "x-voltage", fmt.Sprint(volt), "x-rank", fmt.Sprint(part.ranks)}
+	if slots != nil {
+		t17 = append(t17, "x-slots", strings.Join(slots, ","), "x-max-mb", fmt.Sprint(maxMiB))
+	}
+	args = append(args, "-smbios", opt(t17...))
 	// OEM strings.
 	switch s.oem {
 	case "dell":

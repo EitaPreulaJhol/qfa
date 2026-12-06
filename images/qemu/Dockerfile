@@ -26,7 +26,10 @@ RUN SRC=/usr/share/qfa/qemu.tar.xz PATCHES=/usr/share/qfa/patches OUT=/out OBJ=/
 # OVMF for stealth VMs: edk2 of the version Debian's ovmf-generic (in
 # qemux/qemu) is, so its VARS templates fit, with patches/ovmf/*.patch.
 # Secure Boot support (without SMM, as qemux's plain OVMF): a real machine
-# has the SecureBoot variable, off ("0") without keys.
+# has the SecureBoot variable, off ("0") without keys. Three builds, one
+# per MMCONFIG (PCIEXBAR) layout of the boards stealth VMs are: qfa.fd
+# 0xE0000000 (X58, as QEMU's), qfa-f8.fd 0xF8000000/64 MB (client boards),
+# qfa-80.fd 0x80000000 (Xeon E5, PCI window above it).
 FROM debian:trixie-slim AS ovmf
 ARG EDK2_TAG=edk2-stable202605
 RUN apt-get update \
@@ -41,9 +44,14 @@ RUN apt-get update \
 COPY --from=patches ovmf/ /patches-ovmf/
 RUN cd /edk2 && for p in /patches-ovmf/*.patch; do echo "== qfa: applying $p"; git apply "$p"; done \
  && make -s -C BaseTools -j"$(nproc)" >/dev/null \
- && bash -c '. ./edksetup.sh >/dev/null && build -s -a X64 -t GCC -b RELEASE -n "$(nproc)" -p OvmfPkg/OvmfPkgX64.dsc -D FD_SIZE_4MB -D TPM2_ENABLE=TRUE -D SECURE_BOOT_ENABLE=TRUE' \
+ && ovmf() { bash -c 'd=("$@"); set --; . ./edksetup.sh >/dev/null && build -s -a X64 -t GCC -b RELEASE -n "$(nproc)" -p OvmfPkg/OvmfPkgX64.dsc -D FD_SIZE_4MB -D TPM2_ENABLE=TRUE -D SECURE_BOOT_ENABLE=TRUE "${d[@]}"' ovmf "$@"; } \
+ && ovmf \
  && cp Build/OvmfX64/RELEASE_GCC/FV/OVMF_CODE.fd /OVMF_CODE_4M.qfa.fd \
  && cp Build/OvmfX64/RELEASE_GCC/FV/OVMF_VARS.fd /OVMF_VARS_4M.qfa.fd \
+ && ovmf -D QFA_PCIEXBAR=0xF8000000 -D QFA_PCIEXBAR_SIZE=0x4000000 \
+ && cp Build/OvmfX64/RELEASE_GCC/FV/OVMF_CODE.fd /OVMF_CODE_4M.qfa-f8.fd \
+ && ovmf -D QFA_PCIEXBAR=0x80000000 -D QFA_PCIEXBAR_SIZE=0x10000000 \
+ && cp Build/OvmfX64/RELEASE_GCC/FV/OVMF_CODE.fd /OVMF_CODE_4M.qfa-80.fd \
  && ls -l /OVMF_*
 
 # Its Secure Boot variable stores, one per OEM (images/qemu/sbvars.sh).
@@ -55,7 +63,7 @@ COPY sbvars.sh /usr/local/bin/qfa-sbvars
 RUN mkdir /sbvars && bash /usr/local/bin/qfa-sbvars /OVMF_VARS_4M.qfa.fd /sbvars
 
 FROM qemux/qemu:latest
-COPY --from=ovmf /OVMF_CODE_4M.qfa.fd /usr/share/OVMF/
+COPY --from=ovmf /OVMF_CODE_4M.qfa.fd /OVMF_CODE_4M.qfa-f8.fd /OVMF_CODE_4M.qfa-80.fd /usr/share/OVMF/
 COPY --from=sbvars /sbvars/ /usr/share/OVMF/
 COPY --from=compile /out/qemu-system-x86_64 /usr/bin/qemu-system-x86_64
 COPY --from=compile /out/version /out/patches /usr/share/qfa-qemu/

@@ -48,6 +48,9 @@ qfa: properties to hide what only virtual machines have (vm_create stealth=true)
   integrity word); x-smart and x-smart-offline: its SMART data, power-on
   hours advancing with the virtual clock. ich9-ahci x-speed: an Intel
   PCH's AHCI 1.3 and link speed.
+  On stealth machines max-ram-below-4g is where RAM below 4G ends (also
+  above QEMU's split); SMBIOS type 17 x-slots/x-max-mb: the board's
+  memory slots, modules and capacity, the installed total in type 19.
 - fw_cfg_io x-lock: selecting key 0x7f4c (qfa's OVMF does at
   ExitBootServices) turns fw_cfg's ports off until reset (reads all ones,
   writes ignored), kept across snapshots.
@@ -535,6 +538,25 @@ diff -ruN a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
  
      if (pcms->wdat_enabled == true) {
          g_assert(pm.tco_io_base);
+diff -ruN a/hw/i386/pc_q35.c b/hw/i386/pc_q35.c
+--- a/hw/i386/pc_q35.c	2026-12-06 06:32:08.189756397 -0300
++++ b/hw/i386/pc_q35.c	2026-12-06 06:32:08.200707660 -0300
+@@ -171,7 +171,14 @@
+     if (!pcms->max_ram_below_4g) {
+         pcms->max_ram_below_4g = 4 * GiB;
+     }
+-    if (lowmem > pcms->max_ram_below_4g) {
++    /*
++     * x-stealth: max-ram-below-4g is where RAM below 4G ends, as a real
++     * board's firmware puts it (above QEMU's 2G or 2.75G as well), below
++     * the MMCONFIG area and 32-bit PCI window the firmware places.
++     */
++    if (x86ms->stealth && pcms->max_ram_below_4g < 4 * GiB) {
++        lowmem = pcms->max_ram_below_4g;
++    } else if (lowmem > pcms->max_ram_below_4g) {
+         lowmem = pcms->max_ram_below_4g;
+         if (machine->ram_size - lowmem > lowmem &&
+             lowmem & (1 * GiB - 1)) {
 diff -ruN a/hw/i386/x86.c b/hw/i386/x86.c
 --- a/hw/i386/x86.c	2026-12-05 13:31:50.569599818 -0300
 +++ b/hw/i386/x86.c	2026-12-05 13:39:05.177923417 -0300
@@ -1544,7 +1566,7 @@ diff -ruN a/hw/pci-host/q35.c b/hw/pci-host/q35.c
  static void mch_class_init(ObjectClass *klass, const void *data)
 diff -ruN a/hw/smbios/smbios.c b/hw/smbios/smbios.c
 --- a/hw/smbios/smbios.c	2026-12-05 20:03:17.939502655 -0300
-+++ b/hw/smbios/smbios.c	2026-12-05 20:04:46.503455306 -0300
++++ b/hw/smbios/smbios.c	2026-12-06 06:52:38.921924062 -0300
 @@ -77,7 +77,12 @@
      uint64_t max_speed;
      uint64_t current_speed;
@@ -1558,7 +1580,7 @@ diff -ruN a/hw/smbios/smbios.c b/hw/smbios/smbios.c
      .max_speed = DEFAULT_CPU_SPEED,
      .current_speed = DEFAULT_CPU_SPEED,
      .processor_id = 0,
-@@ -109,7 +114,12 @@
+@@ -109,7 +114,21 @@
  static struct {
      const char *loc_pfx, *bank, *manufacturer, *serial, *asset, *part;
      uint16_t speed;
@@ -1566,13 +1588,22 @@ diff -ruN a/hw/smbios/smbios.c b/hw/smbios/smbios.c
 +    /* x-*: what a real module reports (QEMU: "RAM", widths unknown) */
 +    uint8_t memory_type, rank;
 +    uint16_t type_detail, width, voltage;
++    /*
++     * x-slots: the board's memory slots, "locator|bank|MiB|serial"
++     * separated by commas (0 MiB: empty), with the installed total in
++     * type 19 as one
++     * range, instead of DIMMs of the RAM's size; x-max-mb: the board's
++     * maximum capacity (type 16).
++     */
++    const char *slots;
++    uint64_t max_mb;
 +} type17 = {
 +    .memory_type = 0x07, .type_detail = 0x02, .width = 0xFFFF,
 +};
  
  static QEnumLookup type41_kind_lookup = {
      .array = (const char *const[]) {
-@@ -331,6 +341,34 @@
+@@ -331,6 +350,34 @@
          .name = "processor-id",
          .type = QEMU_OPT_NUMBER,
          .help = "processor id",
@@ -1607,7 +1638,7 @@ diff -ruN a/hw/smbios/smbios.c b/hw/smbios/smbios.c
      },
      { /* end of list */ }
  };
-@@ -469,6 +507,26 @@
+@@ -469,6 +516,34 @@
          .name = "speed",
          .type = QEMU_OPT_NUMBER,
          .help = "maximum capable speed",
@@ -1631,10 +1662,18 @@ diff -ruN a/hw/smbios/smbios.c b/hw/smbios/smbios.c
 +        .name = "x-rank",
 +        .type = QEMU_OPT_NUMBER,
 +        .help = "ranks",
++    },{
++        .name = "x-slots",
++        .type = QEMU_OPT_STRING,
++        .help = "memory slots: locator|bank|MiB|serial,... (0 MiB: empty)",
++    },{
++        .name = "x-max-mb",
++        .type = QEMU_OPT_NUMBER,
++        .help = "maximum capacity in MiB",
      },
      { /* end of list */ }
  };
-@@ -553,6 +611,7 @@
+@@ -553,6 +628,7 @@
  #define T2_BASE 0x200
  #define T3_BASE 0x300
  #define T4_BASE 0x400
@@ -1642,7 +1681,7 @@ diff -ruN a/hw/smbios/smbios.c b/hw/smbios/smbios.c
  #define T9_BASE 0x900
  #define T11_BASE 0xe00
  
-@@ -703,15 +762,15 @@
+@@ -703,15 +779,15 @@
          t->processor_id[1] = cpu_to_le32(type4.processor_id >> 32);
      }
      SMBIOS_TABLE_SET_STR(4, processor_version_str, type4.version);
@@ -1664,7 +1703,7 @@ diff -ruN a/hw/smbios/smbios.c b/hw/smbios/smbios.c
      SMBIOS_TABLE_SET_STR(4, serial_number_str, type4.serial);
      SMBIOS_TABLE_SET_STR(4, asset_tag_number_str, type4.asset);
      SMBIOS_TABLE_SET_STR(4, part_number_str, type4.part);
-@@ -724,7 +783,7 @@
+@@ -724,7 +800,7 @@
  
      t->thread_count = (threads_per_socket > 255) ? 0xFF : threads_per_socket;
  
@@ -1673,7 +1712,7 @@ diff -ruN a/hw/smbios/smbios.c b/hw/smbios/smbios.c
      t->processor_family2 = cpu_to_le16(type4.processor_family);
  
      if (tbl_len == SMBIOS_TYPE_4_LEN_V30) {
-@@ -748,7 +807,7 @@
+@@ -748,7 +824,7 @@
      struct type8_instance *t8;
  
      QTAILQ_FOREACH(t8, &type8, next) {
@@ -1682,7 +1721,30 @@ diff -ruN a/hw/smbios/smbios.c b/hw/smbios/smbios.c
  
          SMBIOS_TABLE_SET_STR(8, internal_reference_str, t8->internal_reference);
          SMBIOS_TABLE_SET_STR(8, external_reference_str, t8->external_reference);
-@@ -881,8 +940,8 @@
+@@ -856,12 +932,15 @@
+     t->use = 0x03; /* System memory */
+     t->error_correction = 0x06; /* Multi-bit ECC (for Microsoft, per SeaBIOS) */
+     size_kb = QEMU_ALIGN_UP(current_machine->ram_size, KiB) / KiB;
++    if (type17.max_mb) {
++        size_kb = type17.max_mb * KiB;
++    }
+     if (size_kb < MAX_T16_STD_SZ) {
+         t->maximum_capacity = cpu_to_le32(size_kb);
+         t->extended_maximum_capacity = cpu_to_le64(0);
+     } else {
+         t->maximum_capacity = cpu_to_le32(MAX_T16_STD_SZ);
+-        t->extended_maximum_capacity = cpu_to_le64(current_machine->ram_size);
++        t->extended_maximum_capacity = cpu_to_le64(size_kb * KiB);
+     }
+     t->memory_error_information_handle = cpu_to_le16(0xFFFE); /* Not provided */
+     t->number_of_memory_devices = cpu_to_le16(dimm_cnt);
+@@ -876,13 +955,14 @@
+ {
+     char loc_str[128];
+     uint64_t size_mb;
++    g_auto(GStrv) slot = NULL;
+ 
+     SMBIOS_BUILD_TABLE_PRE(17, T17_BASE + instance, true); /* required */
  
      t->physical_memory_array_handle = cpu_to_le16(0x1000); /* Type 16 above */
      t->memory_error_information_handle = cpu_to_le16(0xFFFE); /* Not provided */
@@ -1693,17 +1755,52 @@ diff -ruN a/hw/smbios/smbios.c b/hw/smbios/smbios.c
      size_mb = QEMU_ALIGN_UP(size, MiB) / MiB;
      if (size_mb < MAX_T17_STD_SZ) {
          t->size = cpu_to_le16(size_mb);
-@@ -897,18 +956,18 @@
-     snprintf(loc_str, sizeof(loc_str), "%s %d", type17.loc_pfx, instance);
-     SMBIOS_TABLE_SET_STR(17, device_locator_str, loc_str);
-     SMBIOS_TABLE_SET_STR(17, bank_locator_str, type17.bank);
+@@ -894,25 +974,56 @@
+     }
+     t->form_factor = 0x09; /* DIMM */
+     t->device_set = 0; /* Not in a set */
+-    snprintf(loc_str, sizeof(loc_str), "%s %d", type17.loc_pfx, instance);
+-    SMBIOS_TABLE_SET_STR(17, device_locator_str, loc_str);
+-    SMBIOS_TABLE_SET_STR(17, bank_locator_str, type17.bank);
 -    t->memory_type = 0x07; /* RAM */
 -    t->type_detail = cpu_to_le16(0x02); /* Other */
++    if (type17.slots) {
++        g_auto(GStrv) slots = g_strsplit(type17.slots, ",", -1);
++
++        slot = g_strsplit(slots[instance], "|", 4);
++        SMBIOS_TABLE_SET_STR(17, device_locator_str, slot[0]);
++        SMBIOS_TABLE_SET_STR(17, bank_locator_str, slot[1]);
++        if (size == 0) {
++            /* an empty slot, as AMI reports it */
++            t->memory_type = 0x02; /* Unknown */
++            t->type_detail = cpu_to_le16(0);
++            t->total_width = t->data_width = cpu_to_le16(0xFFFF);
++            t->speed = t->configured_clock_speed = cpu_to_le16(0);
++            t->attributes = 0;
++            t->minimum_voltage = t->maximum_voltage = cpu_to_le16(0);
++            t->configured_voltage = cpu_to_le16(0);
++            SMBIOS_TABLE_SET_STR(17, manufacturer_str, NULL);
++            SMBIOS_TABLE_SET_STR(17, serial_number_str, NULL);
++            SMBIOS_TABLE_SET_STR(17, asset_tag_number_str, NULL);
++            SMBIOS_TABLE_SET_STR(17, part_number_str, NULL);
++            SMBIOS_BUILD_TABLE_POST;
++            return;
++        }
++    } else {
++        snprintf(loc_str, sizeof(loc_str), "%s %d", type17.loc_pfx, instance);
++        SMBIOS_TABLE_SET_STR(17, device_locator_str, loc_str);
++        SMBIOS_TABLE_SET_STR(17, bank_locator_str, type17.bank);
++    }
 +    t->memory_type = type17.memory_type;
 +    t->type_detail = cpu_to_le16(type17.type_detail);
      t->speed = cpu_to_le16(type17.speed);
      SMBIOS_TABLE_SET_STR(17, manufacturer_str, type17.manufacturer);
-     SMBIOS_TABLE_SET_STR(17, serial_number_str, type17.serial);
+-    SMBIOS_TABLE_SET_STR(17, serial_number_str, type17.serial);
++    if (slot && slot[0] && slot[1] && slot[2] && slot[3]) {
++        SMBIOS_TABLE_SET_STR(17, serial_number_str, slot[3]);
++    } else {
++        SMBIOS_TABLE_SET_STR(17, serial_number_str, type17.serial);
++    }
      SMBIOS_TABLE_SET_STR(17, asset_tag_number_str, type17.asset);
      SMBIOS_TABLE_SET_STR(17, part_number_str, type17.part);
 -    t->attributes = 0; /* Unknown */
@@ -1718,7 +1815,69 @@ diff -ruN a/hw/smbios/smbios.c b/hw/smbios/smbios.c
  
      SMBIOS_BUILD_TABLE_POST;
  }
-@@ -1485,6 +1544,19 @@
+ 
++/* x-slots: the populated modules form one partition */
++static uint8_t smbios_type19_partition_width = 1;
++
+ static void smbios_build_type_19_table(unsigned instance, unsigned offset,
+                                        uint64_t start, uint64_t size)
+ {
+@@ -936,7 +1047,7 @@
+         t->extended_ending_address = cpu_to_le64(end);
+     }
+     t->memory_array_handle = cpu_to_le16(0x1000); /* Type 16 above */
+-    t->partition_width = 1; /* One device per row */
++    t->partition_width = smbios_type19_partition_width;
+ 
+     SMBIOS_BUILD_TABLE_POST;
+ }
+@@ -1150,15 +1261,38 @@
+     offset = (dimm_cnt > (T19_BASE - T17_BASE)) ? \
+              dimm_cnt - (T19_BASE - T17_BASE) : 0;
+ 
+-    smbios_build_type_16_table(dimm_cnt);
++    if (type17.slots) {
++        g_auto(GStrv) slots = g_strsplit(type17.slots, ",", -1);
++        uint64_t total = 0;
++        unsigned populated = 0;
++
++        dimm_cnt = g_strv_length(slots);
++        smbios_build_type_16_table(dimm_cnt);
++        for (i = 0; i < dimm_cnt; i++) {
++            g_auto(GStrv) slot = g_strsplit(slots[i], "|", 4);
++            uint64_t mib = slot[0] && slot[1] && slot[2] ?
++                           g_ascii_strtoull(slot[2], NULL, 10) : 0;
++
++            smbios_build_type_17_table(i, mib * MiB);
++            total += mib * MiB;
++            populated += mib != 0;
++        }
++        if (total) {
++            smbios_type19_partition_width = populated;
++            smbios_build_type_19_table(0, 0, 0, total);
++            smbios_type19_partition_width = 1;
++        }
++    } else {
++        smbios_build_type_16_table(dimm_cnt);
+ 
+-    for (i = 0; i < dimm_cnt; i++) {
+-        smbios_build_type_17_table(i, GET_DIMM_SZ);
+-    }
++        for (i = 0; i < dimm_cnt; i++) {
++            smbios_build_type_17_table(i, GET_DIMM_SZ);
++        }
+ 
+-    for (i = 0; i < mem_array_size; i++) {
+-        smbios_build_type_19_table(i, offset, mem_array[i].address,
+-                                   mem_array[i].length);
++        for (i = 0; i < mem_array_size; i++) {
++            smbios_build_type_19_table(i, offset, mem_array[i].address,
++                                       mem_array[i].length);
++        }
+     }
+ 
+     /*
+@@ -1485,6 +1619,19 @@
                                                    DEFAULT_CPU_SPEED);
              type4.current_speed = qemu_opt_get_number(opts, "current-speed",
                                                        DEFAULT_CPU_SPEED);
@@ -1738,7 +1897,7 @@ diff -ruN a/hw/smbios/smbios.c b/hw/smbios/smbios.c
              if (type4.max_speed > UINT16_MAX ||
                  type4.current_speed > UINT16_MAX) {
                  error_setg(errp, "SMBIOS CPU speed is too large (> %d)",
-@@ -1544,6 +1616,13 @@
+@@ -1544,6 +1691,15 @@
              save_opt(&type17.asset, opts, "asset");
              save_opt(&type17.part, opts, "part");
              type17.speed = qemu_opt_get_number(opts, "speed", 0);
@@ -1749,6 +1908,8 @@ diff -ruN a/hw/smbios/smbios.c b/hw/smbios/smbios.c
 +            type17.width = qemu_opt_get_number(opts, "x-width", 0xFFFF);
 +            type17.voltage = qemu_opt_get_number(opts, "x-voltage", 0);
 +            type17.rank = qemu_opt_get_number(opts, "x-rank", 0);
++            save_opt(&type17.slots, opts, "x-slots");
++            type17.max_mb = qemu_opt_get_number(opts, "x-max-mb", 0);
              return;
          case 41: {
              struct type41_instance *t41_i;

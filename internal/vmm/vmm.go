@@ -601,7 +601,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		// its variable store has the OEM's Secure Boot keys.
 		switch env["BOOT_MODE"] {
 		case "", "uefi", "windows", "windows_plain":
-			env["QFA_OVMF_CODE"] = "OVMF_CODE_4M.qfa.fd"
+			env["QFA_OVMF_CODE"] = ident.sys.chipset.ovmfCode()
 			secureBoot = img.OS == "windows"
 			if o.SecureBoot != nil {
 				secureBoot = *o.SecureBoot
@@ -635,7 +635,8 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		env["ARGUMENTS"] += " -readconfig " + runInGuest + "/machine.cfg"
 	}
 	if o.Stealth {
-		args, blobs := stealthSMBIOS(ident, runInGuest, min(max(o.HotplugPorts, 0), 6), o.Network != "none")
+		ramMiB, _ := ParseRAM(o.RAM)
+		args, blobs := stealthSMBIOS(ident, runInGuest, min(max(o.HotplugPorts, 0), 6), o.Network != "none", ramMiB)
 		blobs["qemu.args"] = []byte(strings.Join(args, "\n") + "\n")
 		for name, b := range blobs {
 			if err := os.WriteFile(filepath.Join(dir, "run", name), b, 0o644); err != nil {

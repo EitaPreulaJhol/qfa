@@ -39,7 +39,7 @@ func TestStealthIdentity(t *testing.T) {
 			if strings.HasPrefix(it.mac, "52:54:00") || it.disk.gb < 70 || it.diskGiB() < 65 {
 				t.Errorf("%s: mac %s disk %+v", id, it.mac, it.disk)
 			}
-			args, blobs := stealthSMBIOS(it, "/run/qfa", 4, true)
+			args, blobs := stealthSMBIOS(it, "/run/qfa", 4, true, 16384)
 			cfg := stealthConfig(it, true) + strings.Join(args, "\n") + cpuConfig(p)
 			for name, b := range blobs {
 				if !strings.Contains(cfg, "file=/run/qfa/"+name) || int(b[1]) < 4 || b[len(b)-1] != 0 || b[len(b)-2] != 0 {
@@ -226,5 +226,46 @@ func TestSMARTData(t *testing.T) {
 				t.Errorf("%s: no power-on hours", d.model)
 			}
 		}
+	}
+}
+
+func TestMemoryLayout(t *testing.T) {
+	for i := range cpuProfiles {
+		p := &cpuProfiles[i]
+		for _, sys := range p.systems {
+			cs := sys.chipset
+			if cs.tolud == 0 || cs.tolud > cs.mmcfg || cs.stolenMiB <= 0 {
+				t.Errorf("%s: bad memory map %+v", cs.name, cs)
+			}
+			it := identity{cpu: p, sys: sys, memSerial: "12345678"}
+			slots := it.memSlots()
+			if len(slots)%2 != 0 || len(slots) < 4 {
+				t.Errorf("%s %s: %d slots", sys.oem, sys.board, len(slots))
+			}
+			for _, ram := range []int64{4096, 8192, 16384, 32768} {
+				sizes, part := it.memModules(ram)
+				if sizes == nil {
+					t.Errorf("%s %s: no modules for %d MiB", sys.oem, sys.board, ram)
+					continue
+				}
+				var sum int64
+				for _, s := range sizes {
+					sum += s
+				}
+				if sum != ram || part.part == "" {
+					t.Errorf("%s %s: %v (%s) for %d MiB", sys.oem, sys.board, sizes, part.part, ram)
+				}
+			}
+			if s, _ := it.memModules(6000); s != nil {
+				t.Errorf("%s: modules for 6000 MiB", sys.board)
+			}
+			args, _ := stealthSMBIOS(it, "/run/qfa", 2, true, 8192)
+			if !strings.Contains(strings.Join(args, " "), "x-slots=") {
+				t.Errorf("%s: no x-slots", sys.board)
+			}
+		}
+	}
+	if ich10r.ovmfCode() != "OVMF_CODE_4M.qfa.fd" || q87.ovmfCode() != "OVMF_CODE_4M.qfa-f8.fd" || c612.ovmfCode() != "OVMF_CODE_4M.qfa-80.fd" {
+		t.Error("OVMF builds")
 	}
 }

@@ -16,6 +16,10 @@ OVMF for qfa's stealth VMs (edk2-stable202605, OvmfPkgX64):
   0003's fw_cfg_io x-lock=on takes to turn fw_cfg off until reset.
 - The TPM's SHA1 and SHA256 PCR banks only (PcdTpm2HashMask), as a 2014
   TPM 2.0 chip has, not all four of swtpm's.
+- The MMCONFIG area's base and size from -D QFA_PCIEXBAR/QFA_PCIEXBAR_SIZE
+  (PcdPciExpressBaseAddress/Size; 64 MB programmed as such), and the
+  32-bit PCI window above it when it is at the bottom of the hole below
+  4 GB (Xeon E5 boards).
 
 diff --git a/OvmfPkg/Include/Dsc/OvmfPkg.dsc.inc b/OvmfPkg/Include/Dsc/OvmfPkg.dsc.inc
 index 585545e..9d8015f 100644
@@ -214,6 +218,72 @@ index b696f1b..50278cb 100644
    }
  
    PlatformRegisterFvBootOption (
+diff --git a/OvmfPkg/Library/PlatformInitLib/Platform.c b/OvmfPkg/Library/PlatformInitLib/Platform.c
+index db01c45..40f2643 100644
+--- a/OvmfPkg/Library/PlatformInitLib/Platform.c
++++ b/OvmfPkg/Library/PlatformInitLib/Platform.c
+@@ -180,8 +180,17 @@ PlatformMemMapInitialization (
+     //
+     PciExBarBase = PcdGet64 (PcdPciExpressBaseAddress);
+     ASSERT (PlatformInfoHob->LowMemory <= PciExBarBase);
+-    ASSERT (PciExBarBase <= MAX_UINT32 - SIZE_256MB);
+-    PciSize = (UINT32)(PciExBarBase - PciBase);
++    ASSERT (PciExBarBase <= MAX_UINT32 - PcdGet64 (PcdPciExpressBaseSize) + 1);
++    if (PciExBarBase > PciBase) {
++      PciSize = (UINT32)(PciExBarBase - PciBase);
++    } else {
++      //
++      // qfa: MMCONFIG at the bottom of the hole below 4 GB (Xeon E5
++      // boards: 0x80000000), the 32-bit PCI window above it.
++      //
++      PciBase = (UINT32)(PciExBarBase + PcdGet64 (PcdPciExpressBaseSize));
++      PciSize = 0xFC000000 - PciBase;
++    }
+   } else {
+     ASSERT (PlatformInfoHob->LowMemory <= PlatformInfoHob->Uc32Base);
+     PciSize = 0xFC000000 - PciBase;
+@@ -217,10 +226,10 @@ PlatformMemMapInitialization (
+     // is most definitely not RAM; so, as an exception, cover it with
+     // uncacheable reserved memory right here.
+     //
+-    PlatformAddReservedMemoryBaseSizeHob (PciExBarBase, SIZE_256MB, FALSE);
++    PlatformAddReservedMemoryBaseSizeHob (PciExBarBase, PcdGet64 (PcdPciExpressBaseSize), FALSE);
+     BuildMemoryAllocationHob (
+       PciExBarBase,
+-      SIZE_256MB,
++      PcdGet64 (PcdPciExpressBaseSize),
+       EfiReservedMemoryType
+       );
+   }
+@@ -309,9 +318,15 @@ PciExBarInitialization (
+   // MMCONFIG area size and enabling decoding at once.
+   //
+   PciWrite32 (DRAMC_REGISTER_Q35 (MCH_PCIEXBAR_HIGH), PciExBarBase.Uint32[1]);
++  //
++  // qfa: the MMCONFIG area's length (bits 2:1): 256 MB, 128 MB (BIT1) or
++  // 64 MB (BIT2, buses 0-63, as client boards have it).
++  //
+   PciWrite32 (
+     DRAMC_REGISTER_Q35 (MCH_PCIEXBAR_LOW),
+-    PciExBarBase.Uint32[0] | MCH_PCIEXBAR_BUS_FF | MCH_PCIEXBAR_EN
++    PciExBarBase.Uint32[0] | MCH_PCIEXBAR_EN |
++    (PcdGet64 (PcdPciExpressBaseSize) == SIZE_64MB ? BIT2 :
++     PcdGet64 (PcdPciExpressBaseSize) == SIZE_128MB ? BIT1 : MCH_PCIEXBAR_BUS_FF)
+     );
+ }
+ 
+diff --git a/OvmfPkg/Library/PlatformInitLib/PlatformInitLib.inf b/OvmfPkg/Library/PlatformInitLib/PlatformInitLib.inf
+index 9df218c..9dd5e04 100644
+--- a/OvmfPkg/Library/PlatformInitLib/PlatformInitLib.inf
++++ b/OvmfPkg/Library/PlatformInitLib/PlatformInitLib.inf
+@@ -65,6 +65,7 @@
+ 
+ [Pcd]
+   gEfiMdePkgTokenSpaceGuid.PcdPciExpressBaseAddress
++  gEfiMdePkgTokenSpaceGuid.PcdPciExpressBaseSize
+   gEfiMdeModulePkgTokenSpaceGuid.PcdUse1GPageTable
+   gEfiMdeModulePkgTokenSpaceGuid.PcdUse5LevelPageTable
+ 
 diff --git a/OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c b/OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c
 index 2fe6ab3..3e8fe42 100644
 --- a/OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c
@@ -245,10 +315,21 @@ index c21d3c8..1be65d6 100644
      case INTEL_82441_DEVICE_ID:
        AcpiPmBaseAddress = PIIX4_PMBA_VALUE;
 diff --git a/OvmfPkg/OvmfPkgX64.dsc b/OvmfPkg/OvmfPkgX64.dsc
-index 29027fa..f154259 100644
+index 29027fa..f745eb9 100644
 --- a/OvmfPkg/OvmfPkgX64.dsc
 +++ b/OvmfPkg/OvmfPkgX64.dsc
-@@ -42,7 +42,7 @@
+@@ -34,6 +34,10 @@
+   DEFINE QEMU_PV_VARS            = FALSE
+   DEFINE STANDALONE_MM_ENABLE    = FALSE
+   DEFINE SOURCE_DEBUG_ENABLE     = FALSE
++  # qfa: the MMCONFIG area (PCIEXBAR) of the board: QEMU's 0xE0000000 and
++  # 256 MB (X58), client boards 0xF8000000 and 64 MB, Xeon E5 0x80000000.
++  DEFINE QFA_PCIEXBAR            = 0xE0000000
++  DEFINE QFA_PCIEXBAR_SIZE       = 0x10000000
+   DEFINE CC_MEASUREMENT_ENABLE   = TRUE
+   DEFINE DEBUG_TO_MEM            = FALSE
+ 
+@@ -42,7 +46,7 @@
    #
    # Shell can be useful for debugging but should not be enabled for production
    #
@@ -257,6 +338,16 @@ index 29027fa..f154259 100644
  
    #
    # Network definition
+@@ -646,7 +650,8 @@
+   #
+   # On Q35 machine types that QEMU intends to support in the long term, QEMU
+   # never lets the RAM below 4 GB exceed 2816 MB.
+-  gEfiMdePkgTokenSpaceGuid.PcdPciExpressBaseAddress|0xE0000000
++  gEfiMdePkgTokenSpaceGuid.PcdPciExpressBaseAddress|$(QFA_PCIEXBAR)
++  gEfiMdePkgTokenSpaceGuid.PcdPciExpressBaseSize|$(QFA_PCIEXBAR_SIZE)
+ 
+ !if $(SOURCE_DEBUG_ENABLE) == TRUE
+   gEfiSourceLevelDebugPkgTokenSpaceGuid.PcdDebugLoadImageMethod|0x2
 diff --git a/OvmfPkg/OvmfPkgX64.fdf b/OvmfPkg/OvmfPkgX64.fdf
 index 545404f..15a892e 100644
 --- a/OvmfPkg/OvmfPkgX64.fdf
