@@ -966,6 +966,9 @@ func (m *Manager) KDConfigure(ctx context.Context, id, transport string) (string
 	if vm.kdSession() != nil {
 		return "", errors.New("kd is attached; kd_detach first")
 	}
+	if vm.SecureBoot {
+		return "", errors.New("Secure Boot is on in this VM, and Windows does not let kernel debugging be turned on under it (bcdedit: protected by Secure Boot policy): create the VM with secure_boot=false")
+	}
 	if transport == "" {
 		transport = "com"
 	}

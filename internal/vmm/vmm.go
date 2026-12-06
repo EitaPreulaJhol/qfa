@@ -101,6 +101,8 @@ type Meta struct {
 	// profile it presents ("" = the host's CPU).
 	Stealth bool   `json:"stealth,omitempty"`
 	CPU     string `json:"cpu,omitempty"`
+	// SecureBoot: Secure Boot enforced (stealth VMs).
+	SecureBoot bool `json:"secure_boot,omitempty"`
 	// Agent is the guest agent's channel, from the image ("isa-serial").
 	Agent   string `json:"agent,omitempty"`
 	Profile string `json:"profile,omitempty"`
@@ -268,6 +270,10 @@ type CreateOptions struct {
 	// CPU is a CPU profile (CPUProfiles) the VM presents instead of the
 	// host's CPU.
 	CPU string
+	// SecureBoot (stealth VMs): UEFI Secure Boot enforced, with the OEM's
+	// PK and Microsoft's keys. nil: on for Windows, off for Linux (the keys
+	// are enrolled either way).
+	SecureBoot *bool
 	// Profile records the profile the VM was made from.
 	Profile string
 	// Record runs the VM in deterministic record mode (TCG + icount; Linux
@@ -350,6 +356,9 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	}
 	if o.VBS && img.OS != "windows" {
 		return nil, errors.New("vbs needs a Windows image")
+	}
+	if o.SecureBoot != nil && !o.Stealth && !img.Stealth {
+		return nil, errors.New("secure_boot is for stealth VMs (qfa's OVMF and its keys)")
 	}
 	if o.Stealth {
 		if o.HvSyndbg {
@@ -569,6 +578,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	// CPU profile and stealth: their strings (brand, SMBIOS, models) have
 	// spaces, so they go in a config file QEMU reads.
 	var machineCfg string
+	var secureBoot bool
 	if cpu != nil {
 		cpuEnv(env, cpu, o.VBS, o.CPUs, cores, threads)
 		machineCfg += cpuConfig(cpu)
@@ -577,11 +587,29 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		stealthEnv(env, ident)
 		machineCfg += stealthConfig(ident, img.OS == "windows")
 		// qfa's OVMF (patches/ovmf) for the modes that boot the plain one:
-		// it boots with the CPU's host bridge id and has no EDK II traits.
+		// it boots with the CPU's host bridge id and has no EDK II traits;
+		// its variable store has the OEM's Secure Boot keys.
 		switch env["BOOT_MODE"] {
 		case "", "uefi", "windows", "windows_plain":
 			env["QFA_OVMF_CODE"] = "OVMF_CODE_4M.qfa.fd"
+			secureBoot = img.OS == "windows"
+			if o.SecureBoot != nil {
+				secureBoot = *o.SecureBoot
+			}
+			sb := ""
+			if secureBoot {
+				sb = "-sb"
+			}
+			env["QFA_OVMF_VARS"] = "OVMF_VARS_4M.qfa-" + ident.sys.oem + sb + ".fd"
+		default:
+			if o.SecureBoot != nil && *o.SecureBoot {
+				cleanup()
+				return nil, fmt.Errorf("secure_boot: the image boots in mode %q, not plain UEFI", env["BOOT_MODE"])
+			}
 		}
+		// Real CPUs have an invariant TSC; QEMU allows snapshots with it
+		// when the TSC frequency is fixed (x-tsc-frequency-host: the host's).
+		env["CPU_FLAGS"] = strings.ReplaceAll(env["CPU_FLAGS"], "-invtsc", "+invtsc,x-tsc-frequency-host=on")
 		env["ARGUMENTS"] += stealthAudio
 		// pvpanic (ACPI QEMU0001), vmcoreinfo (fw_cfg, whose ACPI node
 		// stealth drops) and the virtio-scsi dump controller are QEMU's own.
@@ -668,7 +696,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		Meta: Meta{
 			ID: id, Name: o.Name, Image: img.Name, OS: img.OS, ContainerID: cid, ContainerName: cname,
 			RAM: o.RAM, CPUs: o.CPUs, Network: o.Network, DiskGiB: o.DiskGiB, CreatedAt: time.Now().UTC(),
-			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg, VBS: o.VBS, Stealth: o.Stealth, CPU: o.CPU, Agent: img.Agent, Profile: o.Profile, QemuBuild: o.QemuBuild, HotplugPorts: max(o.HotplugPorts, 0),
+			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg, VBS: o.VBS, Stealth: o.Stealth, CPU: o.CPU, SecureBoot: secureBoot, Agent: img.Agent, Profile: o.Profile, QemuBuild: o.QemuBuild, HotplugPorts: max(o.HotplugPorts, 0),
 			RR: rrMode, ReplayOf: replayOf(o), Pinned: o.Pinned,
 		},
 		dir: dir,

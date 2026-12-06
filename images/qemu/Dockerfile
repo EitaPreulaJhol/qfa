@@ -46,8 +46,17 @@ RUN cd /edk2 && for p in /patches-ovmf/*.patch; do echo "== qfa: applying $p"; g
  && cp Build/OvmfX64/RELEASE_GCC/FV/OVMF_VARS.fd /OVMF_VARS_4M.qfa.fd \
  && ls -l /OVMF_*
 
+# Its Secure Boot variable stores, one per OEM (images/qemu/sbvars.sh).
+FROM ovmf AS sbvars
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3-virt-firmware openssl \
+ && apt-get clean && rm -rf /var/lib/apt/lists/*
+COPY sbvars.sh /usr/local/bin/qfa-sbvars
+RUN mkdir /sbvars && bash /usr/local/bin/qfa-sbvars /OVMF_VARS_4M.qfa.fd /sbvars
+
 FROM qemux/qemu:latest
 COPY --from=ovmf /OVMF_CODE_4M.qfa.fd /usr/share/OVMF/
+COPY --from=sbvars /sbvars/ /usr/share/OVMF/
 COPY --from=compile /out/qemu-system-x86_64 /usr/bin/qemu-system-x86_64
 COPY --from=compile /out/version /out/patches /usr/share/qfa-qemu/
 # qemux's scripts, adjusted (each change opt-in, checked so a qemux update
@@ -60,7 +69,8 @@ COPY --from=compile /out/version /out/patches /usr/share/qfa-qemu/
 #  - SATA_ONBOARD=Y: SATA disks on the ports of Q35's onboard AHCI (00:1f.2,
 #    ide.0-5), not each on an AHCI controller of its own at 00:0a.0 and on.
 #  - QFA_OVMF_CODE=<file in /usr/share/OVMF>: the UEFI firmware's code,
-#    instead of the boot mode's (OVMF_CODE_4M.qfa.fd: patches/ovmf).
+#    instead of the boot mode's (OVMF_CODE_4M.qfa.fd: patches/ovmf), and
+#    QFA_OVMF_VARS its variable store template (OVMF_VARS_4M.qfa-*.fd).
 RUN set -e; \
     sed -i 's|^info "Booting image\${BOOT_DESC} using QEMU v\$version..." && echo$|&\nif [ -n "${QFA_ARGS_FILE:-}" ] \&\& [ -f "$QFA_ARGS_FILE" ]; then mapfile -t qfaArgs < "$QFA_ARGS_FILE"; cmd+=("${qfaArgs[@]}"); fi|' /run/entry.sh; \
     grep -q 'QFA_ARGS_FILE' /run/entry.sh; \
@@ -72,5 +82,5 @@ RUN set -e; \
     sed -i 's|^      -device ich9-ahci,id=ahci\${diskIndex},addr=\$diskAddress \\$|      $(qfaAhci "$diskIndex" "$diskAddress") \\|' /run/disk.sh; \
     sed -i 's|bus=ahci\$diskIndex\.0,rotation_rate|bus=$(qfaSataBus "$diskIndex"),rotation_rate|' /run/disk.sh; \
     grep -q '^qfaSataBus ()' /run/disk.sh; grep -q 'qfaAhci "$diskIndex"' /run/disk.sh; grep -q 'bus=$(qfaSataBus' /run/disk.sh; \
-    sed -i 's|^      OVMF="/usr/share/OVMF"$|&\n      [ -n "${QFA_OVMF_CODE:-}" ] \&\& ROM="$QFA_OVMF_CODE"|' /run/boot.sh; \
-    grep -q 'ROM="$QFA_OVMF_CODE"' /run/boot.sh
+    sed -i 's|^      OVMF="/usr/share/OVMF"$|&\n      [ -n "${QFA_OVMF_CODE:-}" ] \&\& ROM="$QFA_OVMF_CODE"\n      [ -n "${QFA_OVMF_VARS:-}" ] \&\& VARS="$QFA_OVMF_VARS"|' /run/boot.sh; \
+    grep -q 'ROM="$QFA_OVMF_CODE"' /run/boot.sh; grep -q 'VARS="$QFA_OVMF_VARS"' /run/boot.sh

@@ -176,7 +176,9 @@ i5-4570). `cpu` works with or without stealth.
 | no ACPI thermal zone (`MSAcpi_ThermalZoneTemperature` "not supported", no `/sys/class/thermal`) | `\_TZ.THRM`, 37–40 °C, changing every couple of seconds |
 | `qemu-xhci` (Red Hat 1b36:000d), "QEMU USB Tablet" 0627:0001 with a serial | NEC xHCI, Logitech "USB Optical Mouse" 046d:c077, no serial |
 | PCIe root ports Red Hat 1b36:000c; every device's subsystem Red Hat 1af4:1100 | Intel 8c10; the OEM's subsystem (Dell 1028, HP 103c...) |
-| firmware: OVMF's host bridge check (Q35's 8086:29c0 "82G33/G31/P35/P31 DRAM Controller"), "EDK II" vendor, boot entries "EFI Internal Shell", "EFI Firmware Setup", "BootManagerMenuApp", a TianoCore or QEMU boot logo (and its ACPI BGRT), no `SecureBoot` variable | qfa's OVMF (`patches/ovmf`): the CPU's host bridge (Haswell 0c00, Broadwell-EP 6f00, X58 3405...), "American Megatrends", only the OS's and the disk's boot entries, no logo or BGRT, Secure Boot off (`SecureBoot` 0) |
+| firmware: OVMF's host bridge check (Q35's 8086:29c0 "82G33/G31/P35/P31 DRAM Controller"), "EDK II" vendor, boot entries "EFI Internal Shell", "EFI Firmware Setup", "BootManagerMenuApp", a TianoCore or QEMU boot logo (and its ACPI BGRT), no `SecureBoot` variable | qfa's OVMF (`patches/ovmf`): the CPU's host bridge (Haswell 0c00, Broadwell-EP 6f00, X58 3405...), "American Megatrends", only the OS's and the disk's boot entries, no logo or BGRT |
+| Secure Boot: no `SecureBoot` variable, or in setup mode with no keys | the OEM's PK ("Dell Inc. Platform Key", "HP UEFI Secure Boot 2013 PK Key"...) and KEK, Microsoft's 2011 and 2023 KEK and db certificates, `SetupMode` 0; enforced on Windows (`Confirm-SecureBootUEFI` True), off on Linux (`secure_boot` chooses) |
+| no invariant TSC (CPUID 80000007 EDX[8], which every CPU of the profiles has; Linux's `nonstop_tsc`) | invariant TSC at the host's frequency, which QEMU keeps fixed so snapshots still work (patch 0003's `x-tsc-frequency-host`) |
 | the VGA's QEMU id 1234:1111 | on Windows the CPU's graphics (HD Graphics 2000/2500/4600, Iris Pro 6200) or, for a CPU without, a card of the era (GeForce GTX 460/660, Quadro K620), driven by Windows' basic display driver as on a PC without the vendor's driver; Linux keeps 1234:1111 (i915 or nouveau would take the others) |
 | the monitor "RHT QEMU Monitor" (or none), 1280x800 | the OEM's monitor of the era (Dell P2414H, HP E231, Lenovo T2324p, ASUS VS248): EDID maker, model, serial, date and size; 1920x1080 |
 
@@ -209,15 +211,20 @@ such image, `image_create_from_vm` takes `stealth` and `agent`.
 What stays: with other images, their virtio-serial guest agent and
 whatever they installed; the VGA is QEMU's underneath its ids (its BARs
 and bochs registers; a discrete card sits at 00:02.0, not behind a root
-port); Secure Boot has no keys (`SetupMode` 1, where an OEM machine has
-its PK); on Linux, the VGA's 1234:1111; timing (VM exits make CPUID or
-RDTSC around a trapping instruction slow); the SMBus controller
+port); on Linux, the VGA's 1234:1111; timing: a CPUID (or any
+instruction that exits to KVM) takes ~2300 TSC cycles where a real CPU
+takes ~100-200, which hiding needs KVM itself to rewind the guest's TSC
+on each exit (a host kernel patch, outside what QEMU controls); the
+OEM's PK and KEK are qfa's own certificates (made at each image build),
+not the OEM's, and `dbx` is empty, as before a machine's first dbx
+update; the SMBus controller
 has no driver (as on a real PC without Intel's chipset INF); sysdiag.exe's version
 resource still names the QEMU guest agent; Windows' event logs keep the
 original install's history; and uptime and usage history are those of a
 fresh VM. A stealth VM has no `guest_panicked` event (no pvpanic), no
 Windows `vmcoreinfo` (kd_dump on the target still works, through kd),
-cannot be a kd or kd_dump debugger VM, and cannot use `hv_syndbg` or
+cannot be a kd or kd_dump debugger VM, needs `secure_boot=false` for
+`kd_configure` (Windows refuses `bcdedit /debug` under Secure Boot), and cannot use `hv_syndbg` or
 record/replay. Moving an existing Windows image from virtio-scsi to SATA
 needs Windows' AHCI driver enabled at boot (it is in the Windows 11 images
 qfa builds).
@@ -444,10 +451,10 @@ changes. Current patches:
 |---|---|
 | `0001-intel-iommu-dma-opt-in.patch` | `-device intel-iommu,dma-opt-in=on` sets `DMA_CTRL_PLATFORM_OPT_IN` in the ACPI DMAR table, which Windows needs to use the emulated IOMMU for Kernel DMA Protection / VBS. Off by default. |
 | `0002-serial-rx-fifo-size.patch` | `isa-serial,rx-fifo-size=N` buffers up to N received bytes whether or not the guest enabled the FIFO, so the Windows hypervisor's kd (which gives up on a packet after ~70 ms) gets whole packets. Off by default. |
-| `0003-stealth-ids.patch` | For `stealth`: `-machine x-stealth=on` drops WAET, fw_cfg's ACPI node and the FADT hypervisor id, names the hotplug resource devices with numbers and has "AMI " create the tables; PCI `x-id-vendor`/`x-id-device`/`x-id-subsys-vendor`/`x-id-subsys` and USB `x-manufacturer`/`x-product`/`x-id-vendor`/`x-id-product` replace a device model's ids; display `x-edid-*` describe a real monitor; SMBIOS type 4 and 17 `x-*` options set caches, socket, voltage, memory type and the like; x86 CPU `x-l2-cache-kb`/`-ways` and `x-l3-cache-kb`/`-ways` put a real part's caches in CPUID leaves 4 and 2. Fixes QEMU giving the first SMBIOS port table the BIOS table's handle. All off by default. |
-| `ovmf/0001-ovmf-stealth.patch` | Not QEMU's: edk2 (OVMF) for stealth VMs. Boots with an Intel host bridge id other than Q35's; drives QEMU's VGA under another id and passes the monitor's EDID to the OS (EFI EDID protocols); finds the boot disk on the onboard AHCI whatever its id; no shell, BootManagerMenuApp, "EFI Firmware Setup" entry, logo or BGRT; firmware vendor "American Megatrends". |
+| `0003-stealth-ids.patch` | For `stealth`: `-machine x-stealth=on` drops WAET, fw_cfg's ACPI node and the FADT hypervisor id, names the hotplug resource devices with numbers and has "AMI " create the tables; PCI `x-id-vendor`/`x-id-device`/`x-id-subsys-vendor`/`x-id-subsys` and USB `x-manufacturer`/`x-product`/`x-id-vendor`/`x-id-product` replace a device model's ids; display `x-edid-*` describe a real monitor; SMBIOS type 4 and 17 `x-*` options set caches, socket, voltage, memory type and the like; x86 CPU `x-l2-cache-kb`/`-ways` and `x-l3-cache-kb`/`-ways` put a real part's caches in CPUID leaves 4 and 2; `x-tsc-frequency-host` takes KVM's TSC frequency as if given with `tsc-frequency`, so a VM with `invtsc` can still be snapshotted. Fixes QEMU giving the first SMBIOS port table the BIOS table's handle. All off by default. |
+| `ovmf/0001-ovmf-stealth.patch` | Not QEMU's: edk2 (OVMF) for stealth VMs. Boots with an Intel host bridge id other than Q35's; drives QEMU's VGA under another id and passes the monitor's EDID to the OS (EFI EDID protocols); finds the boot disk on the onboard AHCI whatever its id; no shell, BootManagerMenuApp, "EFI Firmware Setup" entry, logo or BGRT; firmware vendor "American Megatrends". Built with Secure Boot; `images/qemu/sbvars.sh` makes a variable store per OEM, with Secure Boot on and off. |
 
-The image also adjusts five things in `qemux/qemu`'s scripts, each opt-in
+The image also adjusts six things in `qemux/qemu`'s scripts, each opt-in
 (the build fails if a qemux update moves the code): `QFA_ARGS_FILE`
 appends arguments that contain spaces (one per line) to QEMU's command
 line, `BALLOON=N` drops the virtio balloon, `SMBIOS_HOST_SERIAL=N`
@@ -456,7 +463,8 @@ SMBIOS, which it otherwise does for every VM, and `SATA_ONBOARD=Y` puts
 SATA disks on the ports of Q35's onboard AHCI (00:1f.2) instead of an AHCI
 controller each, and `QFA_OVMF_CODE` names the UEFI firmware's code file
 (stealth VMs: `OVMF_CODE_4M.qfa.fd`, qfa's OVMF, built in the image from
-edk2 with `patches/ovmf/*.patch`).
+edk2 with `patches/ovmf/*.patch`), and `QFA_OVMF_VARS` its variable store
+template (`OVMF_VARS_4M.qfa-<oem>[-sb].fd`).
 
 Agents can change the emulator too (a device model to exercise a driver, a
 fix, instrumentation): `build_qemu` builds a QEMU source tree from a
@@ -624,7 +632,7 @@ VMs, and those VMs need no network. `kd_symbols` shows the cache.
 Windows by default), so Windows can launch its hypervisor; `win_vbs
 action=enable` turns Virtualization-Based Security on (registry +
 `hypervisorlaunchtype auto`, one reboot) and reports Device Guard's state.
-qfa's Windows VMs boot without Secure Boot, so `win_vbs` leaves out
+qfa's Windows VMs (stealth ones aside) boot without Secure Boot, so `win_vbs` leaves out
 `RequirePlatformSecurityFeatures` (with it set to 1, VBS stays "configured,
 not running").
 

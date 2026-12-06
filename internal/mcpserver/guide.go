@@ -71,7 +71,9 @@ Without a matching profile, use vm_create with explicit fields and follow the sa
   always stealth (guest_file_write over COM1 runs ~30 KB/s). Or stealth=true on any image: no hypervisor CPUID, a real CPU (cpu=<vm_cpu_profiles
   name>, default a desktop part at the host's clock) and a real OEM machine of its era in SMBIOS,
   ACPI (with a thermal zone), chipset and graphics ids, firmware (qfa's OVMF: no EDK II boot
-  entries or logo), HD Audio, disk, NICs, USB and monitor. What stays: VM-exit timing, QEMU's
+  entries or logo; the OEM's and Microsoft's Secure Boot keys, enforced on Windows unless
+  secure_boot=false, which kd_configure needs), invariant TSC, HD Audio, disk, NICs, USB and
+  monitor. What stays: VM-exit timing (CPUID ~2300 cycles), QEMU's
   VGA under its ids; with other images
   their virtio-serial agent and drivers. No guest_panicked event; kd_configure turns debugging on.
 

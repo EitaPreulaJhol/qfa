@@ -19,6 +19,8 @@ qfa: properties to hide what only virtual machines have (vm_create stealth=true)
   the DSDT, as real boards have (new AML helpers: ThermalZone, Timer, XOr).
 - hda-codec x-vendor-id/x-subsystem-id/x-revision-id: a real codec's ids
   (QEMU's are 1af4:00xx, Red Hat's).
+- x86 CPUs, x-tsc-frequency-host: KVM's TSC frequency for the vCPU taken
+  as if given with tsc-frequency, so a VM with invtsc can be snapshotted.
 - SMBIOS type 8 tables get handles of their own (0x800 on); QEMU gave the
   first port handle 0, which the type 0 table has.
 - PCI devices, x-id-vendor/x-id-device/x-id-subsys-vendor/x-id-subsys:
@@ -745,7 +747,7 @@ diff -ruN a/include/hw/usb/usb.h b/include/hw/usb/usb.h
  
 diff -ruN a/target/i386/cpu.c b/target/i386/cpu.c
 --- a/target/i386/cpu.c	2026-12-05 20:35:44.312675104 -0300
-+++ b/target/i386/cpu.c	2026-12-05 20:35:44.332491335 -0300
++++ b/target/i386/cpu.c	2026-12-05 23:00:07.421334240 -0300
 @@ -10304,6 +10304,29 @@
          }
      }
@@ -776,7 +778,7 @@ diff -ruN a/target/i386/cpu.c b/target/i386/cpu.c
  #ifndef CONFIG_USER_ONLY
      MachineState *ms = MACHINE(qdev_get_machine());
      MachineClass *mc = MACHINE_GET_CLASS(ms);
-@@ -10825,6 +10848,10 @@
+@@ -10825,6 +10848,11 @@
       * own cache information (see x86_cpu_load_def()).
       */
      DEFINE_PROP_BOOL("legacy-cache", X86CPU, legacy_cache, true),
@@ -784,19 +786,40 @@ diff -ruN a/target/i386/cpu.c b/target/i386/cpu.c
 +    DEFINE_PROP_UINT32("x-l2-cache-ways", X86CPU, x_l2_ways, 0),
 +    DEFINE_PROP_UINT32("x-l3-cache-kb", X86CPU, x_l3_kb, 0),
 +    DEFINE_PROP_UINT32("x-l3-cache-ways", X86CPU, x_l3_ways, 0),
++    DEFINE_PROP_BOOL("x-tsc-frequency-host", X86CPU, x_tsc_host, false),
      DEFINE_PROP_BOOL("x-consistent-cache", X86CPU, consistent_cache, true),
      DEFINE_PROP_BOOL("legacy-multi-node", X86CPU, legacy_multi_node, false),
      DEFINE_PROP_BOOL("xen-vapic", X86CPU, xen_vapic, false),
 diff -ruN a/target/i386/cpu.h b/target/i386/cpu.h
 --- a/target/i386/cpu.h	2026-12-05 20:35:44.317378373 -0300
-+++ b/target/i386/cpu.h	2026-12-05 20:35:44.330303810 -0300
-@@ -2430,6 +2430,9 @@
++++ b/target/i386/cpu.h	2026-12-05 23:00:07.418756391 -0300
+@@ -2430,6 +2430,16 @@
       */
      bool legacy_cache;
  
 +    /* x-l2/l3-cache-kb/-ways: a real part's caches in CPUID leaves 4 and 2 */
 +    uint32_t x_l2_kb, x_l2_ways, x_l3_kb, x_l3_ways;
 +
++    /*
++     * x-tsc-frequency-host: the TSC frequency KVM gives the vCPU (the
++     * host's), taken as if given with tsc-frequency, so that a VM with
++     * invtsc (as real CPUs have) can still be snapshotted on this host.
++     */
++    bool x_tsc_host;
++
      /*
       * Compatibility bits for old machine types.
       * If true, use the same cache model in CPUID leaf 0x2
+diff -ruN a/target/i386/kvm/kvm.c b/target/i386/kvm/kvm.c
+--- a/target/i386/kvm/kvm.c	2026-12-05 22:59:58.874472817 -0300
++++ b/target/i386/kvm/kvm.c	2026-12-05 23:00:07.422160115 -0300
+@@ -2272,6 +2272,9 @@
+             -ENOTSUP;
+         if (r > 0) {
+             env->tsc_khz = r;
++            if (cpu->x_tsc_host) {
++                env->user_tsc_khz = r;
++            }
+         }
+     }
+ 
