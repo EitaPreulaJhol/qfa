@@ -83,7 +83,7 @@ try {
   $failed = $true
   Log "FAILED: $_"
 }
-Unregister-ScheduledTask -TaskName 'SysDiagSetup' -Confirm:$false -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName 'PlatformHealthSetup' -Confirm:$false -ErrorAction SilentlyContinue
 if (-not $failed) { Remove-Item $log -Force -ErrorAction SilentlyContinue }
 Remove-Item $PSCommandPath, 'C:\Windows\Temp\finish.ps1', 'C:\Windows\Temp\sdprepare.ps1' -Force -ErrorAction SilentlyContinue
 & shutdown.exe /s /t 0

@@ -31,20 +31,25 @@ function Uninstall($like) {
   }
 }
 
-Log 'guest agent: renamed, on COM1'
-$src = 'C:\Program Files\Qemu-ga'
-$dst = 'C:\Program Files\Common Files\SysDiag'
-New-Item -ItemType Directory -Force $dst, 'C:\ProgramData\SysDiag' | Out-Null
+Log 'guest agent: the Platform Health Service on COM1'
+# qfa's own build of qemu-ga (images/qga: phsvc.exe, no QEMU in its version
+# resource, strings or icon, no VSS provider), which build.sh copied to
+# C:\Windows\Temp\phsvc.
+$src = 'C:\Windows\Temp\phsvc'
+$dst = 'C:\Program Files\Common Files\Platform Health'
+$state = 'C:\ProgramData\PlatformHealth'
+if (-not (Test-Path "$src\phsvc.exe")) { throw "$src\phsvc.exe missing (build.sh copies it)" }
+New-Item -ItemType Directory -Force $dst, $state | Out-Null
 Copy-Item "$src\*" $dst -Recurse -Force
-Rename-Item "$dst\qemu-ga.exe" 'sysdiag.exe'
-# The VSS provider registers as "QEMU Guest Agent VSS Provider"; without it
-# the agent only lacks fsfreeze.
-Get-ChildItem $dst -Filter 'qga-vss*' | Remove-Item -Force
-if (Get-Service SysDiag -ErrorAction SilentlyContinue) { & sc.exe delete SysDiag | Out-Null }
-New-Service -Name SysDiag -DisplayName 'System Diagnostics Host' -StartupType Automatic `
-  -BinaryPathName "`"$dst\sysdiag.exe`" -d -r -m isa-serial -p COM1 -t C:\ProgramData\SysDiag" | Out-Null
-& sc.exe description SysDiag 'Collects hardware diagnostics for system health reporting.' | Out-Null
-& sc.exe failure SysDiag reset= 0 actions= restart/5000 | Out-Null
+Remove-Item $src -Recurse -Force
+# Files dated as an OEM image's, not the image build's.
+$t = Get-Date '2019-05-14 10:22'
+Get-ChildItem $dst | ForEach-Object { $_.CreationTime = $t; $_.LastWriteTime = $t }
+if (Get-Service PlatformHealth -ErrorAction SilentlyContinue) { & sc.exe delete PlatformHealth | Out-Null }
+New-Service -Name PlatformHealth -DisplayName 'Platform Health Service' -StartupType Automatic `
+  -BinaryPathName "`"$dst\phsvc.exe`" -d -r -m isa-serial -p COM1 -t $state" | Out-Null
+& sc.exe description PlatformHealth 'Monitors hardware sensors and firmware events and reports system health.' | Out-Null
+& sc.exe failure PlatformHealth reset= 0 actions= restart/5000 | Out-Null
 
 Log 'services'
 foreach ($n in 'BalloonService', 'spice-agent', 'VirtioFsSvc', 'QEMU Guest Agent VSS Provider') {
@@ -123,16 +128,16 @@ if ($audio) {
   Get-PnpDevice -PresentOnly | Where-Object InstanceId -like 'HDAUDIO\FUNC_01*' | ForEach-Object { & pnputil.exe /remove-device $_.InstanceId /subtree | Out-Null }
 }
 if ($nics -or $audio) { & pnputil.exe /scan-devices | Out-Null }
-Unregister-ScheduledTask -TaskName 'SysDiagInit' -Confirm:$false
+Unregister-ScheduledTask -TaskName 'PlatformHealthInit' -Confirm:$false
 Remove-Item $PSCommandPath -Force
 '@
-Set-Content 'C:\ProgramData\SysDiag\init.ps1' $init -Encoding UTF8
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\SysDiag\init.ps1'
-Register-ScheduledTask -TaskName 'SysDiagInit' -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+Set-Content "$state\init.ps1" $init -Encoding UTF8
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File $state\init.ps1"
+Register-ScheduledTask -TaskName 'PlatformHealthInit' -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
 
 Log 'finishing in a scheduled task (removes this agent, then shuts down)'
 Copy-Item "$PSScriptRoot\finish.ps1" 'C:\Windows\Temp\sdfinish.ps1' -Force
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\Windows\Temp\sdfinish.ps1'
-Register-ScheduledTask -TaskName 'SysDiagSetup' -Action $action -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
-Start-ScheduledTask -TaskName 'SysDiagSetup'
+Register-ScheduledTask -TaskName 'PlatformHealthSetup' -Action $action -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+Start-ScheduledTask -TaskName 'PlatformHealthSetup'
 Log 'done; the VM shuts down when finish.ps1 is through'

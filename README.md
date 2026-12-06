@@ -207,7 +207,10 @@ boot each VM forgets the devices of the machine the image was made on
 and reinstalls its NIC and audio unnumbered (a startup task that then
 deletes itself, done about two minutes after boot), so `Enum\PCI` holds
 only its own board's. The guest agent
-is the same qemu-ga renamed (`SysDiag` service, `sysdiag.exe`) on COM1
+is qfa's own build of qemu-ga (`images/qga`, `patches/qga`): the
+"Platform Health Service" (`PlatformHealth` service, `phsvc.exe` in
+`Common Files\Platform Health`), with no QEMU in its version resource,
+strings, icon, event source or state folder, on COM1
 instead of a virtio-serial port, so its VMs have no virtio device at all
 (the image's `"agent": "isa-serial"`); its VMs are always stealth (its
 `"stealth": true`). `kd_configure` turns kernel debugging back on (which a
@@ -238,8 +241,8 @@ to pass attestation") and reports libtpms' PC Client profile version; the disk h
 purpose logs (no READ LOG EXT: device statistics, SATA phy counters) or
 SCT commands, and of its SMART counters only power-on hours move (not
 data written, power cycles or temperature); the SMBus controller
-has no driver (as on a real PC without Intel's chipset INF); sysdiag.exe's version
-resource still names the QEMU guest agent; Windows' event logs keep the
+has no driver (as on a real PC without Intel's chipset INF); phsvc.exe is
+unsigned (an OEM's service would be signed); Windows' event logs keep the
 original install's history; and uptime and usage history are those of a
 fresh VM. A stealth VM has no `guest_panicked` event (no pvpanic), no
 Windows `vmcoreinfo` (kd_dump on the target still works, through kd),
@@ -474,6 +477,7 @@ changes. Current patches:
 | `0003-stealth-ids.patch` | For `stealth`: `-machine x-stealth=on` drops WAET, fw_cfg's ACPI node and the FADT hypervisor id, names the hotplug resource devices with numbers and has "AMI " create the tables; PCI `x-id-vendor`/`x-id-device`/`x-id-subsys-vendor`/`x-id-subsys` and USB `x-manufacturer`/`x-product`/`x-id-vendor`/`x-id-product` replace a device model's ids; display `x-edid-*` describe a real monitor; SMBIOS type 4 and 17 `x-*` options set caches, socket, voltage, memory type and the like, type 17 `x-slots`/`x-max-mb` the board's memory slots, their modules (type 19: their total) and capacity; on stealth machines `max-ram-below-4g` is where RAM below 4 GB ends, above QEMU's split as well; x86 CPU `x-l2-cache-kb`/`-ways` and `x-l3-cache-kb`/`-ways` put a real part's caches in CPUID leaves 4 and 2; `x-tsc-frequency-host` takes KVM's TSC frequency as if given with `tsc-frequency`, so a VM with `invtsc` can still be snapshotted; `fw_cfg_io` `x-lock` turns fw_cfg's ports off until reset once the firmware selects key 0x7f4c; on stealth machines AMI's ACPI names for the board's PCI devices, motherboard resources instead of QEMU's containers and the LPC's legacy devices, `mch` `x-mchbar`, `usb-hub` `x-high-speed` (a USB 2.0 hub) and a new `x-mei` device (Intel MEI); `ide-hd` `x-sata-gen`/`x-ata-major`/`x-ata-minor`/`x-transport`/`x-form-factor`/`x-smart`/`x-smart-offline` and `ich9-ahci` `x-speed` (a real SATA drive's IDENTIFY and SMART data, an Intel PCH's AHCI); `tpm-tis` `x-vid`/`x-did`/`x-rid` and `x-manufacturer`/`x-vendor`/`x-fw1`/`x-fw2`/`x-revision`/`x-year`/`x-day` (a real chip's TIS ids, and what TPM2_GetCapability reports of the vendor, its algorithms and PCR banks, over swtpm's); x86 CPU `x-pm-*` (a stealth machine's power management): QEMU answers the power and thermal MSRs (the MSR filter now groups handlers into one range per 256-MSR window, past KVM's 16 ranges), CPUID gets EST, thermal monitor and leaf 6 bits, and the DSDT each CPU's `_PCT`/`_PSS`/`_PPC`. Fixes QEMU giving the first SMBIOS port table the BIOS table's handle. All off by default. |
 | `0004-ich9-apm-no-smm.patch` | A write to the APM control port (0xb2) raises no SMI on a machine without SMM (qemux's default): QEMU injected one (KVM_SMI) into a VM with no SMRAM or handler, and the host's KVM then failed the whole VM (EIO on every vCPU; Linux's `dell-smm-hwmon`, loaded on Dell DMI strings, does that write). |
 | `ovmf/0001-ovmf-stealth.patch` | Not QEMU's: edk2 (OVMF) for stealth VMs. Boots with an Intel host bridge id other than Q35's; drives QEMU's VGA under another id and passes the monitor's EDID to the OS (EFI EDID protocols); finds the boot disk on the onboard AHCI whatever its id; no shell, BootManagerMenuApp, "EFI Firmware Setup" entry, logo or BGRT; firmware vendor "American Megatrends". Locks fw_cfg at ExitBootServices (a no-op on stock QEMU). Keeps only the TPM's SHA1 and SHA256 PCR banks. MMCONFIG (PCIEXBAR) base and size are build options (`-D QFA_PCIEXBAR`/`QFA_PCIEXBAR_SIZE`; 64 MB programmed as such), and the 32-bit PCI window goes above MMCONFIG when it is at the bottom of the hole below 4 GB; the image has three builds (0xE0000000, 0xF8000000/64 MB, 0x80000000), one per chipset family. Built with Secure Boot; `images/qemu/sbvars.sh` makes a variable store per OEM, with Secure Boot on and off. |
+| `qga/0001-qga-neutral.patch` | Not for qfa's QEMU: qemu-ga for Windows, cross-built by `images/qga/Dockerfile` for the windows-11-stealth image. The service is "Platform Health Service" (`PlatformHealth`, `phsvc.exe`), with its own version resource and no icon, event source, state folder, config and pid file names; the build renames what still says QEMU in the exe (assertion paths, the default device path) and checks that none is left. |
 
 The image also adjusts seven things in `qemux/qemu`'s scripts, each opt-in
 (the build fails if a qemux update moves the code): `QFA_ARGS_FILE`

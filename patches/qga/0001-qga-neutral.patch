@@ -1,0 +1,165 @@
+qga for qfa's stealth Windows images: QEMU's guest agent built as a
+neutral "Platform Health Service" (phsvc.exe), so a stealth guest does not
+carry a binary that names QEMU in its version resource or with QEMU's icon.
+
+- Service name, display name and description (qemu-ga -s install), the
+  Windows event log source, the state directory, the config and pid file
+  names, and the usage and version text name the service, not QEMU.
+- A version resource of its own (no icon): Platform Health 2.3.1, and not
+  QEMU's (with its icon), which every program linked to qemuutil has.
+
+Built by images/qga/Dockerfile (Fedora's mingw-w64 cross toolchain); the
+protocol and commands are qemu-ga's, unchanged.
+
+diff -ruN a/meson.build b/meson.build
+--- a/meson.build	2026-12-06 07:17:52.593088773 -0300
++++ b/meson.build	2026-12-06 07:17:52.603863157 -0300
+@@ -3790,8 +3790,9 @@
+                              build_by_default: false,
+                              sources: util_ss.sources() + stub_ss.sources() + genh,
+                              dependencies: [util_ss.dependencies(), libm, threads, glib, socket, malloc, rt, pixman, opengl])
++# qfa: qemu-ga has a version resource of its own (qga/phsvc.rc)
+ qemuutil = declare_dependency(link_with: libqemuutil,
+-                              sources: genh + version_res,
++                              sources: genh,
+                               dependencies: [event_loop_base])
+ 
+ if have_system or have_user
+diff -ruN a/qga/main.c b/qga/main.c
+--- a/qga/main.c	2026-12-06 07:12:38.535482954 -0300
++++ b/qga/main.c	2026-12-06 07:12:58.905655932 -0300
+@@ -51,14 +51,14 @@
+ #define QGA_STATE_RELATIVE_DIR  "run"
+ #else
+ #define QGA_VIRTIO_PATH_DEFAULT "\\\\.\\Global\\org.qemu.guest_agent.0"
+-#define QGA_STATE_RELATIVE_DIR  "qemu-ga"
++#define QGA_STATE_RELATIVE_DIR  "PlatformHealth"
+ #define QGA_SERIAL_PATH_DEFAULT "COM1"
+ #endif
+ #ifdef CONFIG_FSFREEZE
+ #define QGA_FSFREEZE_HOOK_DEFAULT CONFIG_QEMU_CONFDIR "/fsfreeze-hook"
+ #endif
+ #define QGA_SENTINEL_BYTE 0xFF
+-#define QGA_CONF_DEFAULT CONFIG_QEMU_CONFDIR G_DIR_SEPARATOR_S "qemu-ga.conf"
++#define QGA_CONF_DEFAULT CONFIG_QEMU_CONFDIR G_DIR_SEPARATOR_S "phsvc.conf"
+ #define QGA_RETRY_INTERVAL 5
+ 
+ static struct {
+@@ -162,7 +162,7 @@
+     g_assert(dfl_pathnames.state_dir == NULL);
+     g_assert(dfl_pathnames.pidfile == NULL);
+     dfl_pathnames.state_dir = g_build_filename(state, QGA_STATE_RELATIVE_DIR, NULL);
+-    dfl_pathnames.pidfile = g_build_filename(state, QGA_STATE_RELATIVE_DIR, "qemu-ga.pid", NULL);
++    dfl_pathnames.pidfile = g_build_filename(state, QGA_STATE_RELATIVE_DIR, "phsvc.pid", NULL);
+ }
+ 
+ static void quit_handler(int sig)
+@@ -258,11 +258,10 @@
+ 
+     printf(
+ "Usage: %s [-m <method> -p <path>] [<options>]\n"
+-"QEMU Guest Agent " QEMU_FULL_VERSION "\n"
+-QEMU_COPYRIGHT "\n"
++"Platform Health Service 2.3.1\n"
+ "\n"
+ "  -c, --config=PATH configuration file path (default is\n"
+-"                    %s/qemu-ga.conf\n"
++"                    %s/phsvc.conf\n"
+ "                    unless overridden by the QGA_CONF environment variable)\n"
+ "  -m, --method      transport method: one of unix-listen, virtio-serial,\n"
+ "                    isa-serial, or vsock-listen (virtio-serial is the default)\n"
+@@ -296,7 +295,7 @@
+ "                    use \"--block-rpcs=help\" to list available RPCs)\n"
+ "  -a, --allow-rpcs  comma-separated list of RPCs to enable (no spaces,\n"
+ "                    use \"--allow-rpcs=help\" to list available RPCs)\n"
+-"  -D, --dump-conf   dump a qemu-ga config file based on current config\n"
++"  -D, --dump-conf   dump a config file based on current config\n"
+ "                    options / command-line parameters to stdout\n"
+ "  -r, --retry-path  attempt re-opening path if it's unavailable or closed\n"
+ "                    due to an error which may be recoverable in the future\n"
+@@ -1317,7 +1316,7 @@
+             config->log_level = G_LOG_LEVEL_MASK;
+             break;
+         case 'V':
+-            printf("QEMU Guest Agent %s\n", QEMU_VERSION);
++            printf("Platform Health Service 2.3.1\n");
+             exit(EXIT_SUCCESS);
+         case 'd':
+             config->daemonize = 1;
+@@ -1463,7 +1462,7 @@
+     s->load_avg_event = INVALID_HANDLE_VALUE;
+     s->load_avg_pdh_query = NULL;
+ 
+-    s->event_log = RegisterEventSource(NULL, "qemu-ga");
++    s->event_log = RegisterEventSource(NULL, QGA_SERVICE_NAME);
+     if (!s->event_log) {
+         g_autofree gchar *errmsg = g_win32_error_message(GetLastError());
+         g_critical("unable to register event source: %s", errmsg);
+@@ -1695,7 +1694,7 @@
+ 
+     socket_activation = check_socket_activation();
+     if (socket_activation > 1) {
+-        g_critical("qemu-ga only supports listening on one socket");
++        g_critical("only one socket can be listened on");
+         goto end;
+     }
+     if (socket_activation) {
+diff -ruN a/qga/meson.build b/qga/meson.build
+--- a/qga/meson.build	2026-12-06 07:12:38.537425618 -0300
++++ b/qga/meson.build	2026-12-06 07:12:58.905781790 -0300
+@@ -114,7 +114,7 @@
+   windows = import('windows')
+   msgobj = windows.compile_resources(msgrc[0])
+ 
+-  qga_objs = [msgobj]
++  qga_objs = [msgobj, windows.compile_resources('phsvc.rc')]
+ endif
+ 
+ qga = executable('qemu-ga', qga_ss.sources() + qga_objs,
+diff -ruN a/qga/phsvc.rc b/qga/phsvc.rc
+--- a/qga/phsvc.rc	1969-12-31 21:00:00.000000000 -0300
++++ b/qga/phsvc.rc	2026-12-06 07:12:58.905855106 -0300
+@@ -0,0 +1,27 @@
++#include <winver.h>
++
++VS_VERSION_INFO VERSIONINFO
++FILEVERSION 2,3,1,0
++PRODUCTVERSION 2,3,1,0
++FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
++FILEOS VOS_NT_WINDOWS32
++FILETYPE VFT_APP
++FILESUBTYPE VFT2_UNKNOWN
++{
++  BLOCK "StringFileInfo"
++  {
++    BLOCK "040904B0"
++    {
++      VALUE "FileDescription", "Platform Health Service"
++      VALUE "FileVersion", "2.3.1.0"
++      VALUE "InternalName", "phsvc"
++      VALUE "OriginalFilename", "phsvc.exe"
++      VALUE "ProductName", "Platform Health"
++      VALUE "ProductVersion", "2.3.1.0"
++    }
++  }
++  BLOCK "VarFileInfo"
++  {
++    VALUE "Translation", 0x0409, 1200
++  }
++}
+diff -ruN a/qga/service-win32.h b/qga/service-win32.h
+--- a/qga/service-win32.h	2026-12-06 07:12:38.533495716 -0300
++++ b/qga/service-win32.h	2026-12-06 07:12:58.903956994 -0300
+@@ -16,9 +16,9 @@
+ 
+ #include <windows.h>
+ 
+-#define QGA_SERVICE_DISPLAY_NAME "QEMU Guest Agent"
+-#define QGA_SERVICE_NAME         "qemu-ga"
+-#define QGA_SERVICE_DESCRIPTION  "Enables integration with QEMU machine emulator and virtualizer."
++#define QGA_SERVICE_DISPLAY_NAME "Platform Health Service"
++#define QGA_SERVICE_NAME         "PlatformHealth"
++#define QGA_SERVICE_DESCRIPTION  "Monitors hardware sensors and firmware events and reports system health."
+ 
+ static const GUID GUID_VIOSERIAL_PORT = { 0x6fde7521, 0x1b65, 0x48ae,
+ { 0xb6, 0x28, 0x80, 0xbe, 0x62, 0x1, 0x60, 0x26 } };
