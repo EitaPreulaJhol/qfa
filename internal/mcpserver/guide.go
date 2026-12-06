@@ -67,12 +67,11 @@ Without a matching profile, use vm_create with explicit fields and follow the sa
   there (dbg_attach, change the input, dbg_continue): replay one secure call many times.
 
 ## Malware and anti-VM checks
-- vm_create stealth=true: no hypervisor CPUID, a real OEM machine in SMBIOS and ACPI, SATA
-  disk, Intel NICs, no QEMU USB/PCI ids; cpu=<vm_cpu_profiles name> presents a real CPU of
-  the host's vendor and generation or older. What stays: the virtio-serial channel the guest
-  tools use, the VGA id, VM-exit timing, and what the image installed (virtio drivers, guest
-  agent): remove those inside the guest for samples that look for them. No guest_panicked
-  event; use events_wait types=[crash] via kd or the serial console instead.
+- vm_create image=windows-11-stealth: a VM with no virtio device or software (agent on COM1),
+  always stealth (guest_file_write over COM1 runs ~30 KB/s). Or stealth=true on any image: no hypervisor CPUID, a real CPU (cpu=<vm_cpu_profiles
+  name>, default a desktop part at the host's clock) and a real OEM machine of its era in SMBIOS,
+  ACPI, disk, NICs, USB and monitor. What stays: the VGA id, VM-exit timing; with other images
+  their virtio-serial agent and drivers. No guest_panicked event; kd_configure turns debugging on.
 
 ## Further reading (VBS, Secure Kernel)
 - A. Ionescu, "Battle of the SKM and IUM" (Black Hat 2015): VSM, SKM and IUM design.

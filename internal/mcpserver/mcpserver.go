@@ -291,8 +291,8 @@ type createIn struct {
 	NoHyperV     bool   `json:"no_hyperv,omitempty" jsonschema:"Windows only: disable the Hyper-V enlightenments (slower guest). Required for a KDNET target (kd_configure transport=net), since with them Windows routes KDNET to a hypervisor channel QEMU does not provide"`
 	HvSyndbg     bool   `json:"hv_syndbg,omitempty" jsonschema:"Windows only: add QEMU's Hyper-V synthetic debugger for kd transport syndbg (KDNET while keeping the enlightenments). QEMU cannot snapshot such a VM, so snapshot_create/restore will fail"`
 	VBS          bool   `json:"vbs,omitempty" jsonschema:"Windows only: expose VT-x (nested virtualization) so Windows can run its hypervisor: VBS, the Secure Kernel (VTL1), HVCI. The guest is slower; turn VBS on inside Windows with win_vbs"`
-	Stealth      bool   `json:"stealth,omitempty" jsonschema:"hide that the guest is a VM: no hypervisor CPUID bit or KVM signature, no Hyper-V enlightenments (implies no_hyperv), a real OEM machine's SMBIOS (Dell, HP, Lenovo or a home-built ASUS of the CPU's era: model, BIOS, serials, memory), ACPI without QEMU's tables and ids, a SATA disk of a real model sized as such, Intel NICs with the OEM's MACs, no virtio RNG, pvpanic or QEMU USB ids. Stays: the virtio-serial channel of the guest agent and qfa's helper, the VGA's QEMU PCI id (OVMF drives only QEMU's display devices), timing (VM exits), and whatever the image installed (virtio drivers, the guest agent). The identity is fixed per VM. No guest_panicked event (no pvpanic)"`
-	CPU          string `json:"cpu,omitempty" jsonschema:"CPU profile the guest sees instead of the host's CPU: a real part's brand string, family/model/stepping and instruction set (vm_cpu_profiles lists them, e.g. haswell-i7-4790, broadwell-xeon-e5-2690v4). The host must have every instruction of the profile (same vendor, same or newer generation) or the VM does not start. Default host"`
+	Stealth      bool   `json:"stealth,omitempty" jsonschema:"hide that the guest is a VM: no hypervisor CPUID bit or KVM signature, no Hyper-V enlightenments (implies no_hyperv), a real CPU (cpu, default: a desktop part at the host's clock) with its cores, threads and caches, and a real OEM machine of its era (Dell, HP, Lenovo or a home-built ASUS) in SMBIOS (BIOS, serials, memory modules, caches, ports, slots, sensors, fans) and ACPI, 8 GB of RAM (16 for workstations) unless ram is given, a SATA disk of a real model sized as such, Intel NICs with the OEM's MACs, a real monitor's EDID at 1920x1080, no virtio RNG, balloon, pvpanic or QEMU USB/PCI ids. With windows-11-stealth (always stealth) the guest has no virtio device or software at all: its agent is on COM1. Images with a virtio guest agent keep that one virtio-serial device. Stays: the VGA's QEMU PCI id, VM-exit timing. The identity is fixed per VM. No guest_panicked event (no pvpanic); cannot be a kd debugger VM"`
+	CPU          string `json:"cpu,omitempty" jsonschema:"CPU profile the guest sees instead of the host's CPU: a real part's brand string, family/model/stepping, instruction set, cores and threads (all of them unless cpus is given, as far as the host's threads go). vm_cpu_profiles lists them with which run on this host and match its clock (the guest measures the host's TSC frequency). host keeps the host's CPU. Default: host, or with stealth a desktop part at the host's clock"`
 	Record       bool   `json:"record,omitempty" jsonschema:"deterministic record mode (forensic): the VM runs under TCG with an instruction counter and QEMU logs every non-deterministic input, so vm_replay can re-run exactly the same execution, with reverse debugging in gdb. Linux images booting a qfa kernel (kernel) only; no network, no snapshots; several times slower than KVM"`
 	QemuBuild    string `json:"qemu_build,omitempty" jsonschema:"build_qemu build id: run the VM on that QEMU instead of qfa's"`
 	HotplugPorts int    `json:"hotplug_ports,omitempty" jsonschema:"spare PCIe root ports for device_add (default 4, max 8; -1: none)"`
@@ -303,8 +303,8 @@ type createIn struct {
 }
 
 type cpuProfilesOut struct {
-	Host     string           `json:"host"`
-	Profiles []vmm.CPUProfile `json:"profiles"`
+	Host     string               `json:"host"`
+	Profiles []vmm.CPUProfileInfo `json:"profiles"`
 }
 
 type createOut struct {
@@ -610,6 +610,8 @@ type commitIn struct {
 	VMID        string `json:"vm_id" jsonschema:"VM to turn into an image; it is powered off (ACPI) first"`
 	Name        string `json:"name" jsonschema:"new image name ([A-Za-z0-9._-])"`
 	Description string `json:"description,omitempty" jsonschema:"what the image contains, shown in vm_list_images"`
+	Stealth     bool   `json:"stealth,omitempty" jsonschema:"every VM of the new image is a stealth VM (for an image whose guest no longer has virtio drivers, such as windows-11-stealth)"`
+	Agent       string `json:"agent,omitempty" jsonschema:"the guest agent's channel in the new image: virtio-serial (default: the parent's) or isa-serial (COM1; a Windows agent run as qemu-ga -m isa-serial -p COM1)"`
 }
 
 type commitOut struct {
@@ -664,7 +666,7 @@ type qmpOut struct {
 func (s *Server) register() {
 	ro := &mcp.ToolAnnotations{ReadOnlyHint: true}
 
-	addTool(s, &mcp.Tool{Name: "vm_cpu_profiles", Description: "List the CPU profiles vm_create cpu= accepts: real processors (brand, family/model/stepping, cores) presented through QEMU's model of their microarchitecture, i.e. their instruction set. Under KVM only the host's vendor and generation or older can run; host says which.", Annotations: ro},
+	addTool(s, &mcp.Tool{Name: "vm_cpu_profiles", Description: "List the CPU profiles vm_create cpu= accepts: real processors (brand, family/model/stepping, cores, threads, L3) presented through QEMU's model of their microarchitecture, i.e. their instruction set. Under KVM only the host's vendor and generation or older run (runs_here); the guest measures the host's clock, so a profile with matches_host_clock is the convincing one; vcpus is what the profile gets on this host; stealth_default marks the one a stealth VM gets without cpu.", Annotations: ro},
 		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, cpuProfilesOut, error) {
 			return nil, cpuProfilesOut{Host: vmm.HostCPUBrand(), Profiles: vmm.CPUProfiles()}, nil
 		})
@@ -1122,7 +1124,7 @@ func (s *Server) register() {
 
 	addTool(s, &mcp.Tool{Name: "image_create_from_vm", Description: "Power off a prepared VM and save its disk (base image + changes) as a new standalone base image. Snapshots are not carried over. The VM stays stopped; destroy it afterwards."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in commitIn) (*mcp.CallToolResult, commitOut, error) {
-			img, err := s.mgr.CommitImage(ctx, in.VMID, vmm.CommitOptions{Name: in.Name, Description: in.Description})
+			img, err := s.mgr.CommitImage(ctx, in.VMID, vmm.CommitOptions{Name: in.Name, Description: in.Description, Stealth: in.Stealth, Agent: in.Agent})
 			if err != nil {
 				return nil, commitOut{}, err
 			}

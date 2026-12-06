@@ -121,53 +121,96 @@ their own firewall.
 
 For malware analysis and anything else that checks whether it runs in a VM,
 `vm_create stealth=true` hides what only virtual machines have, and
-`cpu=<profile>` presents a real processor instead of the host's:
+`cpu=<profile>` presents a real processor instead of the host's. The
+`windows-11-stealth` image goes further: no virtio device or software in
+the guest at all.
 
 ```sh
 bin/qfa call vm_cpu_profiles '{}'
+bin/qfa call vm_create '{"image":"windows-11-stealth","name":"sample"}'
 bin/qfa call vm_create '{"image":"windows-11-dbg","name":"sample","stealth":true,"cpu":"haswell-i7-4790"}'
 ```
 
-A **CPU profile** is a real part: its brand string, family/model/stepping
-and its generation's instruction set (QEMU's model of the microarchitecture
+A **CPU profile** is a real part: its brand string, family/model/stepping,
+its generation's instruction set (QEMU's model of the microarchitecture
 with `enforce`, so a host lacking one of its instructions fails the VM
-instead of silently dropping it). Under KVM a guest gets at most the host's
-instructions and its vendor: a host runs the profiles of its vendor and
-generation or older. On a Broadwell-EP Xeon that is Westmere through
-Broadwell (`westmere-i7-980x`, `sandybridge-i7-2600`, `ivybridge-i5-3570`,
-`haswell-i7-4790`, `haswell-xeon-e5-2680v3`, `broadwell-i7-5775c`,
-`broadwell-xeon-e5-2690v4`); AMD profiles need an AMD host. `cpu` works with
-or without stealth.
+instead of silently dropping it), its cores and threads (all of them unless
+`cpus` is given, as far as the host's threads go) and caches. Under KVM a
+guest gets at most the host's instructions and its vendor: a host runs the
+profiles of its vendor and generation or older. On a Broadwell-EP Xeon that
+is Westmere through Broadwell; AMD profiles need an AMD host. And the guest
+measures the host's TSC frequency (there is no TSC scaling before Skylake):
+Windows reports 3193 MHz for an "i7-4790 @ 3.60GHz" on a 3.2 GHz host. So
+there are profiles at common clocks, and `vm_cpu_profiles` says which run
+here (`runs_here`), which match the host's clock (`matches_host_clock`),
+how many vCPUs each gets and which a stealth VM picks without `cpu`
+(`stealth_default`: a desktop part at the host's clock, on this host the
+i5-4570). `cpu` works with or without stealth.
+
+| Profile | Part | Cores/threads |
+|---|---|---|
+| `westmere-i7-970`, `westmere-i7-980x` | Core i7 970 (3.20 GHz), 980X (3.33) | 6/12 |
+| `sandybridge-i7-2600`, `sandybridge-i7-3930k` | Core i7-2600 (3.40), i7-3930K (3.20) | 4/8, 6/12 |
+| `ivybridge-i5-3470`, `ivybridge-i5-3570` | Core i5-3470 (3.20), i5-3570 (3.40) | 4/4 |
+| `haswell-i5-4570`, `haswell-i7-4790` | Core i5-4570 (3.20), i7-4790 (3.60) | 4/4, 4/8 |
+| `haswell-xeon-e5-2667v3`, `haswell-xeon-e5-2680v3` | Xeon E5-2667 v3 (3.20), E5-2680 v3 (2.50) | 8/16, 12/24 |
+| `broadwell-i7-5775c`, `broadwell-xeon-e5-2690v4` | Core i7-5775C (3.30), Xeon E5-2690 v4 (2.60) | 4/8, 14/28 |
 
 **Stealth** changes, with qfa's QEMU patch `0003-stealth-ids.patch`:
 
 | Trace | Becomes |
 |---|---|
 | CPUID hypervisor bit, `KVMKVMKVM` leaf, Hyper-V enlightenments | gone (`-hypervisor,kvm=off`; stealth implies `no_hyperv`) |
-| SMBIOS "QEMU", "Standard PC (Q35 + ICH9, 2009)", the VM bit of the BIOS characteristics | a real machine of the CPU's era: Dell OptiPlex/Precision, HP EliteDesk/Compaq/Z workstation, Lenovo ThinkCentre or a home-built ASUS board; BIOS vendor, version and date, service tag/serials, UUID (Dell's spell DELL and the tag), board, chassis, processor, memory modules |
+| QEMU's caches in CPUID leaves 4 and 2 (4 MB of L2 per core, 16 MB of L3, whatever the model) | the part's L2 and L3 sizes and ways (an i5-4570: 256 KB 8-way, 6 MB 12-way) |
+| the host's CPU, 2 vCPUs, 4 GB | a real part (by default one at the host's clock) with its cores and threads, 8 GB (16 for workstations) unless `ram` is given |
+| SMBIOS "QEMU", "Standard PC (Q35 + ICH9, 2009)", the VM bit of the BIOS characteristics | a real machine of the CPU's era: Dell OptiPlex/Precision, HP EliteDesk/Compaq/Z workstation, Lenovo ThinkCentre or a home-built ASUS board; BIOS vendor, version and date, service tag/serials, UUID (Dell's spell DELL and the tag), board, chassis, OEM strings |
+| SMBIOS processor and memory "unknown": no caches, socket, voltage, external clock; memory type "RAM", widths unknown | the part's socket, family, 100 MHz clock, voltage, characteristics and L1/L2/L3 cache tables; DDR3 or DDR4 modules of a real part number, widths, voltage, ranks |
+| no SMBIOS ports, slots, sensors, fans, language, onboard devices (empty `Win32_PortConnector`, `Win32_SystemSlot`, `Win32_Fan`, `Win32_TemperatureProbe`, `Win32_CacheMemory`...) | USB, network, video, audio and COM ports (PS/2 on older boards), PCIe slots (the hotplug root ports), CPU temperature and voltage probes, CPU and system fans, BIOS language, onboard video, SATA and LAN |
 | qemux copying the **host's** product serial into every guest's SMBIOS | not copied |
-| ACPI: WAET table, fw_cfg's `QEMU0002` device, pvpanic's `QEMU0001`, BOCHS/BXPC ids, FADT hypervisor vendor | gone; tables from the OEM (`DELL CBX3`, `HPQOEM SLIC-BPC`...) created by "AMI " |
+| ACPI: WAET table, fw_cfg's `QEMU0002` device, pvpanic's `QEMU0001`, BOCHS/BXPC ids, FADT hypervisor vendor, `_UID`s "CPU Hotplug resources" & co. | gone or numeric; tables from the OEM (`DELL CBX3`, `HPQOEM SLIC-BPC`...) created by "AMI " |
 | virtio-scsi disk "QEMU HARDDISK", serial `QM00001` | SATA (AHCI) disk of a real model (Samsung, WD, Seagate, Crucial, Intel SSDs), its firmware, a serial in the maker's format and the model's capacity (sparse) |
 | virtio-net, `52:54:00` MACs | Intel e1000e with an OUI of the OEM (also the KDNET NIC) |
-| virtio RNG, virtio balloon, pvpanic, vmcoreinfo | gone |
+| virtio RNG, virtio balloon, pvpanic, vmcoreinfo, qfa's virtio-serial for kd's console | gone |
 | `qemu-xhci` (Red Hat 1b36:000d), "QEMU USB Tablet" 0627:0001 with a serial | NEC xHCI, Logitech "USB Optical Mouse" 046d:c077, no serial |
 | PCIe root ports Red Hat 1b36:000c; every device's subsystem Red Hat 1af4:1100 | Intel 8c10; the OEM's subsystem (Dell 1028, HP 103c...) |
-| the monitor's EDID "QEMU Monitor" | none |
+| the monitor "RHT QEMU Monitor" (or none), 1280x800 | the OEM's monitor of the era (Dell P2414H, HP E231, Lenovo T2324p, ASUS VS248): EDID maker, model, serial, date and size; 1920x1080 |
 
 The identity derives from the VM id, so it survives restarts, and forks keep
-their source's. What stays, and is documented as such: the virtio-serial
-channel (1af4:1003) of the guest agent and qfa's helper, which `guest_exec`,
-the file tools and kd's console need; the VGA's QEMU id 1234:1111 (OVMF only
-drives QEMU's display devices, and without it there is no boot screen);
-timing (VM exits make CPUID or RDTSC around a trapping instruction slow); the
-TSC runs at the host's frequency, not the brand string's; the Q35 chipset
-(ICH9) is older than the newer CPUs; and whatever the image installed in the
-guest (virtio drivers, the QEMU guest agent service). A stealth VM has no
-`guest_panicked` event (no pvpanic), no Windows `vmcoreinfo` (kd_dump on the
-target still works, through kd), cannot be a kd_dump debugger VM, and cannot
-use `hv_syndbg` or record/replay. Moving an existing Windows image from
-virtio-scsi to SATA needs Windows' AHCI driver enabled at boot (it is in the
-Windows 11 images qfa builds).
+their source's.
+
+**windows-11-stealth** (`images/windows-11-stealth/build.sh <QFA_ROOT>
+[account]`, from windows-11-dbg through a running qfa-server, ~15 minutes)
+is Windows without the traces an image accumulates: no virtio drivers,
+services, programs or driver store packages, no QEMU guest agent or Spice,
+no device entries of the virtual hardware it was installed on, no SDK
+debuggers, test signing and kernel debugging off, a `DESKTOP-XXXXXXX`
+computer name, an account other than `Docker` (default `mike`, password
+`admin`, its profile folder renamed) with a few documents. The guest agent
+is the same qemu-ga renamed (`SysDiag` service, `sysdiag.exe`) on COM1
+instead of a virtio-serial port, so its VMs have no virtio device at all
+(the image's `"agent": "isa-serial"`); its VMs are always stealth (its
+`"stealth": true`). `kd_configure` turns kernel debugging back on (which a
+sample can see) and finds the KDNET NIC without the debugging tools.
+Requests to an agent on COM1 go in pieces of at most 3000 bytes (the
+guest's serial driver drops what its 4 KB buffer does not hold):
+`guest_file_write` writes about 30 KB/s (2 MB in a minute) and a long
+PowerShell `-Command` runs from a temporary script file. To make another
+such image, `image_create_from_vm` takes `stealth` and `agent`.
+
+What stays: with other images, their virtio-serial guest agent and
+whatever they installed; the VGA's QEMU id 1234:1111 (OVMF only drives
+QEMU's display devices, and without it there is no boot screen) and OVMF's
+own boot entries ("EFI Internal Shell"); timing (VM exits make CPUID or
+RDTSC around a trapping instruction slow); the Q35 chipset (ICH9) is older
+than the newer CPUs, and has no sound device; sysdiag.exe's version
+resource still names the QEMU guest agent; Windows' event logs keep the
+original install's history; and uptime and usage history are those of a
+fresh VM. A stealth VM has no `guest_panicked` event (no pvpanic), no
+Windows `vmcoreinfo` (kd_dump on the target still works, through kd),
+cannot be a kd or kd_dump debugger VM, and cannot use `hv_syndbg` or
+record/replay. Moving an existing Windows image from virtio-scsi to SATA
+needs Windows' AHCI driver enabled at boot (it is in the Windows 11 images
+qfa builds).
 
 ### Limits, lifetimes and cleanup
 
@@ -391,7 +434,7 @@ changes. Current patches:
 |---|---|
 | `0001-intel-iommu-dma-opt-in.patch` | `-device intel-iommu,dma-opt-in=on` sets `DMA_CTRL_PLATFORM_OPT_IN` in the ACPI DMAR table, which Windows needs to use the emulated IOMMU for Kernel DMA Protection / VBS. Off by default. |
 | `0002-serial-rx-fifo-size.patch` | `isa-serial,rx-fifo-size=N` buffers up to N received bytes whether or not the guest enabled the FIFO, so the Windows hypervisor's kd (which gives up on a packet after ~70 ms) gets whole packets. Off by default. |
-| `0003-stealth-ids.patch` | For `stealth`: `-machine x-stealth=on` drops WAET, fw_cfg's ACPI node and the FADT hypervisor id and has "AMI " create the tables; PCI `x-id-vendor`/`x-id-device`/`x-id-subsys-vendor`/`x-id-subsys` and USB `x-manufacturer`/`x-product`/`x-id-vendor`/`x-id-product` replace a device model's ids. All off by default. |
+| `0003-stealth-ids.patch` | For `stealth`: `-machine x-stealth=on` drops WAET, fw_cfg's ACPI node and the FADT hypervisor id, names the hotplug resource devices with numbers and has "AMI " create the tables; PCI `x-id-vendor`/`x-id-device`/`x-id-subsys-vendor`/`x-id-subsys` and USB `x-manufacturer`/`x-product`/`x-id-vendor`/`x-id-product` replace a device model's ids; display `x-edid-*` describe a real monitor; SMBIOS type 4 and 17 `x-*` options set caches, socket, voltage, memory type and the like; x86 CPU `x-l2-cache-kb`/`-ways` and `x-l3-cache-kb`/`-ways` put a real part's caches in CPUID leaves 4 and 2. Fixes QEMU giving the first SMBIOS port table the BIOS table's handle. All off by default. |
 
 The image also adjusts three things in `qemux/qemu`'s scripts, each opt-in
 (the build fails if a qemux update moves the code): `QFA_ARGS_FILE`
@@ -957,6 +1000,11 @@ load they are freed and those points count as `unresolved_points`.
 | `boot_mode` | qemus `BOOT_MODE` (`uefi`, `legacy`, `windows_secure`, ...) |
 | `env` | extra qemus env vars |
 | `kernel_root` | `root=` for direct kernel boots (default `/dev/sda1`) |
+| `stealth` | `true`: every VM of the image is a stealth VM (an image without virtio drivers) |
+| `agent` | the guest agent's channel: virtio-serial (default) or `isa-serial` (COM1, the Windows agent run as `qemu-ga -m isa-serial -p COM1`) |
+
+`images/windows-11-dbg/build.sh` and `images/windows-11-stealth/build.sh`
+build the Windows images.
 
 For full functionality, bake into the image: `console=ttyS0` on the kernel
 command line, `qemu-guest-agent`, and the `pvpanic` driver.

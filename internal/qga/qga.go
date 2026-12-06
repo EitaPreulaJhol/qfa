@@ -32,11 +32,12 @@ var syncTimeout = 5 * time.Second
 
 // Client talks to qemu-ga. Calls are serialized.
 type Client struct {
-	path string
-	pipe bool
-	mu   sync.Mutex
-	conn conn
-	rd   *bufio.Reader
+	path   string
+	pipe   bool
+	maxReq int // bytes per request; 0: unlimited
+	mu     sync.Mutex
+	conn   conn
+	rd     *bufio.Reader
 }
 
 type conn interface {
@@ -46,6 +47,32 @@ type conn interface {
 
 // New returns a client for the guest agent socket at path. It connects lazily.
 func New(path string) *Client { return &Client{path: path} }
+
+// ErrTooLarge is a request bigger than the channel carries in one piece.
+var ErrTooLarge = errors.New("qga: request too large for the agent's serial channel")
+
+// SerialRequestMax bounds a request to an agent on an emulated UART: the
+// guest's serial driver drops what its receive buffer (about 4 KiB) cannot
+// hold while the agent is not reading, and nothing slows the host down. A
+// request no bigger always arrives whole, since the client waits for each
+// answer before it sends the next.
+const SerialRequestMax = 3000
+
+// SetMaxRequest bounds the size of each request (SerialRequestMax for an
+// agent on a serial port): file writes go in pieces that fit, PowerShell
+// scripts too big for a guest-exec are staged in a file, and other
+// requests that do not fit fail with ErrTooLarge.
+func (c *Client) SetMaxRequest(n int) {
+	c.mu.Lock()
+	c.maxReq = n
+	c.mu.Unlock()
+}
+
+func (c *Client) maxRequest() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.maxReq
+}
 
 // NewPipe returns a client for an agent behind QEMU's "pipe" chardev at
 // base: it writes to the FIFO base.in and reads base.out. Unlike a socket,
@@ -178,6 +205,9 @@ func (c *Client) call(ctx context.Context, cmd string, args any, out any) error 
 	if err != nil {
 		return err
 	}
+	if c.maxReq > 0 && len(b)+1 > c.maxReq {
+		return fmt.Errorf("%w: %s is %d bytes, the limit %d", ErrTooLarge, cmd, len(b)+1, c.maxReq)
+	}
 	if _, err := c.conn.Write(append(b, '\n')); err != nil {
 		return err
 	}
@@ -233,6 +263,13 @@ type ExecResult struct {
 func (c *Client) Exec(ctx context.Context, path string, args []string, input []byte, maxOut int) (*ExecResult, error) {
 	if args == nil {
 		args = []string{} // the agent rejects "arg": null
+	}
+	if lim := c.maxRequest(); lim > 0 {
+		if b, _ := json.Marshal(args); len(b)+len(path)+base64.StdEncoding.EncodedLen(len(input))+200 > lim {
+			if script, rest, ok := psScript(path, args); ok {
+				return c.execStaged(ctx, path, script, rest, input, maxOut)
+			}
+		}
 	}
 	req := map[string]any{"path": path, "arg": args, "capture-output": true}
 	if len(input) > 0 {
@@ -324,6 +361,62 @@ func (c *Client) ReadFile(ctx context.Context, path string, max int) (data []byt
 	return data, false, nil
 }
 
+// psScript finds the script of a PowerShell command line (-Command <script>
+// or -EncodedCommand <base64 UTF-16>) and the other arguments.
+func psScript(path string, args []string) (script string, rest []string, ok bool) {
+	base := strings.ToLower(path[strings.LastIndexAny(path, `\/`)+1:])
+	if base != "powershell.exe" && base != "powershell" && base != "pwsh.exe" && base != "pwsh" {
+		return "", nil, false
+	}
+	for i, a := range args {
+		switch strings.ToLower(a) {
+		case "-command", "-c":
+			if i+1 < len(args) {
+				return strings.Join(args[i+1:], " "), args[:i], true
+			}
+		case "-encodedcommand", "-enc", "-e":
+			if i+1 < len(args) {
+				raw, err := base64.StdEncoding.DecodeString(args[i+1])
+				if err != nil || len(raw)%2 != 0 {
+					return "", nil, false
+				}
+				u := make([]uint16, len(raw)/2)
+				for j := range u {
+					u[j] = uint16(raw[2*j]) | uint16(raw[2*j+1])<<8
+				}
+				return string(utf16Decode(u)), append(args[:i:i], args[i+2:]...), true
+			}
+		}
+	}
+	return "", nil, false
+}
+
+func utf16Decode(u []uint16) []rune {
+	var r []rune
+	for i := 0; i < len(u); i++ {
+		c := rune(u[i])
+		if c >= 0xD800 && c < 0xDC00 && i+1 < len(u) && u[i+1] >= 0xDC00 && u[i+1] < 0xE000 {
+			c = (c-0xD800)<<10 + rune(u[i+1]-0xDC00) + 0x10000
+			i++
+		}
+		r = append(r, c)
+	}
+	return r
+}
+
+// execStaged runs a PowerShell script too big for one request from a
+// temporary file, written in pieces.
+func (c *Client) execStaged(ctx context.Context, path, script string, rest []string, input []byte, maxOut int) (*ExecResult, error) {
+	file := fmt.Sprintf(`C:\Windows\Temp\qfa-%x.ps1`, rand.Int63())
+	if err := c.WriteFile(ctx, file, append([]byte("\xef\xbb\xbf"), script...)); err != nil {
+		return nil, fmt.Errorf("staging the script: %w", err)
+	}
+	args := append(append([]string{}, rest...), "-ExecutionPolicy", "Bypass", "-File", file)
+	res, err := c.Exec(ctx, path, args, input, maxOut)
+	_, _ = c.Exec(context.WithoutCancel(ctx), `C:\Windows\System32\cmd.exe`, []string{"/c", "del", "/f", "/q", file}, nil, 1024)
+	return res, err
+}
+
 // WriteFile creates or truncates a guest file and writes data to it.
 func (c *Client) WriteFile(ctx context.Context, path string, data []byte) error {
 	var h int
@@ -331,8 +424,12 @@ func (c *Client) WriteFile(ctx context.Context, path string, data []byte) error 
 		return err
 	}
 	defer c.closeFile(ctx, h)
+	chunk := 1 << 20
+	if lim := c.maxRequest(); lim > 0 {
+		chunk = max(3, (lim-200)/4*3) // base64 and the request around it
+	}
 	for off := 0; off < len(data) || off == 0; {
-		end := off + 1<<20
+		end := off + chunk
 		if end > len(data) {
 			end = len(data)
 		}

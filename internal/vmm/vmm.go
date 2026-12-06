@@ -70,6 +70,12 @@ type Image struct {
 	Parent      string `json:"parent,omitempty"`
 	File        string `json:"file"`
 	VirtualSize int64  `json:"virtual_size_bytes"`
+	// Stealth images (no virtio drivers, the guest agent renamed) make
+	// stealth VMs only.
+	Stealth bool `json:"stealth,omitempty"`
+	// Agent is the guest agent's channel: "" (virtio-serial) or
+	// "isa-serial" (COM1, so a VM needs no virtio device).
+	Agent string `json:"agent,omitempty"`
 }
 
 // Meta is the persisted description of a VM.
@@ -95,6 +101,8 @@ type Meta struct {
 	// profile it presents ("" = the host's CPU).
 	Stealth bool   `json:"stealth,omitempty"`
 	CPU     string `json:"cpu,omitempty"`
+	// Agent is the guest agent's channel, from the image ("isa-serial").
+	Agent   string `json:"agent,omitempty"`
 	Profile string `json:"profile,omitempty"`
 	ForkOf  string `json:"fork_of,omitempty"`
 	// MACOf is the VM id the NIC MACs derive from: a clone keeps its
@@ -323,6 +331,10 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	if err != nil {
 		return nil, err
 	}
+	ramGiven, cpusGiven := o.RAM != "", o.CPUs > 0
+	if img.Stealth {
+		o.Stealth = true
+	}
 	if o.RAM == "" {
 		o.RAM = "4G"
 	}
@@ -348,9 +360,25 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	if o.HvSyndbg && (img.OS != "windows" || o.NoHyperV) {
 		return nil, fmt.Errorf("hv_syndbg needs a Windows image and the Hyper-V enlightenments (not no_hyperv)")
 	}
+	if o.Stealth && o.CPU == "" && o.replay == nil && !o.Record {
+		// A stealth VM presents a real part, by default one at the
+		// host's clock (the guest measures the TSC).
+		if p := autoProfile(hostCPU()); p != nil {
+			o.CPU = p.Name
+		}
+	}
 	cpu, err := cpuProfile(o.CPU)
 	if err != nil {
 		return nil, err
+	}
+	var cores, threads int
+	if cpu != nil {
+		// The part's cores and threads (all of them unless cpus says).
+		asked := 0
+		if cpusGiven {
+			asked = o.CPUs
+		}
+		o.CPUs, cores, threads = topology(cpu, asked, hostCPU().threads)
 	}
 	rrMode := ""
 	switch {
@@ -389,10 +417,17 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	}
 	var ident identity
 	if o.Stealth {
-		ident = newIdentity(firstNonEmpty(macOf, id), cpu, int((img.VirtualSize+999_999_999)/1_000_000_000))
+		p := cpu
+		if p == nil {
+			p = hostProfile(hostCPU())
+		}
+		ident = newIdentity(firstNonEmpty(macOf, id), p, max(cores, o.CPUs/2), int((img.VirtualSize+999_999_999)/1_000_000_000))
 		if askedGiB == 0 && o.fork == nil {
 			// The disk has the capacity its model claims (sparse: free).
 			o.DiskGiB = max(ident.diskGiB(), baseGiB)
+		}
+		if !ramGiven && o.fork == nil {
+			o.RAM = ident.ramDefault()
 		}
 	}
 	release, err := m.admit(id, o.RAM, o.CPUs, true)
@@ -501,7 +536,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		env["ARGUMENTS"] += " -readconfig " + runInGuest + "/kernel.cfg"
 	}
 	if img.OS == "windows" {
-		windowsEnv(env, kdnetMACFor(firstNonEmpty(macOf, id), o.Stealth), !o.NoHyperV, o.HvSyndbg, o.VBS)
+		windowsEnv(env, kdnetMACFor(firstNonEmpty(macOf, id), o.Stealth), !o.NoHyperV, o.HvSyndbg, o.VBS, o.Stealth)
 		if o.VBS {
 			// qemux hides VT-x from Windows guests by default.
 			env["VMX"] = "Y"
@@ -521,11 +556,21 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	for k, v := range img.Env {
 		env[k] = v
 	}
+	if img.Agent == "isa-serial" {
+		// The agent on COM1 instead of a virtio-serial port, with a 4 KiB
+		// receive FIFO (qfa's patch 0002) for the host's large writes;
+		// the serial console socket stays, unattached.
+		env["SERIAL"] = "none"
+		env["QGA"] = ""
+		env["ARGUMENTS"] += " -chardev socket,id=qfaqga,path=" + runInGuest + "/qga.sock,server=on,wait=off" +
+			" -device isa-serial,chardev=qfaqga,index=0,rx-fifo-size=4096" +
+			" -chardev socket,id=qfacon,path=" + runInGuest + "/serial.sock,server=on,wait=off"
+	}
 	// CPU profile and stealth: their strings (brand, SMBIOS, models) have
 	// spaces, so they go in a config file QEMU reads.
 	var machineCfg string
 	if cpu != nil {
-		cpuEnv(env, cpu, o.VBS)
+		cpuEnv(env, cpu, o.VBS, o.CPUs, cores, threads)
 		machineCfg += cpuConfig(cpu)
 	}
 	if o.Stealth {
@@ -545,10 +590,13 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		env["ARGUMENTS"] += " -readconfig " + runInGuest + "/machine.cfg"
 	}
 	if o.Stealth {
-		args := strings.Join(stealthArgs(ident), "\n") + "\n"
-		if err := os.WriteFile(filepath.Join(dir, "run", "qemu.args"), []byte(args), 0o644); err != nil {
-			cleanup()
-			return nil, err
+		args, blobs := stealthSMBIOS(ident, runInGuest, min(max(o.HotplugPorts, 0), 8), o.Network != "none")
+		blobs["qemu.args"] = []byte(strings.Join(args, "\n") + "\n")
+		for name, b := range blobs {
+			if err := os.WriteFile(filepath.Join(dir, "run", name), b, 0o644); err != nil {
+				cleanup()
+				return nil, err
+			}
 		}
 		env["QFA_ARGS_FILE"] = runInGuest + "/qemu.args"
 	}
@@ -613,7 +661,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		Meta: Meta{
 			ID: id, Name: o.Name, Image: img.Name, OS: img.OS, ContainerID: cid, ContainerName: cname,
 			RAM: o.RAM, CPUs: o.CPUs, Network: o.Network, DiskGiB: o.DiskGiB, CreatedAt: time.Now().UTC(),
-			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg, VBS: o.VBS, Stealth: o.Stealth, CPU: o.CPU, Profile: o.Profile, QemuBuild: o.QemuBuild, HotplugPorts: max(o.HotplugPorts, 0),
+			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg, VBS: o.VBS, Stealth: o.Stealth, CPU: o.CPU, Agent: img.Agent, Profile: o.Profile, QemuBuild: o.QemuBuild, HotplugPorts: max(o.HotplugPorts, 0),
 			RR: rrMode, ReplayOf: replayOf(o), Pinned: o.Pinned,
 		},
 		dir: dir,
@@ -715,6 +763,9 @@ func (m *Manager) attach(ctx context.Context, vm *VM, timeout time.Duration) err
 		return fmt.Errorf("serial: %w", err)
 	}
 	ga := qga.New(filepath.Join(run, "qga.sock"))
+	if vm.Agent == "isa-serial" {
+		ga.SetMaxRequest(qga.SerialRequestMax)
+	}
 	if vm.RR == "record" {
 		// Serial input reaches a recording guest without flow control.
 		con.SetPace(rrConsolePace, rrConsoleDelay)
@@ -1034,7 +1085,10 @@ func hvSerialOpts(vbs bool) string {
 //   - vmcoreinfo, through which the guest's fwcfg driver hands QEMU the
 //     crash dump header for dump-guest-memory -w (kd_dump);
 //   - an empty virtio-scsi controller (qfascsi) for hot-plugged dump disks.
-func windowsEnv(env map[string]string, kdMAC string, hyperV, syndbg, vbs bool) {
+//
+// A stealth VM gets neither the virtio-serial ports (it cannot be a
+// debugger VM) nor, without VBS, COM3.
+func windowsEnv(env map[string]string, kdMAC string, hyperV, syndbg, vbs, stealth bool) {
 	env["HV"] = "N"
 	env["BOOT_MODE"] = "windows"
 	if hyperV {
@@ -1049,15 +1103,19 @@ func windowsEnv(env map[string]string, kdMAC string, hyperV, syndbg, vbs bool) {
 		env["ARGUMENTS"] += " -device vmbus-bridge,irq=15 -device hv-syndbg,host_ip=127.0.0.1,host_port=50000"
 	}
 	env["ARGUMENTS"] += " -chardev socket,id=qfakd,path=" + runInGuest + "/kd.sock,server=on,wait=off" +
-		" -device isa-serial,chardev=qfakd,index=1" +
-		" -chardev socket,id=qfakdh,path=" + runInGuest + "/kdhost.sock,server=on,wait=off" +
-		" -device isa-serial,chardev=qfakdh,index=2" + hvSerialOpts(vbs) +
-		" -device virtio-serial-pci,id=qfaser" +
-		" -chardev socket,id=qfactl,path=" + runInGuest + "/ctl.sock,server=on,wait=off" +
-		" -device virtserialport,bus=qfaser.0,chardev=qfactl,name=org.qfa.kd.0" +
-		" -chardev socket,id=qfafiles,path=" + runInGuest + "/files.sock,server=on,wait=off" +
-		" -device virtserialport,bus=qfaser.0,chardev=qfafiles,name=org.qfa.files.0" +
-		" -device vmcoreinfo" +
+		" -device isa-serial,chardev=qfakd,index=1"
+	if !stealth || vbs {
+		env["ARGUMENTS"] += " -chardev socket,id=qfakdh,path=" + runInGuest + "/kdhost.sock,server=on,wait=off" +
+			" -device isa-serial,chardev=qfakdh,index=2" + hvSerialOpts(vbs)
+	}
+	if !stealth {
+		env["ARGUMENTS"] += " -device virtio-serial-pci,id=qfaser" +
+			" -chardev socket,id=qfactl,path=" + runInGuest + "/ctl.sock,server=on,wait=off" +
+			" -device virtserialport,bus=qfaser.0,chardev=qfactl,name=org.qfa.kd.0" +
+			" -chardev socket,id=qfafiles,path=" + runInGuest + "/files.sock,server=on,wait=off" +
+			" -device virtserialport,bus=qfaser.0,chardev=qfafiles,name=org.qfa.files.0"
+	}
+	env["ARGUMENTS"] += " -device vmcoreinfo" +
 		" -device virtio-scsi-pci,id=qfascsi" +
 		" -netdev stream,id=qfakdn,server=on,addr.type=unix,addr.path=" + runInGuest + "/kdnet.sock" +
 		" -device e1000e,netdev=qfakdn,mac=" + kdMAC

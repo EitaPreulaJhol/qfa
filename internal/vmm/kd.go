@@ -56,6 +56,7 @@ var (
 	kdOpenedRe   = regexp.MustCompile(`Waiting to reconnect|Kernel Debugger connection established`)
 	kdLinkedRe   = regexp.MustCompile(`Kernel Debugger connection established|Connected to target \S+ on port`)
 	kdnetBusRe   = regexp.MustCompile(`busparams=(\d+\.\d+\.\d+), Intel\(R\) 82574L`)
+	kdnetLocRe   = regexp.MustCompile(`PCI bus (\d+), device (\d+), function (\d+)`)
 	kdBugcheckRe = regexp.MustCompile(`Fatal System Error: (0x[0-9A-Fa-f]+)`)
 	kdExitRe     = regexp.MustCompile(`\[qfa-winhelper\] debugger exited`)
 )
@@ -501,6 +502,9 @@ func (m *Manager) kdVMs(targetID, debuggerID string) (tvm, dvm *VM, err error) {
 		if v.OS != "windows" {
 			return nil, nil, fmt.Errorf("VM %s is not a Windows VM", v.ID)
 		}
+	}
+	if dvm.Stealth {
+		return nil, nil, fmt.Errorf("VM %s is a stealth VM: it has no channel for kd's console (virtio-serial) and cannot be a debugger VM; use a windows-11-dbg VM", dvm.ID)
 	}
 	if tvm.kdSessionOf(hv) != nil {
 		return nil, nil, fmt.Errorf("kd is already attached to this VM's %s; use kd_detach first", strings.TrimSpace(kdWhat(hv)))
@@ -962,6 +966,9 @@ func (m *Manager) KDConfigure(ctx context.Context, id, transport string) (string
 	if vm.kdSession() != nil {
 		return "", errors.New("kd is attached; kd_detach first")
 	}
+	if transport == "" {
+		transport = "com"
+	}
 	g := vm.QGA()
 	run := func(path string, args ...string) (string, error) {
 		res, err := g.Exec(ctx, path, args, nil, 16384)
@@ -986,13 +993,25 @@ func (m *Manager) KDConfigure(ctx context.Context, id, transport string) (string
 		if !vm.NoHyperV {
 			return "", errors.New("KDNET needs a VM created with no_hyperv=true: with Hyper-V enlightenments Windows routes KDNET to the hypervisor's synthetic debugger, which QEMU does not provide (the e1000e stays with the normal driver and kd never connects)")
 		}
-		out, err := run(`C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\kdnet.exe`)
-		if err != nil {
-			return "", err
-		}
-		mm := kdnetBusRe.FindStringSubmatch(out)
-		if mm == nil {
-			return "", fmt.Errorf("kdnet.exe does not list the e1000e NIC:\n%s", out)
+		var mm []string
+		if out, err := run(`C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\kdnet.exe`); err == nil {
+			if mm = kdnetBusRe.FindStringSubmatch(out); mm == nil {
+				return "", fmt.Errorf("kdnet.exe does not list the e1000e NIC:\n%s", out)
+			}
+		} else {
+			// No Debugging Tools (a stealth image): the KDNET NIC's PCI
+			// location, found by its MAC.
+			mac := strings.ToUpper(strings.ReplaceAll(kdnetMACFor(vm.macID(), vm.Stealth), ":", "-"))
+			out, err := run(`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, "-NoProfile", "-Command",
+				`$a = Get-NetAdapter | Where-Object MacAddress -eq '`+mac+`'; if ($a) { (Get-PnpDeviceProperty -InstanceId $a.PnpDeviceID -KeyName DEVPKEY_Device_LocationInfo).Data }`)
+			if err != nil {
+				return "", err
+			}
+			l := kdnetLocRe.FindStringSubmatch(out)
+			if l == nil {
+				return "", fmt.Errorf("the KDNET NIC (%s) has no PCI location: %q", mac, out)
+			}
+			mm = []string{"", l[1] + "." + l[2] + "." + l[3]}
 		}
 		if _, err := run(bcd, "/dbgsettings", "net", "hostip:"+kdnetHostIP, fmt.Sprintf("port:%d", kdnetPort), "key:"+kdnetKey); err != nil {
 			return "", err
@@ -1027,6 +1046,10 @@ func (m *Manager) KDConfigure(ctx context.Context, id, transport string) (string
 		log.WriteString("KDNET over the Hyper-V synthetic debugger (hv-syndbg)")
 	default:
 		return "", errors.New(`transport must be "com", "net" or "syndbg"`)
+	}
+	// Images with debugging off (stealth) need it on.
+	if _, err := run(bcd, "/debug", "on"); err != nil {
+		return "", err
 	}
 	if _, err := run(`C:\Windows\System32\shutdown.exe`, "/r", "/t", "0"); err != nil {
 		return "", err

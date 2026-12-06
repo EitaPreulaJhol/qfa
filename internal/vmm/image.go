@@ -34,6 +34,10 @@ type CommitOptions struct {
 	Name        string
 	Description string
 	Timeout     time.Duration // for the guest to power off
+	// Stealth and Agent set the image's fields of the same names (an image
+	// the guest was stripped of virtio drivers in, its agent on COM1).
+	Stealth bool
+	Agent   string
 }
 
 // CommitImage powers the VM off (ACPI), then flattens its disk (base image
@@ -57,6 +61,12 @@ func (m *Manager) CommitImage(ctx context.Context, id string, o CommitOptions) (
 	if o.Timeout <= 0 {
 		o.Timeout = 2 * time.Minute
 	}
+	if o.Agent != "" && o.Agent != "isa-serial" && o.Agent != "virtio-serial" {
+		return nil, fmt.Errorf(`agent must be "virtio-serial" or "isa-serial"`)
+	}
+	if o.Agent == "virtio-serial" {
+		o.Agent = ""
+	}
 
 	if err := m.powerOff(ctx, vm, o.Timeout); err != nil {
 		return nil, err
@@ -75,6 +85,10 @@ func (m *Manager) CommitImage(ctx context.Context, id string, o CommitOptions) (
 	meta.Name, meta.File, meta.VirtualSize = o.Name, "", 0
 	meta.Description = o.Description
 	meta.Parent = parent.Name
+	meta.Stealth = meta.Stealth || o.Stealth
+	if o.Agent != "" {
+		meta.Agent = o.Agent
+	}
 	b, _ := json.MarshalIndent(meta, "", "  ")
 	if err := os.WriteFile(filepath.Join(m.cfg.Root, "images", o.Name+".json"), b, 0o644); err != nil {
 		_ = os.Remove(tmp)

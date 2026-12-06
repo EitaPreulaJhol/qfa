@@ -7,6 +7,8 @@ import (
 	"math/rand/v2"
 	"os"
 	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -15,20 +17,23 @@ import (
 // A CPU profile presents a real processor: QEMU's named model of its
 // microarchitecture, i.e. that generation's instruction set (checked with
 // "enforce": the VM does not start if the host lacks one of them, rather
-// than silently dropping it), with the part's brand string, family, model
-// and stepping. Under KVM a guest gets at most the host's instructions and
-// its vendor, so the profiles a host can run are those of its vendor and
-// generation or older.
+// than silently dropping it), with the part's brand string, family, model,
+// stepping, core and thread layout and caches. Under KVM a guest gets at
+// most the host's instructions and its vendor, so the profiles a host can
+// run are those of its vendor and generation or older; and the TSC runs at
+// the host's frequency (no TSC scaling before Skylake), so a profile whose
+// brand string names the host's clock is the convincing one.
 //
 // Stealth removes what only virtual machines have: the CPUID hypervisor bit
 // and KVM signature, the Hyper-V enlightenments, QEMU's SMBIOS and ACPI
 // strings (WAET, fw_cfg's QEMU0002, the BOCHS/BXPC table ids, via qfa's
 // QEMU patch 0003), virtio storage, network and RNG, QEMU's USB and PCIe
 // root port ids, the disk's "QEMU HARDDISK", 52:54:00 MACs, pvpanic and the
-// monitor's EDID. In their place a plausible desktop or workstation of the
-// CPU's era: OEM, model, BIOS, board and chassis serials, memory, a SATA
-// disk of a real model. The identity derives from the VM id (a clone keeps
-// its source's), so it is stable across restarts.
+// "QEMU Monitor". In their place a plausible desktop or workstation of the
+// CPU's era: OEM, model, BIOS, board and chassis serials, memory modules,
+// caches, ports, slots, sensors, a SATA disk and a monitor of real models.
+// The identity derives from the VM id (a clone keeps its source's), so it
+// is stable across restarts.
 
 // CPUProfile is a processor a VM can present.
 type CPUProfile struct {
@@ -42,10 +47,21 @@ type CPUProfile struct {
 	MHz      int    `json:"mhz"`
 	Cores    int    `json:"cores"`
 	Threads  int    `json:"threads"`
+	L3KB     int    `json:"l3_kb"`
 	Kind     string `json:"kind"` // desktop, workstation
+	gen      int    // 1 Westmere, 2 Sandy Bridge, 3 Ivy Bridge, 4 Haswell, 5 Broadwell
+	socket   byte   // SMBIOS processor upgrade (socket)
+	family   byte   // SMBIOS processor family
 	memory   string // DDR3, DDR4
 	systems  []oemSystem
 }
+
+// SMBIOS processor families and sockets.
+const (
+	famXeon, famI7, famI5           = 0xB3, 0xC6, 0xCD
+	lga1366, lga1155, lga2011       = 0x20, 0x24, 0x26
+	lga1150, lga2011v3, socketOther = 0x2D, 0x39, 0x01
+)
 
 // oemSystem is a real machine the SMBIOS describes.
 type oemSystem struct {
@@ -62,60 +78,98 @@ type oemSystem struct {
 	chassisTower bool
 }
 
+var (
+	dellT3500  = oemSystem{oem: "dell", product: "Precision WorkStation T3500", board: "09KPNV", biosVersion: "A17", biosDate: "08/29/2013", biosRelease: "17.0", oemTable: "WN09   ", chassisTower: true}
+	asusX58    = oemSystem{oem: "asus", board: "P6X58D-E", biosVersion: "0701", biosDate: "11/22/2010", biosRelease: "8.15", oemTable: "OEMXSDT ", chassisTower: true}
+	asusX79    = oemSystem{oem: "asus", board: "P9X79", biosVersion: "4801", biosDate: "08/07/2014", biosRelease: "4.6", oemTable: "A M I   ", chassisTower: true}
+	dell990    = oemSystem{oem: "dell", product: "OptiPlex 990", board: "0VNP2H", biosVersion: "A23", biosDate: "11/02/2017", biosRelease: "4.6", oemTable: "CBX3   "}
+	lenovoM91p = oemSystem{oem: "lenovo", product: "4518A1U", family: "ThinkCentre M91p", version: "ThinkCentre M91p", board: "LENOVO", biosVersion: "9HKT61AUS", biosDate: "03/20/2013", biosRelease: "1.97", oemTable: "TC-9H   "}
+	dell7010   = oemSystem{oem: "dell", product: "OptiPlex 7010", board: "0GY6Y8", biosVersion: "A29", biosDate: "06/28/2018", biosRelease: "4.6", oemTable: "CBX3   "}
+	hp8300     = oemSystem{oem: "hp", product: "HP Compaq Elite 8300 SFF", sku: "QV996AV", board: "3397", biosVersion: "K01 v03.06", biosDate: "03/05/2018", biosRelease: "3.6", oemTable: "SLIC-BPC"}
+	lenovoM92p = oemSystem{oem: "lenovo", product: "3238C6U", family: "ThinkCentre M92p", version: "ThinkCentre M92p", board: "MAHOBAY", biosVersion: "9SKT9BAUS", biosDate: "03/07/2018", biosRelease: "1.155", oemTable: "TC-9S   "}
+	dell9020   = oemSystem{oem: "dell", product: "OptiPlex 9020", board: "0PC5F7", biosVersion: "A25", biosDate: "05/30/2019", biosRelease: "4.6", oemTable: "CBX3   "}
+	hp800g1    = oemSystem{oem: "hp", product: "HP EliteDesk 800 G1 SFF", sku: "C8N26AV", board: "18E7", biosVersion: "L01 v02.75", biosDate: "05/04/2018", biosRelease: "2.75", oemTable: "SLIC-BPC"}
+	lenovoM93p = oemSystem{oem: "lenovo", product: "10A7S0J300", family: "ThinkCentre M93p", version: "ThinkCentre M93p", board: "SHARKBAY", biosVersion: "FBKTD8AUS", biosDate: "04/11/2019", biosRelease: "1.216", oemTable: "TC-FB   "}
+	dell5810   = oemSystem{oem: "dell", product: "Precision Tower 5810", board: "0K240Y", biosVersion: "A34", biosDate: "10/14/2019", biosRelease: "65.34", oemTable: "CBX3   ", chassisTower: true}
+	hpZ440     = oemSystem{oem: "hp", product: "HP Z440 Workstation", sku: "G1X55AV", board: "212B", biosVersion: "M60 v02.51", biosDate: "08/20/2019", biosRelease: "2.51", oemTable: "SLIC-WKS", chassisTower: true}
+	asusZ97    = oemSystem{oem: "asus", board: "Z97-A", biosVersion: "2801", biosDate: "11/11/2015", biosRelease: "4.6", oemTable: "A M I   ", chassisTower: true}
+	dell7810   = oemSystem{oem: "dell", product: "Precision Tower 7810", board: "0GWHMW", biosVersion: "A33", biosDate: "08/06/2019", biosRelease: "65.33", oemTable: "CBX3   ", chassisTower: true}
+	hpZ640     = oemSystem{oem: "hp", product: "HP Z640 Workstation", sku: "T4K59AV", board: "212A", biosVersion: "M60 v02.51", biosDate: "08/20/2019", biosRelease: "2.51", oemTable: "SLIC-WKS", chassisTower: true}
+	asusX99    = oemSystem{oem: "asus", board: "X99-A II", biosVersion: "1902", biosDate: "11/29/2017", biosRelease: "5.11", oemTable: "A M I   ", chassisTower: true}
+)
+
 var cpuProfiles = []CPUProfile{
+	{Name: "westmere-i7-970", Brand: "Intel(R) Core(TM) i7 CPU         970  @ 3.20GHz", Vendor: "GenuineIntel", Model: "Westmere-IBRS",
+		Family: 6, ModelNo: 44, Stepping: 2, MHz: 3200, Cores: 6, Threads: 12, L3KB: 12288, Kind: "desktop", gen: 1, socket: lga1366, family: famI7, memory: "DDR3",
+		systems: []oemSystem{dellT3500, asusX58}},
 	{Name: "westmere-i7-980x", Brand: "Intel(R) Core(TM) i7 CPU       X 980  @ 3.33GHz", Vendor: "GenuineIntel", Model: "Westmere-IBRS",
-		Family: 6, ModelNo: 44, Stepping: 2, MHz: 3333, Cores: 6, Threads: 12, Kind: "desktop", memory: "DDR3",
-		systems: []oemSystem{
-			{oem: "dell", product: "Precision WorkStation T3500", board: "09KPNV", biosVersion: "A17", biosDate: "08/29/2013", biosRelease: "17.0", oemTable: "WN09   ", chassisTower: true},
-			{oem: "asus", board: "P6X58D-E", biosVersion: "0701", biosDate: "11/22/2010", biosRelease: "8.15", oemTable: "OEMXSDT ", chassisTower: true},
-		}},
+		Family: 6, ModelNo: 44, Stepping: 2, MHz: 3333, Cores: 6, Threads: 12, L3KB: 12288, Kind: "desktop", gen: 1, socket: lga1366, family: famI7, memory: "DDR3",
+		systems: []oemSystem{dellT3500, asusX58}},
 	{Name: "sandybridge-i7-2600", Brand: "Intel(R) Core(TM) i7-2600 CPU @ 3.40GHz", Vendor: "GenuineIntel", Model: "SandyBridge-IBRS",
-		Family: 6, ModelNo: 42, Stepping: 7, MHz: 3400, Cores: 4, Threads: 8, Kind: "desktop", memory: "DDR3",
-		systems: []oemSystem{
-			{oem: "dell", product: "OptiPlex 990", board: "0VNP2H", biosVersion: "A23", biosDate: "11/02/2017", biosRelease: "4.6", oemTable: "CBX3   "},
-			{oem: "lenovo", product: "4518A1U", family: "ThinkCentre M91p", version: "ThinkCentre M91p", board: "LENOVO", biosVersion: "9HKT61AUS", biosDate: "03/20/2013", biosRelease: "1.97", oemTable: "TC-9H   "},
-		}},
+		Family: 6, ModelNo: 42, Stepping: 7, MHz: 3400, Cores: 4, Threads: 8, L3KB: 8192, Kind: "desktop", gen: 2, socket: lga1155, family: famI7, memory: "DDR3",
+		systems: []oemSystem{dell990, lenovoM91p}},
+	{Name: "sandybridge-i7-3930k", Brand: "Intel(R) Core(TM) i7-3930K CPU @ 3.20GHz", Vendor: "GenuineIntel", Model: "SandyBridge-IBRS",
+		Family: 6, ModelNo: 45, Stepping: 7, MHz: 3200, Cores: 6, Threads: 12, L3KB: 12288, Kind: "desktop", gen: 2, socket: lga2011, family: famI7, memory: "DDR3",
+		systems: []oemSystem{asusX79}},
+	{Name: "ivybridge-i5-3470", Brand: "Intel(R) Core(TM) i5-3470 CPU @ 3.20GHz", Vendor: "GenuineIntel", Model: "IvyBridge-IBRS",
+		Family: 6, ModelNo: 58, Stepping: 9, MHz: 3200, Cores: 4, Threads: 4, L3KB: 6144, Kind: "desktop", gen: 3, socket: lga1155, family: famI5, memory: "DDR3",
+		systems: []oemSystem{dell7010, hp8300, lenovoM92p}},
 	{Name: "ivybridge-i5-3570", Brand: "Intel(R) Core(TM) i5-3570 CPU @ 3.40GHz", Vendor: "GenuineIntel", Model: "IvyBridge-IBRS",
-		Family: 6, ModelNo: 58, Stepping: 9, MHz: 3400, Cores: 4, Threads: 4, Kind: "desktop", memory: "DDR3",
-		systems: []oemSystem{
-			{oem: "dell", product: "OptiPlex 7010", board: "0GY6Y8", biosVersion: "A29", biosDate: "06/28/2018", biosRelease: "4.6", oemTable: "CBX3   "},
-			{oem: "hp", product: "HP Compaq Elite 8300 SFF", sku: "QV996AV", board: "3397", biosVersion: "K01 v03.06", biosDate: "03/05/2018", biosRelease: "3.6", oemTable: "SLIC-BPC"},
-		}},
+		Family: 6, ModelNo: 58, Stepping: 9, MHz: 3400, Cores: 4, Threads: 4, L3KB: 6144, Kind: "desktop", gen: 3, socket: lga1155, family: famI5, memory: "DDR3",
+		systems: []oemSystem{dell7010, hp8300}},
+	{Name: "haswell-i5-4570", Brand: "Intel(R) Core(TM) i5-4570 CPU @ 3.20GHz", Vendor: "GenuineIntel", Model: "Haswell-noTSX-IBRS",
+		Family: 6, ModelNo: 60, Stepping: 3, MHz: 3200, Cores: 4, Threads: 4, L3KB: 6144, Kind: "desktop", gen: 4, socket: lga1150, family: famI5, memory: "DDR3",
+		systems: []oemSystem{dell9020, hp800g1, lenovoM93p}},
 	{Name: "haswell-i7-4790", Brand: "Intel(R) Core(TM) i7-4790 CPU @ 3.60GHz", Vendor: "GenuineIntel", Model: "Haswell-noTSX-IBRS",
-		Family: 6, ModelNo: 60, Stepping: 3, MHz: 3600, Cores: 4, Threads: 8, Kind: "desktop", memory: "DDR3",
-		systems: []oemSystem{
-			{oem: "dell", product: "OptiPlex 9020", board: "0PC5F7", biosVersion: "A25", biosDate: "05/30/2019", biosRelease: "4.6", oemTable: "CBX3   "},
-			{oem: "hp", product: "HP EliteDesk 800 G1 SFF", sku: "C8N26AV", board: "18E7", biosVersion: "L01 v02.75", biosDate: "05/04/2018", biosRelease: "2.75", oemTable: "SLIC-BPC"},
-			{oem: "lenovo", product: "10A7S0J300", family: "ThinkCentre M93p", version: "ThinkCentre M93p", board: "SHARKBAY", biosVersion: "FBKTD8AUS", biosDate: "04/11/2019", biosRelease: "1.216", oemTable: "TC-FB   "},
-		}},
+		Family: 6, ModelNo: 60, Stepping: 3, MHz: 3600, Cores: 4, Threads: 8, L3KB: 8192, Kind: "desktop", gen: 4, socket: lga1150, family: famI7, memory: "DDR3",
+		systems: []oemSystem{dell9020, hp800g1, lenovoM93p}},
+	{Name: "haswell-xeon-e5-2667v3", Brand: "Intel(R) Xeon(R) CPU E5-2667 v3 @ 3.20GHz", Vendor: "GenuineIntel", Model: "Haswell-noTSX-IBRS",
+		Family: 6, ModelNo: 63, Stepping: 2, MHz: 3200, Cores: 8, Threads: 16, L3KB: 20480, Kind: "workstation", gen: 4, socket: lga2011v3, family: famXeon, memory: "DDR4",
+		systems: []oemSystem{dell5810, hpZ440}},
 	{Name: "haswell-xeon-e5-2680v3", Brand: "Intel(R) Xeon(R) CPU E5-2680 v3 @ 2.50GHz", Vendor: "GenuineIntel", Model: "Haswell-noTSX-IBRS",
-		Family: 6, ModelNo: 63, Stepping: 2, MHz: 2500, Cores: 12, Threads: 24, Kind: "workstation", memory: "DDR4",
-		systems: []oemSystem{
-			{oem: "dell", product: "Precision Tower 5810", board: "0K240Y", biosVersion: "A34", biosDate: "10/14/2019", biosRelease: "65.34", oemTable: "CBX3   ", chassisTower: true},
-			{oem: "hp", product: "HP Z440 Workstation", sku: "G1X55AV", board: "212B", biosVersion: "M60 v02.51", biosDate: "08/20/2019", biosRelease: "2.51", oemTable: "SLIC-WKS", chassisTower: true},
-		}},
+		Family: 6, ModelNo: 63, Stepping: 2, MHz: 2500, Cores: 12, Threads: 24, L3KB: 30720, Kind: "workstation", gen: 4, socket: lga2011v3, family: famXeon, memory: "DDR4",
+		systems: []oemSystem{dell5810, hpZ440}},
 	{Name: "broadwell-i7-5775c", Brand: "Intel(R) Core(TM) i7-5775C CPU @ 3.30GHz", Vendor: "GenuineIntel", Model: "Broadwell-noTSX-IBRS",
-		Family: 6, ModelNo: 71, Stepping: 1, MHz: 3300, Cores: 4, Threads: 8, Kind: "desktop", memory: "DDR3",
-		systems: []oemSystem{
-			{oem: "asus", board: "Z97-A", biosVersion: "2801", biosDate: "11/11/2015", biosRelease: "4.6", oemTable: "A M I   ", chassisTower: true},
-		}},
+		Family: 6, ModelNo: 71, Stepping: 1, MHz: 3300, Cores: 4, Threads: 8, L3KB: 6144, Kind: "desktop", gen: 5, socket: lga1150, family: famI7, memory: "DDR3",
+		systems: []oemSystem{asusZ97}},
 	{Name: "broadwell-xeon-e5-2690v4", Brand: "Intel(R) Xeon(R) CPU E5-2690 v4 @ 2.60GHz", Vendor: "GenuineIntel", Model: "Broadwell-noTSX-IBRS",
-		Family: 6, ModelNo: 79, Stepping: 1, MHz: 2600, Cores: 14, Threads: 28, Kind: "workstation", memory: "DDR4",
-		systems: []oemSystem{
-			{oem: "dell", product: "Precision Tower 7810", board: "0GWHMW", biosVersion: "A33", biosDate: "08/06/2019", biosRelease: "65.33", oemTable: "CBX3   ", chassisTower: true},
-			{oem: "hp", product: "HP Z640 Workstation", sku: "T4K59AV", board: "212A", biosVersion: "M60 v02.51", biosDate: "08/20/2019", biosRelease: "2.51", oemTable: "SLIC-WKS", chassisTower: true},
-			{oem: "asus", board: "X99-A II", biosVersion: "1902", biosDate: "11/29/2017", biosRelease: "5.11", oemTable: "A M I   ", chassisTower: true},
-		}},
+		Family: 6, ModelNo: 79, Stepping: 1, MHz: 2600, Cores: 14, Threads: 28, L3KB: 35840, Kind: "workstation", gen: 5, socket: lga2011v3, family: famXeon, memory: "DDR4",
+		systems: []oemSystem{dell7810, hpZ640, asusX99}},
 }
 
-// hostSystems describe the machine of a VM that keeps the host's CPU.
-var hostSystems = []oemSystem{
-	{oem: "asus", board: "PRIME B250M-A", biosVersion: "1205", biosDate: "05/11/2018", biosRelease: "5.12", oemTable: "A M I   ", chassisTower: true},
-	{oem: "dell", product: "Precision 3630 Tower", board: "0NNNCT", biosVersion: "2.15.0", biosDate: "06/21/2022", biosRelease: "2.15", oemTable: "CBX3   ", chassisTower: true},
+// CPUProfileInfo is a profile as it would run on this host.
+type CPUProfileInfo struct {
+	CPUProfile
+	RunsHere   bool   `json:"runs_here"`
+	HostClock  bool   `json:"matches_host_clock"`
+	VCPUs      int    `json:"vcpus"`
+	Topology   string `json:"topology"`
+	AutoPicked bool   `json:"stealth_default,omitempty"`
+	Note       string `json:"note,omitempty"`
 }
 
-// CPUProfiles lists the CPU profiles.
-func CPUProfiles() []CPUProfile { return cpuProfiles }
+// CPUProfiles lists the CPU profiles, as they would run on this host.
+func CPUProfiles() []CPUProfileInfo {
+	h := hostCPU()
+	auto := autoProfile(h)
+	var out []CPUProfileInfo
+	for i := range cpuProfiles {
+		p := &cpuProfiles[i]
+		n, c, t := topology(p, 0, h.threads)
+		in := CPUProfileInfo{CPUProfile: *p, RunsHere: runsOn(p, h) == nil, HostClock: clockMatches(p, h),
+			VCPUs: n, Topology: fmt.Sprintf("1 socket, %d cores, %d threads each", c, t), AutoPicked: p == auto}
+		if err := runsOn(p, h); err != nil {
+			in.Note = err.Error()
+		} else if !in.HostClock && h.mhz > 0 {
+			in.Note = fmt.Sprintf("the guest measures the host's %d MHz, not the brand string's %d", h.mhz, p.MHz)
+		}
+		if n < p.Threads {
+			in.Note = strings.TrimPrefix(in.Note+fmt.Sprintf("; the host has %d threads, fewer than the part's %d", h.threads, p.Threads), "; ")
+		}
+		out = append(out, in)
+	}
+	return out
+}
 
 // HostCPUBrand is the host's CPU, as its vendor and brand.
 func HostCPUBrand() string {
@@ -131,8 +185,8 @@ func cpuProfile(name string) (*CPUProfile, error) {
 	for i := range cpuProfiles {
 		if cpuProfiles[i].Name == name {
 			p := &cpuProfiles[i]
-			if v := hostCPU().vendor; v != "" && v != p.Vendor {
-				return nil, fmt.Errorf("cpu %s is a %s part; under KVM a guest can only present the host's vendor (%s)", name, p.Vendor, v)
+			if err := runsOn(p, hostCPU()); err != nil {
+				return nil, fmt.Errorf("cpu %s: %w", name, err)
 			}
 			return p, nil
 		}
@@ -144,44 +198,177 @@ func cpuProfile(name string) (*CPUProfile, error) {
 	return nil, fmt.Errorf("unknown cpu %q; one of: %s", name, strings.Join(names, ", "))
 }
 
-type hostCPUInfo struct{ vendor, brand string }
+func runsOn(p *CPUProfile, h hostCPUInfo) error {
+	if h.vendor != "" && h.vendor != p.Vendor {
+		return fmt.Errorf("a %s part; under KVM a guest can only present the host's vendor (%s)", p.Vendor, h.vendor)
+	}
+	if h.gen > 0 && p.gen > h.gen {
+		return fmt.Errorf("a newer generation than the host's %s: the host lacks its instructions", h.brand)
+	}
+	return nil
+}
 
-// hostCPU reads the host's CPU vendor and brand (the container shares the
-// host's /proc/cpuinfo).
+func clockMatches(p *CPUProfile, h hostCPUInfo) bool {
+	return h.mhz > 0 && p.MHz >= h.mhz-50 && p.MHz <= h.mhz+50
+}
+
+// autoProfile is the profile a stealth VM without cpu= presents: one the
+// host runs, whose clock is the host's (the guest measures the TSC), a
+// desktop of the newest generation; nil when none fits (keep the host's
+// CPU).
+func autoProfile(h hostCPUInfo) *CPUProfile {
+	var best *CPUProfile
+	score := func(p *CPUProfile) int {
+		s := p.gen
+		if clockMatches(p, h) {
+			s += 100
+		}
+		if p.Kind == "desktop" {
+			s += 10 // lighter: a workstation takes the host's every thread
+		}
+		return s
+	}
+	for i := range cpuProfiles {
+		p := &cpuProfiles[i]
+		if runsOn(p, h) != nil || h.vendor == "" {
+			continue
+		}
+		if best == nil || score(p) > score(best) {
+			best = p
+		}
+	}
+	return best
+}
+
+// topology lays out a profile's vCPUs: its cores and threads (cpus 0: all
+// of them), as many as the host's threads allow.
+func topology(p *CPUProfile, cpus, hostThreads int) (n, cores, threads int) {
+	tpc := max(p.Threads/max(p.Cores, 1), 1)
+	if cpus <= 0 {
+		cores = p.Cores
+		if hostThreads > 0 && cores*tpc > hostThreads {
+			cores = max(hostThreads/tpc, 1)
+		}
+		return cores * tpc, cores, tpc
+	}
+	if cpus%tpc == 0 {
+		return cpus, cpus / tpc, tpc
+	}
+	return cpus, cpus, 1
+}
+
+type hostCPUInfo struct {
+	vendor, brand string
+	model, gen    int
+	mhz, l3KB     int
+	threads       int
+}
+
+// hostGens maps Intel family 6 models to the profiles' generations.
+var hostGens = map[int]int{
+	26: 1, 30: 1, 31: 1, 46: 1, 37: 1, 44: 1, 47: 1, // Nehalem, Westmere
+	42: 2, 45: 2, // Sandy Bridge
+	58: 3, 62: 3, // Ivy Bridge
+	60: 4, 63: 4, 69: 4, 70: 4, // Haswell
+	61: 5, 71: 5, 79: 5, 86: 5, // Broadwell
+}
+
+var ghzRe = regexp.MustCompile(`@ ([0-9.]+)GHz`)
+
+// hostCPU reads the host's CPU (the container shares the host's
+// /proc/cpuinfo).
 func hostCPU() hostCPUInfo {
+	h := hostCPUInfo{threads: runtime.NumCPU()}
 	b, err := os.ReadFile("/proc/cpuinfo")
 	if err != nil {
-		return hostCPUInfo{}
+		return h
 	}
-	var h hostCPUInfo
-	for _, l := range strings.Split(string(b), "\n") {
+	first, _, _ := strings.Cut(string(b), "\n\n")
+	for _, l := range strings.Split(first, "\n") {
 		k, v, ok := strings.Cut(l, ":")
 		if !ok {
 			continue
 		}
+		v = strings.TrimSpace(v)
 		switch strings.TrimSpace(k) {
 		case "vendor_id":
-			h.vendor = strings.TrimSpace(v)
+			h.vendor = v
 		case "model name":
-			h.brand = strings.TrimSpace(v)
-		}
-		if h.vendor != "" && h.brand != "" {
-			break
+			h.brand = v
+		case "model":
+			h.model, _ = strconv.Atoi(v)
+		case "cache size":
+			h.l3KB, _ = strconv.Atoi(strings.TrimSuffix(v, " KB"))
 		}
 	}
+	if h.vendor == "GenuineIntel" {
+		h.gen = hostGens[h.model]
+		if h.gen == 0 && h.model > 79 {
+			h.gen = 6 // Skylake or newer
+		}
+	}
+	h.mhz = brandMHz(h.brand)
 	return h
 }
 
-// cpuEnv sets a profile's model and flags: its microarchitecture with
-// enforce, family/model/stepping, VT-x for VBS (named models lack it). The
-// brand string has spaces: it goes in the VM's config file (cpuConfig).
-func cpuEnv(env map[string]string, p *CPUProfile, vbs bool) {
+func brandMHz(brand string) int {
+	if m := ghzRe.FindStringSubmatch(brand); m != nil {
+		if g, err := strconv.ParseFloat(m[1], 64); err == nil {
+			return int(g*1000 + 0.5)
+		}
+	}
+	return 0
+}
+
+// hostProfile describes the host's own CPU for a stealth VM that keeps it
+// (cpu=host).
+func hostProfile(h hostCPUInfo) *CPUProfile {
+	p := &CPUProfile{Name: "host", Brand: h.brand, Vendor: h.vendor, MHz: h.mhz, Cores: max(h.threads/2, 1), Threads: max(h.threads, 1),
+		L3KB: h.l3KB, Kind: "workstation", gen: h.gen, socket: socketOther, family: famI7, memory: "DDR4",
+		systems: []oemSystem{asusX99, dell7810}}
+	if strings.Contains(h.brand, "Xeon") {
+		p.family = famXeon
+	}
+	if h.model == 63 || h.model == 79 {
+		p.socket = lga2011v3
+	}
+	if p.Brand == "" {
+		p.Brand = "Intel(R) Xeon(R) CPU E5-2667 v3 @ 3.20GHz"
+	}
+	if p.MHz == 0 {
+		p.MHz = 3200
+	}
+	if p.L3KB == 0 {
+		p.L3KB = 20480
+	}
+	return p
+}
+
+// cpuEnv sets a profile's model, flags and topology: its microarchitecture
+// with enforce, family/model/stepping, VT-x for VBS (named models lack it).
+// The brand string has spaces: it goes in the VM's config file (cpuConfig).
+func cpuEnv(env map[string]string, p *CPUProfile, vbs bool, n, cores, threads int) {
 	env["CPU_MODEL"] = p.Model
-	flags := fmt.Sprintf("enforce,family=%d,model=%d,stepping=%d", p.Family, p.ModelNo, p.Stepping)
+	// QEMU's models without cache data claim 4 MiB of L2 per core and
+	// 16 MiB of L3 (patch 0003's x-l*-cache-*: the part's own).
+	flags := fmt.Sprintf("enforce,family=%d,model=%d,stepping=%d,x-l2-cache-kb=256,x-l2-cache-ways=8,x-l3-cache-kb=%d,x-l3-cache-ways=%d",
+		p.Family, p.ModelNo, p.Stepping, p.L3KB, l3Ways(p.L3KB))
 	if vbs {
 		flags += ",+vmx"
 	}
 	env["CPU_FLAGS"] = joinFlags(env["CPU_FLAGS"], flags)
+	env["SMP"] = fmt.Sprintf("%d,sockets=1,dies=1,cores=%d,threads=%d", n, cores, threads)
+}
+
+// l3Ways is the associativity of an Intel L3 of the era by its size.
+func l3Ways(kb int) int {
+	switch {
+	case kb <= 6144:
+		return 12
+	case kb >= 20480:
+		return 20
+	}
+	return 16
 }
 
 func cpuConfig(p *CPUProfile) string {
@@ -203,10 +390,10 @@ func joinFlags(a, b string) string {
 // identity is what a stealth VM's firmware and devices say about it.
 type identity struct {
 	sys                                oemSystem
+	cpu                                *CPUProfile
+	cores                              int
 	manufacturer, boardMfr, biosVendor string
 	serial, boardSerial, uuid          string
-	brand                              string
-	mhz                                int
 	memMfr, memPart, memSerial         string
 	memSpeed                           int
 	disk                               diskModel
@@ -214,6 +401,9 @@ type identity struct {
 	mac, kdnetMAC                      string
 	oemID                              string
 	subsysVendor, subsysID             int // PCI subsystem of the board's devices
+	monitor                            monitorModel
+	monitorSerial                      string
+	monitorSerialNr                    uint32
 }
 
 type diskModel struct {
@@ -233,7 +423,21 @@ var diskModels = []diskModel{
 	{model: "INTEL SSDSC2BB480G6", firmware: "G2010150", serial: "BTWA########480BGN", gb: 480, ssd: true, era: "DDR4"},
 }
 
-// Locally administered-free OUIs of the NICs these machines ship with.
+// monitorModel is the display the EDID describes (1920x1080).
+type monitorModel struct {
+	vendor, name, serial string // serial: pattern
+	model                uint32
+	year, wMM, hMM       int
+}
+
+var monitors = map[string]monitorModel{
+	"dell":   {vendor: "DEL", name: "DELL P2414H", serial: "?????4#?###L", model: 0xA0A2, year: 2014, wMM: 527, hMM: 296},
+	"hp":     {vendor: "HWP", name: "HP E231", serial: "3CQ#######", model: 0x3070, year: 2013, wMM: 509, hMM: 286},
+	"lenovo": {vendor: "LEN", name: "LEN T2324pA", serial: "V5#?####", model: 0x60A6, year: 2014, wMM: 509, hMM: 286},
+	"asus":   {vendor: "ACI", name: "VS248", serial: "D#LMQS######", model: 0x249A, year: 2013, wMM: 531, hMM: 299},
+}
+
+// OUIs of the NICs these machines ship with.
 var ouis = map[string][]string{
 	"dell":   {"B8:CA:3A", "F8:B1:56", "18:66:DA", "D4:BE:D9"},
 	"hp":     {"3C:D9:2B", "9C:8E:99", "A0:D3:C1", "70:5A:0F"},
@@ -273,35 +477,20 @@ func macFrom(r *rand.Rand, oui string) string {
 	return fmt.Sprintf("%s:%02X:%02X:%02X", oui, r.IntN(256), r.IntN(256), r.IntN(256))
 }
 
-// stealthKDNetMAC is the MAC of a stealth VM's KDNET NIC.
+// stealthKDNetMAC is the MAC of a stealth VM's KDNET NIC (an Intel OUI).
 func stealthKDNetMAC(id string) string {
 	r := seeded(id, "kdnet")
 	return macFrom(r, ouis["lenovo"][r.IntN(len(ouis["lenovo"]))])
 }
 
-// newIdentity picks a machine for the CPU (p nil: the host's) and fills in
-// its serials. minGB: the smallest disk that holds the image.
-func newIdentity(id string, p *CPUProfile, minGB int) identity {
+// newIdentity picks a machine for the CPU and fills in its serials. cores:
+// the VM's cores (caches scale with them); minGB: the smallest disk that
+// holds the image.
+func newIdentity(id string, p *CPUProfile, cores, minGB int) identity {
 	r := seeded(id, "identity")
-	var it identity
-	systems, mem := hostSystems, "DDR4"
-	it.brand, it.mhz = hostCPU().brand, 0
-	if p != nil {
-		systems, mem, it.brand, it.mhz = p.systems, p.memory, p.Brand, p.MHz
-	}
-	if it.brand == "" {
-		it.brand = "Intel(R) Core(TM) i7-4790 CPU @ 3.60GHz"
-	}
-	if it.mhz == 0 {
-		it.mhz = 3600
-		if m := regexp.MustCompile(`@ ([0-9.]+)GHz`).FindStringSubmatch(it.brand); m != nil {
-			var g float64
-			if _, err := fmt.Sscan(m[1], &g); err == nil {
-				it.mhz = int(g * 1000)
-			}
-		}
-	}
-	it.sys = systems[r.IntN(len(systems))]
+	it := identity{cpu: p, cores: max(cores, 1)}
+	mem := p.memory
+	it.sys = p.systems[r.IntN(len(p.systems))]
 	s := it.sys
 	switch s.oem {
 	case "dell":
@@ -363,6 +552,9 @@ func newIdentity(id string, p *CPUProfile, minGB int) identity {
 	oui := ouis[s.oem]
 	it.mac = macFrom(r, oui[r.IntN(len(oui))])
 	it.kdnetMAC = stealthKDNetMAC(id)
+	it.monitor = monitors[s.oem]
+	it.monitorSerial = pattern(r, it.monitor.serial, 0)
+	it.monitorSerialNr = r.Uint32()
 	return it
 }
 
@@ -370,9 +562,17 @@ func newIdentity(id string, p *CPUProfile, minGB int) identity {
 // in whole GiB as the overlay is sized.
 func (it identity) diskGiB() int { return int(int64(it.disk.gb) * 1000_000_000 >> 30) }
 
+// ramDefault is the memory of the machine a stealth VM is.
+func (it identity) ramDefault() string {
+	if it.cpu.Kind == "workstation" {
+		return "16G"
+	}
+	return "8G"
+}
+
 // stealthEnv turns off qemux's virtual devices and picks real ones: SATA
 // (AHCI) disk, an Intel e1000e NIC with the OEM's MAC, NEC's xHCI, no
-// virtio RNG, the VGA without its "QEMU Monitor" EDID, no hypervisor CPUID.
+// virtio RNG or balloon, a VGA with a real monitor, no hypervisor CPUID.
 func stealthEnv(env map[string]string, it identity) {
 	env["VM"] = "N"
 	env["CPU_FLAGS"] = joinFlags(env["CPU_FLAGS"], "-hypervisor,kvm=off")
@@ -386,7 +586,9 @@ func stealthEnv(env map[string]string, it identity) {
 	env["MAC"] = it.mac
 	env["USB"] = "nec-usb-xhci,id=xhci"
 	env["RNG"] = "N"
-	env["VGA"] = "VGA,edid=off"
+	// The monitor's EDID (stealthConfig) offers 1920x1080, which OVMF and
+	// then Windows' basic display driver take.
+	env["VGA"] = "VGA,id=video0,xres=1920,yres=1080"
 	env["UUID"] = it.uuid
 	env["HPET"] = "Y"
 	env["BALLOON"] = "N"
@@ -418,14 +620,39 @@ func stealthConfig(it identity) string {
 	// ...but the virtio-serial channel, whose Windows driver matches its own.
 	b.WriteString(globalCfg("virtio-serial-pci", "x-id-subsys-vendor", "0x1af4"))
 	b.WriteString(globalCfg("virtio-serial-pci", "x-id-subsys", "0x0003"))
+	// The monitor.
+	m := it.monitor
+	b.WriteString(globalCfg("VGA", "x-edid-vendor", m.vendor))
+	b.WriteString(globalCfg("VGA", "x-edid-name", m.name))
+	b.WriteString(globalCfg("VGA", "x-edid-serial", it.monitorSerial))
+	b.WriteString(globalCfg("VGA", "x-edid-model", fmt.Sprint(m.model)))
+	b.WriteString(globalCfg("VGA", "x-edid-serial-nr", fmt.Sprint(it.monitorSerialNr)))
+	b.WriteString(globalCfg("VGA", "x-edid-year", fmt.Sprint(m.year)))
+	b.WriteString(globalCfg("VGA", "x-edid-week", fmt.Sprint(1+it.monitorSerialNr%52)))
+	b.WriteString(globalCfg("VGA", "x-edid-width-mm", fmt.Sprint(m.wMM)))
+	b.WriteString(globalCfg("VGA", "x-edid-height-mm", fmt.Sprint(m.hMM)))
 	return b.String()
 }
 
-// stealthArgs are the SMBIOS options, one argument per line of the file
-// qemux appends to QEMU's command line (QFA_ARGS_FILE): readconfig does not
-// take -smbios, and qemux splits ARGUMENTS on spaces.
-func stealthArgs(it identity) []string {
-	s := it.sys
+// SMBIOS handles of the tables qfa adds as binaries (QEMU's own use 0x0000
+// to 0x2fff and 0x7f00).
+const (
+	hL1, hL2, hL3               = 0x3000, 0x3001, 0x3002
+	hLang                       = 0x3010
+	hCPUTemp, hCPUFan, hCaseFan = 0x3020, 0x3021, 0x3022
+	hCPUVolt                    = 0x3023
+	hOnboard                    = 0x3030
+)
+
+// stealthSMBIOS is the machine's SMBIOS: QEMU's options (one argument per
+// line of the file qemux appends to QEMU's command line, QFA_ARGS_FILE:
+// readconfig does not take -smbios, and qemux splits ARGUMENTS on spaces)
+// and binary tables of the types QEMU does not build (caches, language,
+// sensors, fans, onboard devices), as files the arguments load from dir
+// (in the VM's container). ports: the hotplug root ports, which become
+// the board's PCIe slots; nic: whether the VM has a network adapter (net0).
+func stealthSMBIOS(it identity, dir string, ports int, nic bool) (args []string, blobs map[string][]byte) {
+	s, p := it.sys, it.cpu
 	opt := func(kv ...string) string {
 		var parts []string
 		for i := 0; i+1 < len(kv); i += 2 {
@@ -451,15 +678,182 @@ func stealthArgs(it identity) []string {
 	if s.oem == "asus" {
 		boardVer = "Rev 1.xx"
 	}
-	return []string{
+	extClock, voltage := 100, 0x80|11 // 100 MHz, 1.1 V
+	if p.gen == 1 {
+		extClock, voltage = 133, 0x80|12
+	}
+	chars := 0xFC // 64-bit, multi-core, hardware threads, NX, VT-x, EIST
+	if p.Threads == p.Cores {
+		chars &^= 0x10
+	}
+	memType, detail, volt, width := 0x18, 0x0080, 1500, 64 // DDR3, synchronous, unbuffered
+	if p.memory == "DDR4" {
+		memType, detail, volt, width = 0x1A, 0x2080, 1200, 72 // DDR4, synchronous registered, ECC
+	}
+	args = []string{
 		"-smbios", opt("type", "0", "vendor", it.biosVendor, "version", s.biosVersion, "date", s.biosDate, "release", s.biosRelease, "uefi", "on", "vm", "off"),
 		"-smbios", opt("type", "1", "manufacturer", it.manufacturer, "product", product, "version", version, "serial", it.serial, "sku", sku, "family", family),
 		"-smbios", opt("type", "2", "manufacturer", it.boardMfr, "product", s.board, "version", boardVer, "serial", it.boardSerial, "asset", "Default string", "location", "To be filled by O.E.M."),
 		"-smbios", opt("type", "3", "manufacturer", it.manufacturer, "version", "Not Specified", "serial", it.serial, "asset", "Default string", "sku", "Default string"),
-		"-smbios", opt("type", "4", "sock_pfx", "SOCKET", "manufacturer", "Intel(R) Corporation", "version", it.brand, "serial", "To Be Filled By O.E.M.",
-			"asset", "To Be Filled By O.E.M.", "part", "To Be Filled By O.E.M.", "max-speed", fmt.Sprint(it.mhz+400), "current-speed", fmt.Sprint(it.mhz)),
-		"-smbios", opt("type", "17", "loc_pfx", "DIMM", "bank", "BANK", "manufacturer", it.memMfr, "serial", it.memSerial, "part", it.memPart, "speed", fmt.Sprint(it.memSpeed)),
+		"-smbios", opt("type", "4", "sock_pfx", "SOCKET", "manufacturer", "Intel(R) Corporation", "version", p.Brand, "serial", "To Be Filled By O.E.M.",
+			"asset", "To Be Filled By O.E.M.", "part", "To Be Filled By O.E.M.", "max-speed", fmt.Sprint(p.MHz+400), "current-speed", fmt.Sprint(p.MHz),
+			"processor-family", fmt.Sprint(p.family), "x-l1-cache-handle", fmt.Sprint(hL1), "x-l2-cache-handle", fmt.Sprint(hL2), "x-l3-cache-handle", fmt.Sprint(hL3),
+			"x-external-clock", fmt.Sprint(extClock), "x-voltage", fmt.Sprint(voltage), "x-upgrade", fmt.Sprint(p.socket), "x-characteristics", fmt.Sprint(chars)),
+		"-smbios", opt("type", "17", "loc_pfx", "DIMM", "bank", "BANK", "manufacturer", it.memMfr, "serial", it.memSerial, "part", it.memPart, "speed", fmt.Sprint(it.memSpeed),
+			"x-memory-type", fmt.Sprint(memType), "x-type-detail", fmt.Sprint(detail), "x-width", fmt.Sprint(width), "x-voltage", fmt.Sprint(volt), "x-rank", "2"),
 	}
+	// OEM strings.
+	switch s.oem {
+	case "dell":
+		args = append(args, "-smbios", opt("type", "11", "value", "Dell System")+","+opt("value", fmt.Sprintf("1[%04X]", it.subsysID))+","+opt("value", "3[1.0]")+","+opt("value", "12[www.dell.com]")+","+opt("value", "14[1]")+","+opt("value", "15[0]"))
+	case "hp":
+		args = append(args, "-smbios", opt("type", "11", "value", "ABS 70/71 79 7A 7B 7C")+","+opt("value", "CSM v01.5B")+","+opt("value", "$HP$"))
+	default:
+		args = append(args, "-smbios", opt("type", "11", "value", "Default string"))
+	}
+	// External ports.
+	port := func(in, ext string, conn, typ int) {
+		args = append(args, "-smbios", opt("type", "8", "internal_reference", in, "external_reference", ext,
+			"connector_type", fmt.Sprint(conn), "port_type", fmt.Sprint(typ)))
+	}
+	if p.gen <= 3 {
+		port("J1A1", "PS2Mouse", 0x0F, 0x0E)
+		port("J1A1", "Keyboard", 0x0F, 0x0D)
+	}
+	port("J2A1", "COM 1", 0x08, 0x09)
+	port("J2A2", "VGA", 0x07, 0x1C)
+	if p.gen >= 3 {
+		port("J2A3", "DisplayPort", 0xFF, 0x1C)
+	}
+	for i := 1; i <= 6; i++ {
+		port(fmt.Sprintf("J3A%d", i), fmt.Sprintf("USB %d", i), 0x12, 0x10)
+	}
+	port("J4A1", "LAN", 0x0B, 0x1F)
+	port("J5A1", "Line Out", 0x1F, 0x1D)
+	port("J5A2", "Mic In", 0x1F, 0x1D)
+	// PCIe slots on the hotplug root ports (empty, as device_add finds them).
+	slotNames := []string{"PCIEX16_1", "PCIEX1_1", "PCIEX1_2", "PCIEX4_1", "PCIEX16_2", "PCIEX1_3", "PCIEX1_4", "PCIEX1_5"}
+	gen3 := p.gen >= 3
+	for i := 0; i < min(ports, len(slotNames)); i++ {
+		typ, w := 0xAC, 0x08 // Gen2 x1
+		switch {
+		case strings.HasPrefix(slotNames[i], "PCIEX16") && gen3:
+			typ, w = 0xB6, 0x0D
+		case strings.HasPrefix(slotNames[i], "PCIEX16"):
+			typ, w = 0xB0, 0x0D
+		case strings.HasPrefix(slotNames[i], "PCIEX4"):
+			typ, w = 0xAE, 0x0A
+		}
+		length := 0x03
+		if w == 0x0D {
+			length = 0x04
+		}
+		args = append(args, "-smbios", opt("type", "9", "slot_designation", slotNames[i], "slot_type", fmt.Sprint(typ), "slot_data_bus_width", fmt.Sprint(w),
+			"current_usage", "3", "slot_length", fmt.Sprint(length), "slot_id", fmt.Sprint(i+1), "slot_characteristics1", "4", "slot_characteristics2", "1",
+			"pci_device", fmt.Sprintf("%s%d", hotplugPortPrefix, i)))
+	}
+	// Onboard devices.
+	args = append(args, "-smbios", opt("type", "41", "designation", "Onboard IGD", "kind", "video", "instance", "1", "pcidev", "video0"))
+	if nic {
+		args = append(args, "-smbios", opt("type", "41", "designation", "Onboard LAN", "kind", "ethernet", "instance", "1", "pcidev", "net0"))
+	}
+	// Binary tables.
+	l1, l2 := it.cores*64, it.cores*256
+	assoc3 := map[int]int{12: 0x09, 16: 0x08, 20: 0x0E}[l3Ways(p.L3KB)]
+	blobs = map[string][]byte{
+		"smbios-7-l1.bin":   smbiosCache(hL1, "L1 Cache", 1, l1, 0x04, 0x07),
+		"smbios-7-l2.bin":   smbiosCache(hL2, "L2 Cache", 2, l2, 0x05, 0x07),
+		"smbios-7-l3.bin":   smbiosCache(hL3, "L3 Cache", 3, p.L3KB, 0x06, assoc3),
+		"smbios-13.bin":     smbiosLanguage(hLang),
+		"smbios-28-cpu.bin": smbiosProbe(28, hCPUTemp, "CPU Thermal Probe", 0x63, 1000, 0, 10),
+		"smbios-26-cpu.bin": smbiosProbe(26, hCPUVolt, "CPU Core Voltage Probe", 0x63, 1500, 500, 10),
+		"smbios-27-cpu.bin": smbiosFan(hCPUFan, hCPUTemp, "CPU Fan", 1),
+		"smbios-27-sys.bin": smbiosFan(hCaseFan, 0xFFFF, "System Fan", 2),
+		"smbios-10.bin":     smbiosOnboard(hOnboard, nic),
+	}
+	for _, name := range []string{"smbios-7-l1.bin", "smbios-7-l2.bin", "smbios-7-l3.bin", "smbios-13.bin", "smbios-28-cpu.bin", "smbios-26-cpu.bin", "smbios-27-cpu.bin", "smbios-27-sys.bin", "smbios-10.bin"} {
+		args = append(args, "-smbios", "file="+dir+"/"+name)
+	}
+	return args, blobs
+}
+
+// smbiosStruct encodes an SMBIOS structure: header, formatted area (after
+// the header) and its strings.
+func smbiosStruct(typ byte, handle uint16, formatted []byte, strs ...string) []byte {
+	b := []byte{typ, byte(4 + len(formatted)), byte(handle), byte(handle >> 8)}
+	b = append(b, formatted...)
+	if len(strs) == 0 {
+		return append(b, 0, 0)
+	}
+	for _, s := range strs {
+		b = append(append(b, s...), 0)
+	}
+	return append(b, 0)
+}
+
+func le16(v int) []byte { return []byte{byte(v), byte(v >> 8)} }
+func le32(v int) []byte { return []byte{byte(v), byte(v >> 8), byte(v >> 16), byte(v >> 24)} }
+
+// smbiosCache is a type 7 table (SMBIOS 3.1, 0x1B bytes): an enabled,
+// internal, write-back cache of the given level and size.
+func smbiosCache(handle uint16, name string, level, kb, ecc, assoc int) []byte {
+	size := kb // 1K granularity up to 32767K, else 64K
+	if kb > 0x7FFF {
+		size = 0x8000 | kb/64
+	}
+	f := []byte{1}                           // socket designation: string 1
+	f = append(f, le16(0x0180|(level-1))...) // configuration: write-back, enabled, internal
+	f = append(f, le16(size)...)             // maximum size
+	f = append(f, le16(size)...)             // installed size
+	f = append(f, le16(0x0020)...)           // supported SRAM: synchronous
+	f = append(f, le16(0x0020)...)           // current SRAM
+	f = append(f, 0, byte(ecc), 0x05, byte(assoc))
+	f = append(f, le32(kb)...) // maximum size 2
+	f = append(f, le32(kb)...) // installed size 2
+	return smbiosStruct(7, handle, f, name)
+}
+
+// smbiosLanguage is a type 13 table: English, long format.
+func smbiosLanguage(handle uint16) []byte {
+	f := []byte{1, 0}
+	f = append(f, make([]byte, 15)...)
+	f = append(f, 1)
+	return smbiosStruct(13, handle, f, "en|US|iso8859-1")
+}
+
+// smbiosProbe is a type 26 (voltage, mV) or 28 (temperature, 1/10 °C)
+// probe table: located at the processor, status OK.
+func smbiosProbe(typ byte, handle uint16, desc string, locStatus, maxV, minV, res int) []byte {
+	f := []byte{1, byte(locStatus)}
+	f = append(f, le16(maxV)...)
+	f = append(f, le16(minV)...)
+	f = append(f, le16(res)...)
+	f = append(f, le16(0x8000)...) // tolerance: unknown
+	f = append(f, le16(0x8000)...) // accuracy: unknown
+	f = append(f, le32(0)...)      // OEM
+	f = append(f, le16(0x8000)...) // nominal: unknown
+	return smbiosStruct(typ, handle, f, desc)
+}
+
+// smbiosFan is a type 27 cooling device table: a fan, status OK.
+func smbiosFan(handle uint16, probe int, desc string, group int) []byte {
+	f := le16(probe)
+	f = append(f, 0x63, byte(group))
+	f = append(f, le32(0)...)      // OEM
+	f = append(f, le16(0x8000)...) // nominal speed: unknown
+	f = append(f, 1)               // description: string 1
+	return smbiosStruct(27, handle, f, desc)
+}
+
+// smbiosOnboard is a type 10 table: the board's video, SATA and network.
+func smbiosOnboard(handle uint16, nic bool) []byte {
+	f := []byte{0x83, 1, 0x89, 2}
+	strs := []string{"Onboard IGD", "Onboard SATA Controller"}
+	if nic {
+		f = append(f, 0x85, 3)
+		strs = append(strs, "Onboard LAN")
+	}
+	return smbiosStruct(10, handle, f, strs...)
 }
 
 func globalCfg(driver, prop, value string) string {

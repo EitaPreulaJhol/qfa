@@ -5,6 +5,18 @@ qfa: properties to hide what only virtual machines have (vm_create stealth=true)
   created by "AMI " (not "BXPC"), no FADT hypervisor vendor and numeric
   _UIDs for the GPE0, CPU and PCI hotplug resource devices (QEMU names
   them in strings). Off by default.
+- Display EDID, x-edid-vendor/-name/-serial/-model/-serial-nr/-year/-week/
+  -width-mm/-height-mm: a real monitor in place of "RHT QEMU Monitor"
+  (model 0x1234, week 42 of 2014).
+- SMBIOS type 4, x-l1/l2/l3-cache-handle, x-external-clock, x-voltage,
+  x-upgrade, x-characteristics; type 17, x-memory-type, x-type-detail,
+  x-width, x-voltage, x-rank: what real boards report where QEMU leaves
+  "unknown", "RAM" and no caches. Unset, QEMU's values.
+- x86 CPUs, x-l2-cache-kb/-ways and x-l3-cache-kb/-ways: a real part's
+  L2 and L3 in CPUID leaves 4 and 2 (QEMU's named models without cache
+  data say 4 MiB of L2 per core and 16 MiB of L3).
+- SMBIOS type 8 tables get handles of their own (0x800 on); QEMU gave the
+  first port handle 0, which the type 0 table has.
 - PCI devices, x-id-vendor/x-id-device/x-id-subsys-vendor/x-id-subsys:
   config space ids replacing the model's (e.g. pcie-root-port, Red Hat
   1b36:000c, as an Intel root port). 0, the default, keeps the model's.
@@ -72,6 +84,46 @@ diff -ruN a/hw/acpi/pcihp.c b/hw/acpi/pcihp.c
      /* device present, functioning, decoding, not shown in UI */
      aml_append(dev, aml_name_decl("_STA", aml_int(0xB)));
      crs = aml_resource_template();
+diff -ruN a/hw/display/edid-generate.c b/hw/display/edid-generate.c
+--- a/hw/display/edid-generate.c	2026-12-05 20:03:17.934900713 -0300
++++ b/hw/display/edid-generate.c	2026-12-05 20:03:17.950364873 -0300
+@@ -393,6 +393,15 @@
+ 
+     /* =============== set defaults  =============== */
+ 
++    if (info->x_vendor) {
++        info->vendor = info->x_vendor;
++    }
++    if (info->x_name) {
++        info->name = info->x_name;
++    }
++    if (info->x_serial) {
++        info->serial = info->x_serial;
++    }
+     if (!info->vendor || strlen(info->vendor) != 3) {
+         info->vendor = "RHT";
+     }
+@@ -449,15 +458,16 @@
+     uint16_t vendor_id = ((((info->vendor[0] - '@') & 0x1f) << 10) |
+                           (((info->vendor[1] - '@') & 0x1f) <<  5) |
+                           (((info->vendor[2] - '@') & 0x1f) <<  0));
+-    uint16_t model_nr = 0x1234;
+-    uint32_t serial_nr = info->serial ? atoi(info->serial) : 0;
++    uint16_t model_nr = info->x_model ? info->x_model : 0x1234;
++    uint32_t serial_nr = info->x_serial_nr ? info->x_serial_nr :
++                         info->serial ? atoi(info->serial) : 0;
+     stw_be_p(edid +  8, vendor_id);
+     stw_le_p(edid + 10, model_nr);
+     stl_le_p(edid + 12, serial_nr);
+ 
+     /* manufacture week and year */
+-    edid[16] = 42;
+-    edid[17] = 2014 - 1990;
++    edid[16] = info->x_week ? info->x_week : 42;
++    edid[17] = (info->x_year ? info->x_year : 2014) - 1990;
+ 
+     /* edid version */
+     edid[18] = 1;
 diff -ruN a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 --- a/hw/i386/acpi-build.c	2026-12-05 13:31:50.572299003 -0300
 +++ b/hw/i386/acpi-build.c	2026-12-05 13:56:19.613517770 -0300
@@ -197,6 +249,216 @@ diff -ruN a/hw/pci/pci.c b/hw/pci/pci.c
      if (!pcie_sriov_register_device(pci_dev, errp)) {
          pci_qdev_unrealize(DEVICE(pci_dev));
          return;
+diff -ruN a/hw/smbios/smbios.c b/hw/smbios/smbios.c
+--- a/hw/smbios/smbios.c	2026-12-05 20:03:17.939502655 -0300
++++ b/hw/smbios/smbios.c	2026-12-05 20:04:46.503455306 -0300
+@@ -77,7 +77,12 @@
+     uint64_t max_speed;
+     uint64_t current_speed;
+     uint64_t processor_id;
++    /* x-*: what a real board reports (QEMU: unknown, no caches) */
++    uint16_t l1_cache, l2_cache, l3_cache, external_clock, characteristics;
++    uint8_t voltage, upgrade;
+ } type4 = {
++    .l1_cache = 0xFFFF, .l2_cache = 0xFFFF, .l3_cache = 0xFFFF,
++    .characteristics = 0x02, .upgrade = 0x01,
+     .max_speed = DEFAULT_CPU_SPEED,
+     .current_speed = DEFAULT_CPU_SPEED,
+     .processor_id = 0,
+@@ -109,7 +114,12 @@
+ static struct {
+     const char *loc_pfx, *bank, *manufacturer, *serial, *asset, *part;
+     uint16_t speed;
+-} type17;
++    /* x-*: what a real module reports (QEMU: "RAM", widths unknown) */
++    uint8_t memory_type, rank;
++    uint16_t type_detail, width, voltage;
++} type17 = {
++    .memory_type = 0x07, .type_detail = 0x02, .width = 0xFFFF,
++};
+ 
+ static QEnumLookup type41_kind_lookup = {
+     .array = (const char *const[]) {
+@@ -331,6 +341,34 @@
+         .name = "processor-id",
+         .type = QEMU_OPT_NUMBER,
+         .help = "processor id",
++    }, {
++        .name = "x-l1-cache-handle",
++        .type = QEMU_OPT_NUMBER,
++        .help = "handle of the L1 cache's type 7 table",
++    }, {
++        .name = "x-l2-cache-handle",
++        .type = QEMU_OPT_NUMBER,
++        .help = "handle of the L2 cache's type 7 table",
++    }, {
++        .name = "x-l3-cache-handle",
++        .type = QEMU_OPT_NUMBER,
++        .help = "handle of the L3 cache's type 7 table",
++    }, {
++        .name = "x-external-clock",
++        .type = QEMU_OPT_NUMBER,
++        .help = "external clock in MHz",
++    }, {
++        .name = "x-voltage",
++        .type = QEMU_OPT_NUMBER,
++        .help = "voltage byte (0x80 | volts * 10)",
++    }, {
++        .name = "x-upgrade",
++        .type = QEMU_OPT_NUMBER,
++        .help = "processor upgrade (socket type)",
++    }, {
++        .name = "x-characteristics",
++        .type = QEMU_OPT_NUMBER,
++        .help = "processor characteristics",
+     },
+     { /* end of list */ }
+ };
+@@ -469,6 +507,26 @@
+         .name = "speed",
+         .type = QEMU_OPT_NUMBER,
+         .help = "maximum capable speed",
++    },{
++        .name = "x-memory-type",
++        .type = QEMU_OPT_NUMBER,
++        .help = "memory type (0x18 DDR3, 0x1A DDR4)",
++    },{
++        .name = "x-type-detail",
++        .type = QEMU_OPT_NUMBER,
++        .help = "type detail bits",
++    },{
++        .name = "x-width",
++        .type = QEMU_OPT_NUMBER,
++        .help = "total and data width in bits",
++    },{
++        .name = "x-voltage",
++        .type = QEMU_OPT_NUMBER,
++        .help = "minimum, maximum and configured voltage in mV",
++    },{
++        .name = "x-rank",
++        .type = QEMU_OPT_NUMBER,
++        .help = "ranks",
+     },
+     { /* end of list */ }
+ };
+@@ -553,6 +611,7 @@
+ #define T2_BASE 0x200
+ #define T3_BASE 0x300
+ #define T4_BASE 0x400
++#define T8_BASE 0x800 /* qfa: not T0_BASE, whose handle 0 type 0 has */
+ #define T9_BASE 0x900
+ #define T11_BASE 0xe00
+ 
+@@ -703,15 +762,15 @@
+         t->processor_id[1] = cpu_to_le32(type4.processor_id >> 32);
+     }
+     SMBIOS_TABLE_SET_STR(4, processor_version_str, type4.version);
+-    t->voltage = 0;
+-    t->external_clock = cpu_to_le16(0); /* Unknown */
++    t->voltage = type4.voltage;
++    t->external_clock = cpu_to_le16(type4.external_clock);
+     t->max_speed = cpu_to_le16(type4.max_speed);
+     t->current_speed = cpu_to_le16(type4.current_speed);
+     t->status = 0x41; /* Socket populated, CPU enabled */
+-    t->processor_upgrade = 0x01; /* Other */
+-    t->l1_cache_handle = cpu_to_le16(0xFFFF); /* N/A */
+-    t->l2_cache_handle = cpu_to_le16(0xFFFF); /* N/A */
+-    t->l3_cache_handle = cpu_to_le16(0xFFFF); /* N/A */
++    t->processor_upgrade = type4.upgrade;
++    t->l1_cache_handle = cpu_to_le16(type4.l1_cache);
++    t->l2_cache_handle = cpu_to_le16(type4.l2_cache);
++    t->l3_cache_handle = cpu_to_le16(type4.l3_cache);
+     SMBIOS_TABLE_SET_STR(4, serial_number_str, type4.serial);
+     SMBIOS_TABLE_SET_STR(4, asset_tag_number_str, type4.asset);
+     SMBIOS_TABLE_SET_STR(4, part_number_str, type4.part);
+@@ -724,7 +783,7 @@
+ 
+     t->thread_count = (threads_per_socket > 255) ? 0xFF : threads_per_socket;
+ 
+-    t->processor_characteristics = cpu_to_le16(0x02); /* Unknown */
++    t->processor_characteristics = cpu_to_le16(type4.characteristics);
+     t->processor_family2 = cpu_to_le16(type4.processor_family);
+ 
+     if (tbl_len == SMBIOS_TYPE_4_LEN_V30) {
+@@ -748,7 +807,7 @@
+     struct type8_instance *t8;
+ 
+     QTAILQ_FOREACH(t8, &type8, next) {
+-        SMBIOS_BUILD_TABLE_PRE(8, T0_BASE + instance, true);
++        SMBIOS_BUILD_TABLE_PRE(8, T8_BASE + instance, true);
+ 
+         SMBIOS_TABLE_SET_STR(8, internal_reference_str, t8->internal_reference);
+         SMBIOS_TABLE_SET_STR(8, external_reference_str, t8->external_reference);
+@@ -881,8 +940,8 @@
+ 
+     t->physical_memory_array_handle = cpu_to_le16(0x1000); /* Type 16 above */
+     t->memory_error_information_handle = cpu_to_le16(0xFFFE); /* Not provided */
+-    t->total_width = cpu_to_le16(0xFFFF); /* Unknown */
+-    t->data_width = cpu_to_le16(0xFFFF); /* Unknown */
++    t->total_width = cpu_to_le16(type17.width);
++    t->data_width = cpu_to_le16(type17.width);
+     size_mb = QEMU_ALIGN_UP(size, MiB) / MiB;
+     if (size_mb < MAX_T17_STD_SZ) {
+         t->size = cpu_to_le16(size_mb);
+@@ -897,18 +956,18 @@
+     snprintf(loc_str, sizeof(loc_str), "%s %d", type17.loc_pfx, instance);
+     SMBIOS_TABLE_SET_STR(17, device_locator_str, loc_str);
+     SMBIOS_TABLE_SET_STR(17, bank_locator_str, type17.bank);
+-    t->memory_type = 0x07; /* RAM */
+-    t->type_detail = cpu_to_le16(0x02); /* Other */
++    t->memory_type = type17.memory_type;
++    t->type_detail = cpu_to_le16(type17.type_detail);
+     t->speed = cpu_to_le16(type17.speed);
+     SMBIOS_TABLE_SET_STR(17, manufacturer_str, type17.manufacturer);
+     SMBIOS_TABLE_SET_STR(17, serial_number_str, type17.serial);
+     SMBIOS_TABLE_SET_STR(17, asset_tag_number_str, type17.asset);
+     SMBIOS_TABLE_SET_STR(17, part_number_str, type17.part);
+-    t->attributes = 0; /* Unknown */
++    t->attributes = type17.rank;
+     t->configured_clock_speed = t->speed; /* reuse value for max speed */
+-    t->minimum_voltage = cpu_to_le16(0); /* Unknown */
+-    t->maximum_voltage = cpu_to_le16(0); /* Unknown */
+-    t->configured_voltage = cpu_to_le16(0); /* Unknown */
++    t->minimum_voltage = cpu_to_le16(type17.voltage);
++    t->maximum_voltage = cpu_to_le16(type17.voltage);
++    t->configured_voltage = cpu_to_le16(type17.voltage);
+ 
+     SMBIOS_BUILD_TABLE_POST;
+ }
+@@ -1485,6 +1544,19 @@
+                                                   DEFAULT_CPU_SPEED);
+             type4.current_speed = qemu_opt_get_number(opts, "current-speed",
+                                                       DEFAULT_CPU_SPEED);
++            type4.l1_cache = qemu_opt_get_number(opts, "x-l1-cache-handle",
++                                                 0xFFFF);
++            type4.l2_cache = qemu_opt_get_number(opts, "x-l2-cache-handle",
++                                                 0xFFFF);
++            type4.l3_cache = qemu_opt_get_number(opts, "x-l3-cache-handle",
++                                                 0xFFFF);
++            type4.external_clock = qemu_opt_get_number(opts,
++                                                       "x-external-clock", 0);
++            type4.voltage = qemu_opt_get_number(opts, "x-voltage", 0);
++            type4.upgrade = qemu_opt_get_number(opts, "x-upgrade", 0x01);
++            type4.characteristics = qemu_opt_get_number(opts,
++                                                        "x-characteristics",
++                                                        0x02);
+             if (type4.max_speed > UINT16_MAX ||
+                 type4.current_speed > UINT16_MAX) {
+                 error_setg(errp, "SMBIOS CPU speed is too large (> %d)",
+@@ -1544,6 +1616,13 @@
+             save_opt(&type17.asset, opts, "asset");
+             save_opt(&type17.part, opts, "part");
+             type17.speed = qemu_opt_get_number(opts, "speed", 0);
++            type17.memory_type = qemu_opt_get_number(opts, "x-memory-type",
++                                                     0x07);
++            type17.type_detail = qemu_opt_get_number(opts, "x-type-detail",
++                                                     0x02);
++            type17.width = qemu_opt_get_number(opts, "x-width", 0xFFFF);
++            type17.voltage = qemu_opt_get_number(opts, "x-voltage", 0);
++            type17.rank = qemu_opt_get_number(opts, "x-rank", 0);
+             return;
+         case 41: {
+             struct type41_instance *t41_i;
 diff -ruN a/hw/usb/bus.c b/hw/usb/bus.c
 --- a/hw/usb/bus.c	2026-12-05 13:31:50.583228183 -0300
 +++ b/hw/usb/bus.c	2026-12-05 13:39:05.166879627 -0300
@@ -269,6 +531,41 @@ diff -ruN a/include/hw/acpi/aml-build.h b/include/hw/acpi/aml-build.h
  #define ACPI_BUILD_TABLE_FILE "etc/acpi/tables"
  #define ACPI_BUILD_RSDP_FILE "etc/acpi/rsdp"
  #define ACPI_BUILD_TPMLOG_FILE "etc/tpm/log"
+diff -ruN a/include/hw/display/edid.h b/include/hw/display/edid.h
+--- a/include/hw/display/edid.h	2026-12-05 20:03:17.930254707 -0300
++++ b/include/hw/display/edid.h	2026-12-05 20:03:17.950004273 -0300
+@@ -14,6 +14,14 @@
+     uint32_t    maxx;
+     uint32_t    maxy;
+     uint32_t    refresh_rate;
++    /* x-edid-*: a real monitor's identity in place of "RHT QEMU Monitor" */
++    char       *x_vendor;
++    char       *x_name;
++    char       *x_serial;
++    uint32_t    x_model;
++    uint32_t    x_serial_nr;
++    uint32_t    x_year;
++    uint32_t    x_week;
+ } qemu_edid_info;
+ 
+ void qemu_edid_generate(uint8_t *edid, size_t size,
+@@ -29,6 +37,15 @@
+     DEFINE_PROP_UINT32("yres", _state, _edid_info.prefy, 0),               \
+     DEFINE_PROP_UINT32("xmax", _state, _edid_info.maxx, 0),                \
+     DEFINE_PROP_UINT32("ymax", _state, _edid_info.maxy, 0),                \
+-    DEFINE_PROP_UINT32("refresh_rate", _state, _edid_info.refresh_rate, 0)
++    DEFINE_PROP_UINT32("refresh_rate", _state, _edid_info.refresh_rate, 0), \
++    DEFINE_PROP_STRING("x-edid-vendor", _state, _edid_info.x_vendor),      \
++    DEFINE_PROP_STRING("x-edid-name", _state, _edid_info.x_name),          \
++    DEFINE_PROP_STRING("x-edid-serial", _state, _edid_info.x_serial),      \
++    DEFINE_PROP_UINT32("x-edid-model", _state, _edid_info.x_model, 0),     \
++    DEFINE_PROP_UINT32("x-edid-serial-nr", _state, _edid_info.x_serial_nr, 0), \
++    DEFINE_PROP_UINT32("x-edid-year", _state, _edid_info.x_year, 0),       \
++    DEFINE_PROP_UINT32("x-edid-week", _state, _edid_info.x_week, 0),       \
++    DEFINE_PROP_UINT16("x-edid-width-mm", _state, _edid_info.width_mm, 0), \
++    DEFINE_PROP_UINT16("x-edid-height-mm", _state, _edid_info.height_mm, 0)
+ 
+ #endif /* EDID_H */
 diff -ruN a/include/hw/i386/x86.h b/include/hw/i386/x86.h
 --- a/include/hw/i386/x86.h	2026-12-05 13:31:50.566919753 -0300
 +++ b/include/hw/i386/x86.h	2026-12-05 13:31:50.601970841 -0300
@@ -319,3 +616,60 @@ diff -ruN a/include/hw/usb/usb.h b/include/hw/usb/usb.h
      void *opaque;
      uint32_t flags;
  
+diff -ruN a/target/i386/cpu.c b/target/i386/cpu.c
+--- a/target/i386/cpu.c	2026-12-05 20:35:44.312675104 -0300
++++ b/target/i386/cpu.c	2026-12-05 20:35:44.332491335 -0300
+@@ -10304,6 +10304,29 @@
+         }
+     }
+ 
++    /* x-l2/l3-cache-*: the sizes and ways of a real part */
++    if (cpu->x_l2_kb || cpu->x_l3_kb) {
++        CPUCacheInfo *l2 = g_memdup2(env->cache_info.l2_cache, sizeof(*l2));
++        CPUCacheInfo *l3 = g_memdup2(env->cache_info.l3_cache, sizeof(*l3));
++
++        if (cpu->x_l2_kb) {
++            l2->size = cpu->x_l2_kb * KiB;
++            l2->associativity = cpu->x_l2_ways ?: l2->associativity;
++            l2->sets = l2->size / (l2->line_size * l2->associativity *
++                                   l2->partitions);
++        }
++        if (cpu->x_l3_kb) {
++            l3->size = cpu->x_l3_kb * KiB;
++            l3->associativity = cpu->x_l3_ways ?: l3->associativity;
++            l3->sets = l3->size / (l3->line_size * l3->associativity *
++                                   l3->partitions);
++        }
++        env->cache_info.l2_cache = l2;
++        env->cache_info.l3_cache = l3;
++        /* leaf 2 from these too, not QEMU's fixed descriptors */
++        env->enable_legacy_cpuid2_cache = false;
++    }
++
+ #ifndef CONFIG_USER_ONLY
+     MachineState *ms = MACHINE(qdev_get_machine());
+     MachineClass *mc = MACHINE_GET_CLASS(ms);
+@@ -10825,6 +10848,10 @@
+      * own cache information (see x86_cpu_load_def()).
+      */
+     DEFINE_PROP_BOOL("legacy-cache", X86CPU, legacy_cache, true),
++    DEFINE_PROP_UINT32("x-l2-cache-kb", X86CPU, x_l2_kb, 0),
++    DEFINE_PROP_UINT32("x-l2-cache-ways", X86CPU, x_l2_ways, 0),
++    DEFINE_PROP_UINT32("x-l3-cache-kb", X86CPU, x_l3_kb, 0),
++    DEFINE_PROP_UINT32("x-l3-cache-ways", X86CPU, x_l3_ways, 0),
+     DEFINE_PROP_BOOL("x-consistent-cache", X86CPU, consistent_cache, true),
+     DEFINE_PROP_BOOL("legacy-multi-node", X86CPU, legacy_multi_node, false),
+     DEFINE_PROP_BOOL("xen-vapic", X86CPU, xen_vapic, false),
+diff -ruN a/target/i386/cpu.h b/target/i386/cpu.h
+--- a/target/i386/cpu.h	2026-12-05 20:35:44.317378373 -0300
++++ b/target/i386/cpu.h	2026-12-05 20:35:44.330303810 -0300
+@@ -2430,6 +2430,9 @@
+      */
+     bool legacy_cache;
+ 
++    /* x-l2/l3-cache-kb/-ways: a real part's caches in CPUID leaves 4 and 2 */
++    uint32_t x_l2_kb, x_l2_ways, x_l3_kb, x_l3_ways;
++
+     /*
+      * Compatibility bits for old machine types.
+      * If true, use the same cache model in CPUID leaf 0x2
