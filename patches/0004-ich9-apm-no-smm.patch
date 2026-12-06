@@ -1,0 +1,28 @@
+qfa: ICH9 APM control writes raise no SMI on a machine without SMM
+
+With smm=off, ich9_pm_reset sets SMI_EN.APMC_EN so firmware sees SMM as
+locked, and a guest write to the APM control port (0xb2) other than ACPI
+enable/disable then injects an SMI (KVM_SMI) into a VM without SMRAM or
+an SMI handler. On recent host kernels KVM marks the VM bugged: every
+vCPU ioctl fails with EIO and QEMU exits. Linux's dell-smm-hwmon (loaded
+on Dell DMI strings) does such a write on probe. The SMI now needs SMM.
+
+diff -ruN a/hw/isa/lpc_ich9.c b/hw/isa/lpc_ich9.c
+--- a/hw/isa/lpc_ich9.c	2026-12-06 01:28:37.662391954 -0300
++++ b/hw/isa/lpc_ich9.c	2026-12-06 01:28:37.672920765 -0300
+@@ -472,8 +472,13 @@
+         return;
+     }
+ 
+-    /* SMI_EN = PMBASE + 30. SMI control and enable register */
+-    if (lpc->pm.smi_en & ICH9_PMIO_SMI_EN_APMC_EN) {
++    /*
++     * SMI_EN = PMBASE + 30. SMI control and enable register.
++     * Without SMM, APMC_EN is set at reset only so that firmware takes SMM
++     * as locked; an SMI then has no SMRAM nor handler, and KVM (KVM_SMI)
++     * enters SMM anyway. A board without the handler ignores the write.
++     */
++    if ((lpc->pm.smi_en & ICH9_PMIO_SMI_EN_APMC_EN) && lpc->pm.smm_enabled) {
+         if (lpc->smi_negotiated_features &
+             (UINT64_C(1) << ICH9_LPC_SMI_F_BROADCAST_BIT)) {
+             CPUState *cs;

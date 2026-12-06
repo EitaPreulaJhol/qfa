@@ -191,3 +191,11 @@ func TestOnboardChipsets(t *testing.T) {
 		}
 	}
 }
+
+func TestTPMModels(t *testing.T) {
+	for _, m := range []*tpmModel{nuvotonNPCT650, infineonSLB9665} {
+		if l := len(m.manufacturer); l == 0 || l > 4 || len(m.vendor) > 16 || m.vid == 0 {
+			t.Errorf("%s: bad ids", m.name)
+		}
+	}
+}

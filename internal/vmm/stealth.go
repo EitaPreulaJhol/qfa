@@ -82,8 +82,35 @@ type oemSystem struct {
 	oemTable     string // ACPI OEM table id
 	chassisTower bool
 	chipset      *chipset
-	codec        uint32 // HD Audio codec vendor and device id
+	codec        uint32    // HD Audio codec vendor and device id
+	tpm          *tpmModel // nil: none (or a TPM 1.2, off in setup)
 }
+
+// tpmModel is a discrete TPM 2.0 chip on the LPC bus (TIS at 0xfed40000)
+// as qemu's tpm-tis presents it (patch 0003): its TIS ids and the vendor
+// properties TPM2_GetCapability reports (Windows' Get-Tpm: ManufacturerIdTxt,
+// ManufacturerVersion), over swtpm's IBM ones.
+type tpmModel struct {
+	name         string
+	vid, did     uint16
+	rid          uint8
+	manufacturer string // TPM_PT_MANUFACTURER, 4 chars
+	vendor       string // TPM_PT_VENDOR_STRING_1..4
+	fw1, fw2     uint32 // TPM_PT_FIRMWARE_VERSION_1/2
+	revision     uint32 // spec revision * 100
+	year, day    uint32 // the revision's date
+}
+
+var (
+	// Dell's TPM 2.0 update (DellTpm2.0_Fw1.3.2.8) for the Nuvoton NPCT650
+	// TPM 1.2 of its 2014 Precision towers.
+	nuvotonNPCT650 = &tpmModel{name: "Nuvoton NPCT650 (TPM 2.0 1.3.2.8)", vid: 0x1050, did: 0x00fe, rid: 0x02,
+		manufacturer: "NTC", vendor: "NPCT65x", fw1: 0x00010003, fw2: 0x00020008, revision: 116, year: 2014, day: 303}
+	// HP's Infineon TPM SoftPaq for the SLB9660 TPM 1.2 of its Z workstations:
+	// TPM 2.0 firmware 5.62.3126.0 (an SLB9665).
+	infineonSLB9665 = &tpmModel{name: "Infineon SLB9665 (TPM 2.0 5.62.3126.0)", vid: 0x15d1, did: 0x001b, rid: 0x10,
+		manufacturer: "IFX", vendor: "SLB9665", fw1: 0x0005003e, fw2: 0x000c3600, revision: 116, year: 2014, day: 303}
+)
 
 // chipset is the PCI ids of a board's southbridge (PCH) functions, which
 // replace Q35's ICH9 ones (2007, older than any profile). The host bridge
@@ -216,11 +243,11 @@ var (
 	dell9020   = oemSystem{oem: "dell", product: "OptiPlex 9020", board: "0PC5F7", biosVersion: "A25", biosDate: "05/30/2019", biosRelease: "4.6", oemTable: "CBX3   ", chipset: q87, codec: alc280}
 	hp800g1    = oemSystem{oem: "hp", product: "HP EliteDesk 800 G1 SFF", sku: "C8N26AV", board: "18E7", biosVersion: "L01 v02.75", biosDate: "05/04/2018", biosRelease: "2.75", oemTable: "SLIC-BPC", chipset: q87, codec: alc221}
 	lenovoM93p = oemSystem{oem: "lenovo", product: "10A7S0J300", family: "ThinkCentre M93p", version: "ThinkCentre M93p", board: "SHARKBAY", biosVersion: "FBKTD8AUS", biosDate: "04/11/2019", biosRelease: "1.216", oemTable: "TC-FB   ", chipset: q87, codec: alc662}
-	dell5810   = oemSystem{oem: "dell", product: "Precision Tower 5810", board: "0K240Y", biosVersion: "A34", biosDate: "10/14/2019", biosRelease: "65.34", oemTable: "CBX3   ", chassisTower: true, chipset: c612, codec: alc280}
-	hpZ440     = oemSystem{oem: "hp", product: "HP Z440 Workstation", sku: "G1X55AV", board: "212B", biosVersion: "M60 v02.51", biosDate: "08/20/2019", biosRelease: "2.51", oemTable: "SLIC-WKS", chassisTower: true, chipset: c612, codec: alc221}
+	dell5810   = oemSystem{oem: "dell", product: "Precision Tower 5810", board: "0K240Y", biosVersion: "A34", biosDate: "10/14/2019", biosRelease: "65.34", oemTable: "CBX3   ", chassisTower: true, chipset: c612, codec: alc280, tpm: nuvotonNPCT650}
+	hpZ440     = oemSystem{oem: "hp", product: "HP Z440 Workstation", sku: "G1X55AV", board: "212B", biosVersion: "M60 v02.51", biosDate: "08/20/2019", biosRelease: "2.51", oemTable: "SLIC-WKS", chassisTower: true, chipset: c612, codec: alc221, tpm: infineonSLB9665}
 	asusZ97    = oemSystem{oem: "asus", board: "Z97-A", biosVersion: "2801", biosDate: "11/11/2015", biosRelease: "4.6", oemTable: "A M I   ", chassisTower: true, chipset: z97, codec: alc892}
-	dell7810   = oemSystem{oem: "dell", product: "Precision Tower 7810", board: "0GWHMW", biosVersion: "A33", biosDate: "08/06/2019", biosRelease: "65.33", oemTable: "CBX3   ", chassisTower: true, chipset: c612, codec: alc280}
-	hpZ640     = oemSystem{oem: "hp", product: "HP Z640 Workstation", sku: "T4K59AV", board: "212A", biosVersion: "M60 v02.51", biosDate: "08/20/2019", biosRelease: "2.51", oemTable: "SLIC-WKS", chassisTower: true, chipset: c612, codec: alc221}
+	dell7810   = oemSystem{oem: "dell", product: "Precision Tower 7810", board: "0GWHMW", biosVersion: "A33", biosDate: "08/06/2019", biosRelease: "65.33", oemTable: "CBX3   ", chassisTower: true, chipset: c612, codec: alc280, tpm: nuvotonNPCT650}
+	hpZ640     = oemSystem{oem: "hp", product: "HP Z640 Workstation", sku: "T4K59AV", board: "212A", biosVersion: "M60 v02.51", biosDate: "08/20/2019", biosRelease: "2.51", oemTable: "SLIC-WKS", chassisTower: true, chipset: c612, codec: alc221, tpm: infineonSLB9665}
 	asusX99    = oemSystem{oem: "asus", board: "X99-A II", biosVersion: "1902", biosDate: "11/29/2017", biosRelease: "5.11", oemTable: "A M I   ", chassisTower: true, chipset: x99, codec: alc1150}
 )
 
@@ -783,6 +810,11 @@ func stealthEnv(env map[string]string, it identity) {
 	// The NIC behind its own PCIe root port, as a discrete 82574L sits on
 	// a board (vmm.go declares the port).
 	env["ADAPTER"] = "e1000e,bus=" + lanPortID + "0"
+	// The TPM 2.0 of the systems that have one (qemux: swtpm, tpm-tis).
+	env["TPM"] = "N"
+	if it.sys.tpm != nil {
+		env["TPM"] = "Y"
+	}
 	env["MAC"] = it.mac
 	// Where Intel boards have them: graphics 00:02.0, xHCI 00:14.0, the
 	// disk on the chipset's AHCI (00:1f.2), port 0.
@@ -853,6 +885,14 @@ func stealthConfig(it identity, gpuIDs bool) string {
 	b.WriteString(globalCfg("hda-duplex", "x-subsystem-id", fmt.Sprintf("0x%04x%04x", it.subsysVendor, it.subsysID)))
 	b.WriteString(globalCfg("hda-duplex", "x-revision-id", "0x00100001"))
 	b.WriteString(onboardConfig(it))
+	if t := it.sys.tpm; t != nil {
+		for _, kv := range [][2]string{{"x-vid", fmt.Sprintf("0x%04x", t.vid)}, {"x-did", fmt.Sprintf("0x%04x", t.did)},
+			{"x-rid", fmt.Sprintf("0x%02x", t.rid)}, {"x-manufacturer", t.manufacturer}, {"x-vendor", t.vendor},
+			{"x-fw1", fmt.Sprintf("0x%08x", t.fw1)}, {"x-fw2", fmt.Sprintf("0x%08x", t.fw2)},
+			{"x-revision", fmt.Sprint(t.revision)}, {"x-year", fmt.Sprint(t.year)}, {"x-day", fmt.Sprint(t.day)}} {
+			b.WriteString(globalCfg("tpm-tis", kv[0], kv[1]))
+		}
+	}
 	// Every PCI device carries the board maker's subsystem id, as onboard
 	// devices do (QEMU's is Red Hat 1af4:1100)...
 	b.WriteString(globalCfg("pci-device", "x-id-subsys-vendor", fmt.Sprintf("0x%04x", it.subsysVendor)))

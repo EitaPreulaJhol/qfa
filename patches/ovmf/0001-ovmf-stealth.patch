@@ -14,6 +14,8 @@ OVMF for qfa's stealth VMs (edk2-stable202605, OvmfPkgX64):
 - Firmware vendor "American Megatrends" (EDK II's is "EDK II").
 - At ExitBootServices, selects fw_cfg key 0x7f4c, which QEMU with patch
   0003's fw_cfg_io x-lock=on takes to turn fw_cfg off until reset.
+- The TPM's SHA1 and SHA256 PCR banks only (PcdTpm2HashMask), as a 2014
+  TPM 2.0 chip has, not all four of swtpm's.
 
 diff --git a/OvmfPkg/Include/Dsc/OvmfPkg.dsc.inc b/OvmfPkg/Include/Dsc/OvmfPkg.dsc.inc
 index 585545e..9d8015f 100644
@@ -29,6 +31,18 @@ index 585545e..9d8015f 100644
 +  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareRevision|0x0004028E
  !ifdef $(FIRMWARE_VER)
    gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString|L"$(FIRMWARE_VER)"
+ !endif
+diff --git a/OvmfPkg/Include/Dsc/OvmfTpmPcds.dsc.inc b/OvmfPkg/Include/Dsc/OvmfTpmPcds.dsc.inc
+index 0d55d62..1753fd3 100644
+--- a/OvmfPkg/Include/Dsc/OvmfTpmPcds.dsc.inc
++++ b/OvmfPkg/Include/Dsc/OvmfTpmPcds.dsc.inc
+@@ -4,4 +4,7 @@
+ 
+ !if $(TPM2_ENABLE) == TRUE
+   gEfiSecurityPkgTokenSpaceGuid.PcdTpmInstanceGuid|{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
++  # qfa: the SHA1 and SHA256 PCR banks of a 2014 TPM 2.0, not all of
++  # swtpm's (Tcg2Pei deallocates the others and resets once).
++  gEfiSecurityPkgTokenSpaceGuid.PcdTpm2HashMask|0x00000003
  !endif
 diff --git a/OvmfPkg/Include/OvmfPlatforms.h b/OvmfPkg/Include/OvmfPlatforms.h
 index bd67d30..c5136b7 100644
