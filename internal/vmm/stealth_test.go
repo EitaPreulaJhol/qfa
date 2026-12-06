@@ -23,10 +23,13 @@ func TestStealthIdentity(t *testing.T) {
 				t.Fatalf("identity of %s not deterministic", id)
 			}
 			oems[it.sys.oem] = true
+			if it.cpu.hostBridge == 0 || it.cpu.gpu[0] == 0 || it.cpu.gpu[1] == 0 {
+				t.Fatalf("%s: host bridge %x gpu %x", p.Name, it.cpu.hostBridge, it.cpu.gpu)
+			}
 			if cs := it.sys.chipset; cs == nil || cs.lpc == 0 || cs.ahci == 0 || cs.smbus == 0 || cs.hda == 0 || cs.rootPort == 0 || it.sys.codec>>16 == 0 {
 				t.Fatalf("%s/%s: chipset %+v codec %x", p.Name, it.sys.board, it.sys.chipset, it.sys.codec)
 			}
-			if cfg := stealthConfig(it); !strings.Contains(cfg, fmt.Sprintf("value = \"0x%04x\"", it.sys.chipset.lpc)) || !strings.Contains(cfg, "hda-duplex") {
+			if cfg := stealthConfig(it, true); !strings.Contains(cfg, fmt.Sprintf("value = \"0x%04x\"", it.sys.chipset.lpc)) || !strings.Contains(cfg, "hda-duplex") {
 				t.Fatalf("%s: config without the chipset:\n%s", p.Name, cfg)
 			}
 			if !uuidRe.MatchString(it.uuid) || !macRe.MatchString(it.mac) || !macRe.MatchString(it.kdnetMAC) {
@@ -36,7 +39,7 @@ func TestStealthIdentity(t *testing.T) {
 				t.Errorf("%s: mac %s disk %+v", id, it.mac, it.disk)
 			}
 			args, blobs := stealthSMBIOS(it, "/run/qfa", 4, true)
-			cfg := stealthConfig(it) + strings.Join(args, "\n") + cpuConfig(p)
+			cfg := stealthConfig(it, true) + strings.Join(args, "\n") + cpuConfig(p)
 			for name, b := range blobs {
 				if !strings.Contains(cfg, "file=/run/qfa/"+name) || int(b[1]) < 4 || b[len(b)-1] != 0 || b[len(b)-2] != 0 {
 					t.Errorf("blob %s: % x", name, b)

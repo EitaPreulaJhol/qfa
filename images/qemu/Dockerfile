@@ -23,7 +23,31 @@ COPY build.sh /usr/local/bin/qfa-build-qemu
 FROM build AS compile
 RUN SRC=/usr/share/qfa/qemu.tar.xz PATCHES=/usr/share/qfa/patches OUT=/out OBJ=/obj qfa-build-qemu
 
+# OVMF for stealth VMs: edk2 of the version Debian's ovmf-generic (in
+# qemux/qemu) is, so its VARS templates fit, with patches/ovmf/*.patch.
+# Secure Boot support (without SMM, as qemux's plain OVMF): a real machine
+# has the SecureBoot variable, off ("0") without keys.
+FROM debian:trixie-slim AS ovmf
+ARG EDK2_TAG=edk2-stable202605
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential uuid-dev acpica-tools nasm python3 python-is-python3 git ca-certificates \
+ && apt-get clean && rm -rf /var/lib/apt/lists/* \
+ && git clone -q --depth 1 --branch ${EDK2_TAG} https://github.com/tianocore/edk2.git /edk2 \
+ && cd /edk2 && git -c advice.detachedHead=false submodule update -q --init --depth 1 \
+      CryptoPkg/Library/OpensslLib/openssl CryptoPkg/Library/MbedTlsLib/mbedtls \
+      MdeModulePkg/Library/BrotliCustomDecompressLib/brotli BaseTools/Source/C/BrotliCompress/brotli \
+      MdePkg/Library/BaseFdtLib/libfdt MdePkg/Library/MipiSysTLib/mipisyst \
+      MdeModulePkg/Universal/RegularExpressionDxe/oniguruma SecurityPkg/DeviceSecurity/SpdmLib/libspdm
+COPY --from=patches ovmf/ /patches-ovmf/
+RUN cd /edk2 && for p in /patches-ovmf/*.patch; do echo "== qfa: applying $p"; git apply "$p"; done \
+ && make -s -C BaseTools -j"$(nproc)" >/dev/null \
+ && bash -c '. ./edksetup.sh >/dev/null && build -s -a X64 -t GCC -b RELEASE -n "$(nproc)" -p OvmfPkg/OvmfPkgX64.dsc -D FD_SIZE_4MB -D TPM2_ENABLE=TRUE -D SECURE_BOOT_ENABLE=TRUE' \
+ && cp Build/OvmfX64/RELEASE_GCC/FV/OVMF_CODE.fd /OVMF_CODE_4M.qfa.fd \
+ && cp Build/OvmfX64/RELEASE_GCC/FV/OVMF_VARS.fd /OVMF_VARS_4M.qfa.fd \
+ && ls -l /OVMF_*
+
 FROM qemux/qemu:latest
+COPY --from=ovmf /OVMF_CODE_4M.qfa.fd /usr/share/OVMF/
 COPY --from=compile /out/qemu-system-x86_64 /usr/bin/qemu-system-x86_64
 COPY --from=compile /out/version /out/patches /usr/share/qfa-qemu/
 # qemux's scripts, adjusted (each change opt-in, checked so a qemux update
@@ -35,6 +59,8 @@ COPY --from=compile /out/version /out/patches /usr/share/qfa-qemu/
 #    guest's SMBIOS (qemux does, for a stable identity).
 #  - SATA_ONBOARD=Y: SATA disks on the ports of Q35's onboard AHCI (00:1f.2,
 #    ide.0-5), not each on an AHCI controller of its own at 00:0a.0 and on.
+#  - QFA_OVMF_CODE=<file in /usr/share/OVMF>: the UEFI firmware's code,
+#    instead of the boot mode's (OVMF_CODE_4M.qfa.fd: patches/ovmf).
 RUN set -e; \
     sed -i 's|^info "Booting image\${BOOT_DESC} using QEMU v\$version..." && echo$|&\nif [ -n "${QFA_ARGS_FILE:-}" ] \&\& [ -f "$QFA_ARGS_FILE" ]; then mapfile -t qfaArgs < "$QFA_ARGS_FILE"; cmd+=("${qfaArgs[@]}"); fi|' /run/entry.sh; \
     grep -q 'QFA_ARGS_FILE' /run/entry.sh; \
@@ -45,4 +71,6 @@ RUN set -e; \
     sed -i 's|^createDevice () {$|qfaOnboard () { enabled "${SATA_ONBOARD:-}" \&\& [ "$1" -ge 3 ] \&\& [ "$1" -le 8 ]; }\nqfaAhci () { qfaOnboard "$1" \|\| echo "-device ich9-ahci,id=ahci$1,addr=$2"; }\nqfaSataBus () { if qfaOnboard "$1"; then echo "ide.$(( $1 - 3 ))"; else echo "ahci$1.0"; fi; }\n\n&|' /run/disk.sh; \
     sed -i 's|^      -device ich9-ahci,id=ahci\${diskIndex},addr=\$diskAddress \\$|      $(qfaAhci "$diskIndex" "$diskAddress") \\|' /run/disk.sh; \
     sed -i 's|bus=ahci\$diskIndex\.0,rotation_rate|bus=$(qfaSataBus "$diskIndex"),rotation_rate|' /run/disk.sh; \
-    grep -q '^qfaSataBus ()' /run/disk.sh; grep -q 'qfaAhci "$diskIndex"' /run/disk.sh; grep -q 'bus=$(qfaSataBus' /run/disk.sh
+    grep -q '^qfaSataBus ()' /run/disk.sh; grep -q 'qfaAhci "$diskIndex"' /run/disk.sh; grep -q 'bus=$(qfaSataBus' /run/disk.sh; \
+    sed -i 's|^      OVMF="/usr/share/OVMF"$|&\n      [ -n "${QFA_OVMF_CODE:-}" ] \&\& ROM="$QFA_OVMF_CODE"|' /run/boot.sh; \
+    grep -q 'ROM="$QFA_OVMF_CODE"' /run/boot.sh

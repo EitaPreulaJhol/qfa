@@ -54,6 +54,11 @@ type CPUProfile struct {
 	family   byte   // SMBIOS processor family
 	memory   string // DDR3, DDR4
 	systems  []oemSystem
+	// The platform's PCI ids: the host bridge (the CPU's DMI/DRAM
+	// controller, at 00:00.0) and the graphics (the CPU's integrated GPU,
+	// or a discrete card of the era for a CPU without one).
+	hostBridge uint16
+	gpu        [2]uint16 // vendor, device
 }
 
 // SMBIOS processor families and sockets.
@@ -128,40 +133,40 @@ var (
 
 var cpuProfiles = []CPUProfile{
 	{Name: "westmere-i7-970", Brand: "Intel(R) Core(TM) i7 CPU         970  @ 3.20GHz", Vendor: "GenuineIntel", Model: "Westmere-IBRS",
-		Family: 6, ModelNo: 44, Stepping: 2, MHz: 3200, Cores: 6, Threads: 12, L3KB: 12288, Kind: "desktop", gen: 1, socket: lga1366, family: famI7, memory: "DDR3",
+		Family: 6, ModelNo: 44, Stepping: 2, MHz: 3200, Cores: 6, Threads: 12, L3KB: 12288, Kind: "desktop", gen: 1, socket: lga1366, family: famI7, memory: "DDR3", hostBridge: 0x3405, gpu: [2]uint16{0x10de, 0x0e22},
 		systems: []oemSystem{dellT3500, asusX58}},
 	{Name: "westmere-i7-980x", Brand: "Intel(R) Core(TM) i7 CPU       X 980  @ 3.33GHz", Vendor: "GenuineIntel", Model: "Westmere-IBRS",
-		Family: 6, ModelNo: 44, Stepping: 2, MHz: 3333, Cores: 6, Threads: 12, L3KB: 12288, Kind: "desktop", gen: 1, socket: lga1366, family: famI7, memory: "DDR3",
+		Family: 6, ModelNo: 44, Stepping: 2, MHz: 3333, Cores: 6, Threads: 12, L3KB: 12288, Kind: "desktop", gen: 1, socket: lga1366, family: famI7, memory: "DDR3", hostBridge: 0x3405, gpu: [2]uint16{0x10de, 0x0e22},
 		systems: []oemSystem{dellT3500, asusX58}},
 	{Name: "sandybridge-i7-2600", Brand: "Intel(R) Core(TM) i7-2600 CPU @ 3.40GHz", Vendor: "GenuineIntel", Model: "SandyBridge-IBRS",
-		Family: 6, ModelNo: 42, Stepping: 7, MHz: 3400, Cores: 4, Threads: 8, L3KB: 8192, Kind: "desktop", gen: 2, socket: lga1155, family: famI7, memory: "DDR3",
+		Family: 6, ModelNo: 42, Stepping: 7, MHz: 3400, Cores: 4, Threads: 8, L3KB: 8192, Kind: "desktop", gen: 2, socket: lga1155, family: famI7, memory: "DDR3", hostBridge: 0x0100, gpu: [2]uint16{0x8086, 0x0102},
 		systems: []oemSystem{dell990, lenovoM91p}},
 	{Name: "sandybridge-i7-3930k", Brand: "Intel(R) Core(TM) i7-3930K CPU @ 3.20GHz", Vendor: "GenuineIntel", Model: "SandyBridge-IBRS",
-		Family: 6, ModelNo: 45, Stepping: 7, MHz: 3200, Cores: 6, Threads: 12, L3KB: 12288, Kind: "desktop", gen: 2, socket: lga2011, family: famI7, memory: "DDR3",
+		Family: 6, ModelNo: 45, Stepping: 7, MHz: 3200, Cores: 6, Threads: 12, L3KB: 12288, Kind: "desktop", gen: 2, socket: lga2011, family: famI7, memory: "DDR3", hostBridge: 0x3c00, gpu: [2]uint16{0x10de, 0x11c0},
 		systems: []oemSystem{asusX79}},
 	{Name: "ivybridge-i5-3470", Brand: "Intel(R) Core(TM) i5-3470 CPU @ 3.20GHz", Vendor: "GenuineIntel", Model: "IvyBridge-IBRS",
-		Family: 6, ModelNo: 58, Stepping: 9, MHz: 3200, Cores: 4, Threads: 4, L3KB: 6144, Kind: "desktop", gen: 3, socket: lga1155, family: famI5, memory: "DDR3",
+		Family: 6, ModelNo: 58, Stepping: 9, MHz: 3200, Cores: 4, Threads: 4, L3KB: 6144, Kind: "desktop", gen: 3, socket: lga1155, family: famI5, memory: "DDR3", hostBridge: 0x0150, gpu: [2]uint16{0x8086, 0x0152},
 		systems: []oemSystem{dell7010, hp8300, lenovoM92p}},
 	{Name: "ivybridge-i5-3570", Brand: "Intel(R) Core(TM) i5-3570 CPU @ 3.40GHz", Vendor: "GenuineIntel", Model: "IvyBridge-IBRS",
-		Family: 6, ModelNo: 58, Stepping: 9, MHz: 3400, Cores: 4, Threads: 4, L3KB: 6144, Kind: "desktop", gen: 3, socket: lga1155, family: famI5, memory: "DDR3",
+		Family: 6, ModelNo: 58, Stepping: 9, MHz: 3400, Cores: 4, Threads: 4, L3KB: 6144, Kind: "desktop", gen: 3, socket: lga1155, family: famI5, memory: "DDR3", hostBridge: 0x0150, gpu: [2]uint16{0x8086, 0x0152},
 		systems: []oemSystem{dell7010, hp8300}},
 	{Name: "haswell-i5-4570", Brand: "Intel(R) Core(TM) i5-4570 CPU @ 3.20GHz", Vendor: "GenuineIntel", Model: "Haswell-noTSX-IBRS",
-		Family: 6, ModelNo: 60, Stepping: 3, MHz: 3200, Cores: 4, Threads: 4, L3KB: 6144, Kind: "desktop", gen: 4, socket: lga1150, family: famI5, memory: "DDR3",
+		Family: 6, ModelNo: 60, Stepping: 3, MHz: 3200, Cores: 4, Threads: 4, L3KB: 6144, Kind: "desktop", gen: 4, socket: lga1150, family: famI5, memory: "DDR3", hostBridge: 0x0c00, gpu: [2]uint16{0x8086, 0x0412},
 		systems: []oemSystem{dell9020, hp800g1, lenovoM93p}},
 	{Name: "haswell-i7-4790", Brand: "Intel(R) Core(TM) i7-4790 CPU @ 3.60GHz", Vendor: "GenuineIntel", Model: "Haswell-noTSX-IBRS",
-		Family: 6, ModelNo: 60, Stepping: 3, MHz: 3600, Cores: 4, Threads: 8, L3KB: 8192, Kind: "desktop", gen: 4, socket: lga1150, family: famI7, memory: "DDR3",
+		Family: 6, ModelNo: 60, Stepping: 3, MHz: 3600, Cores: 4, Threads: 8, L3KB: 8192, Kind: "desktop", gen: 4, socket: lga1150, family: famI7, memory: "DDR3", hostBridge: 0x0c00, gpu: [2]uint16{0x8086, 0x0412},
 		systems: []oemSystem{dell9020, hp800g1, lenovoM93p}},
 	{Name: "haswell-xeon-e5-2667v3", Brand: "Intel(R) Xeon(R) CPU E5-2667 v3 @ 3.20GHz", Vendor: "GenuineIntel", Model: "Haswell-noTSX-IBRS",
-		Family: 6, ModelNo: 63, Stepping: 2, MHz: 3200, Cores: 8, Threads: 16, L3KB: 20480, Kind: "workstation", gen: 4, socket: lga2011v3, family: famXeon, memory: "DDR4",
+		Family: 6, ModelNo: 63, Stepping: 2, MHz: 3200, Cores: 8, Threads: 16, L3KB: 20480, Kind: "workstation", gen: 4, socket: lga2011v3, family: famXeon, memory: "DDR4", hostBridge: 0x2f00, gpu: [2]uint16{0x10de, 0x13bb},
 		systems: []oemSystem{dell5810, hpZ440}},
 	{Name: "haswell-xeon-e5-2680v3", Brand: "Intel(R) Xeon(R) CPU E5-2680 v3 @ 2.50GHz", Vendor: "GenuineIntel", Model: "Haswell-noTSX-IBRS",
-		Family: 6, ModelNo: 63, Stepping: 2, MHz: 2500, Cores: 12, Threads: 24, L3KB: 30720, Kind: "workstation", gen: 4, socket: lga2011v3, family: famXeon, memory: "DDR4",
+		Family: 6, ModelNo: 63, Stepping: 2, MHz: 2500, Cores: 12, Threads: 24, L3KB: 30720, Kind: "workstation", gen: 4, socket: lga2011v3, family: famXeon, memory: "DDR4", hostBridge: 0x2f00, gpu: [2]uint16{0x10de, 0x13bb},
 		systems: []oemSystem{dell5810, hpZ440}},
 	{Name: "broadwell-i7-5775c", Brand: "Intel(R) Core(TM) i7-5775C CPU @ 3.30GHz", Vendor: "GenuineIntel", Model: "Broadwell-noTSX-IBRS",
-		Family: 6, ModelNo: 71, Stepping: 1, MHz: 3300, Cores: 4, Threads: 8, L3KB: 6144, Kind: "desktop", gen: 5, socket: lga1150, family: famI7, memory: "DDR3",
+		Family: 6, ModelNo: 71, Stepping: 1, MHz: 3300, Cores: 4, Threads: 8, L3KB: 6144, Kind: "desktop", gen: 5, socket: lga1150, family: famI7, memory: "DDR3", hostBridge: 0x1610, gpu: [2]uint16{0x8086, 0x1622},
 		systems: []oemSystem{asusZ97}},
 	{Name: "broadwell-xeon-e5-2690v4", Brand: "Intel(R) Xeon(R) CPU E5-2690 v4 @ 2.60GHz", Vendor: "GenuineIntel", Model: "Broadwell-noTSX-IBRS",
-		Family: 6, ModelNo: 79, Stepping: 1, MHz: 2600, Cores: 14, Threads: 28, L3KB: 35840, Kind: "workstation", gen: 5, socket: lga2011v3, family: famXeon, memory: "DDR4",
+		Family: 6, ModelNo: 79, Stepping: 1, MHz: 2600, Cores: 14, Threads: 28, L3KB: 35840, Kind: "workstation", gen: 5, socket: lga2011v3, family: famXeon, memory: "DDR4", hostBridge: 0x6f00, gpu: [2]uint16{0x10de, 0x13bb},
 		systems: []oemSystem{dell7810, hpZ640, asusX99}},
 }
 
@@ -359,6 +364,13 @@ func hostProfile(h hostCPUInfo) *CPUProfile {
 	}
 	if h.model == 63 || h.model == 79 {
 		p.socket = lga2011v3
+	}
+	p.hostBridge, p.gpu = 0x0c00, [2]uint16{0x10de, 0x13bb}
+	switch h.model {
+	case 63:
+		p.hostBridge = 0x2f00
+	case 79:
+		p.hostBridge = 0x6f00
 	}
 	if p.Brand == "" {
 		p.Brand = "Intel(R) Xeon(R) CPU E5-2667 v3 @ 3.20GHz"
@@ -628,11 +640,17 @@ func stealthEnv(env map[string]string, it identity) {
 	env["HPET"] = "Y"
 	env["BALLOON"] = "N"
 	env["SMBIOS_HOST_SERIAL"] = "N"
+	// qemux puts a QEMU logo in the firmware (boot screen, ACPI BGRT).
+	env["LOGO"] = "N"
 }
 
 // stealthConfig is the VM's QEMU config file part (-readconfig): machine
 // and device properties, whose values have spaces.
-func stealthConfig(it identity) string {
+// stealthConfig is the VM's QEMU config file part; gpuIDs: give the VGA the
+// platform's graphics ids (Windows drives any VGA with its basic display
+// driver through the firmware's framebuffer; Linux would load i915 or
+// nouveau for them, which do not drive QEMU's VGA).
+func stealthConfig(it identity, gpuIDs bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[machine]\n  x-stealth = \"on\"\n  x-oem-id = %q\n  x-oem-table-id = %q\n", it.oemID, fmt.Sprintf("%-8s", it.sys.oemTable))
 	b.WriteString(globalCfg("ide-hd", "model", it.disk.model))
@@ -651,6 +669,12 @@ func stealthConfig(it identity) string {
 	id := func(v uint16) string { return fmt.Sprintf("0x%04x", v) }
 	b.WriteString(globalCfg("pcie-root-port", "x-id-vendor", "0x8086"))
 	b.WriteString(globalCfg("pcie-root-port", "x-id-device", id(cs.rootPort)))
+	// The CPU's host bridge (patches/ovmf: OVMF boots with it).
+	b.WriteString(globalCfg("mch", "x-id-device", id(it.cpu.hostBridge)))
+	if gpuIDs {
+		b.WriteString(globalCfg("VGA", "x-id-vendor", id(it.cpu.gpu[0])))
+		b.WriteString(globalCfg("VGA", "x-id-device", id(it.cpu.gpu[1])))
+	}
 	b.WriteString(globalCfg("ICH9-LPC", "x-id-device", id(cs.lpc)))
 	b.WriteString(globalCfg("ich9-ahci", "x-id-device", id(cs.ahci)))
 	b.WriteString(globalCfg("ICH9-SMB", "x-id-device", id(cs.smbus)))

@@ -1,0 +1,419 @@
+OVMF for qfa's stealth VMs (edk2-stable202605, OvmfPkgX64):
+- An Intel host bridge other than the i440FX is taken for Q35's MCH, so the
+  MCH can carry a real chipset's id (QEMU "mch" x-id-device, patch 0003).
+- QemuVideoDxe drives QEMU's stdvga under another PCI id (a VGA whose BAR 2
+  is the 4 KiB bochs MMIO window; Start() checks the bochs id register),
+  and passes the monitor's EDID on (EFI_EDID_DISCOVERED/ACTIVE_PROTOCOL),
+  which Windows' basic display driver reports the monitor from.
+- The boot order from QEMU finds SATA disks on the onboard AHCI (00:1f.2)
+  whatever its id (pci8086,2922 on Q35).
+- No EDK II boot entries: no UEFI shell, no BootManagerMenuApp, "EFI
+  Firmware Setup" only if fw_cfg opt/org.tianocore/FirmwareSetupSupport
+  asks for it.
+- No boot logo and so no BGRT table (TianoCore's, or the one qemux puts in).
+- Firmware vendor "American Megatrends" (EDK II's is "EDK II").
+
+diff --git a/OvmfPkg/Include/Dsc/OvmfPkg.dsc.inc b/OvmfPkg/Include/Dsc/OvmfPkg.dsc.inc
+index 585545e..9d8015f 100644
+--- a/OvmfPkg/Include/Dsc/OvmfPkg.dsc.inc
++++ b/OvmfPkg/Include/Dsc/OvmfPkg.dsc.inc
+@@ -3,6 +3,10 @@
+ ##
+ 
+ [PcdsFixedAtBuild.common]
++  # The firmware of the era's OEM machines (EFI_SYSTEM_TABLE.FirmwareVendor,
++  # Linux's /sys/firmware/efi/fw_vendor; "EDK II" by default).
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVendor|L"American Megatrends"
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareRevision|0x0004028E
+ !ifdef $(FIRMWARE_VER)
+   gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString|L"$(FIRMWARE_VER)"
+ !endif
+diff --git a/OvmfPkg/Include/OvmfPlatforms.h b/OvmfPkg/Include/OvmfPlatforms.h
+index bd67d30..c5136b7 100644
+--- a/OvmfPkg/Include/OvmfPlatforms.h
++++ b/OvmfPkg/Include/OvmfPlatforms.h
+@@ -23,6 +23,34 @@
+ #define OVMF_HOSTBRIDGE_DID \
+   PCI_LIB_ADDRESS (0, 0, 0, PCI_DEVICE_ID_OFFSET)
+ 
++#define OVMF_HOSTBRIDGE_VID \
++  PCI_LIB_ADDRESS (0, 0, 0, PCI_VENDOR_ID_OFFSET)
++
++/**
++  The host bridge's device id, as OVMF knows the machines. A Q35 machine
++  can give its MCH a real chipset's id (QEMU's "mch" x-id-device, so that
++  the guest sees, say, a Haswell DRAM controller and not "82G33/G31/P35/P31
++  Express DRAM Controller"): an Intel host bridge that is not the i440FX is
++  taken for Q35's.
++**/
++STATIC inline
++UINT16
++OvmfReadHostBridgeDevId (
++  VOID
++  )
++{
++  UINT16  DevId;
++
++  DevId = PciRead16 (OVMF_HOSTBRIDGE_DID);
++  if ((DevId != INTEL_82441_DEVICE_ID) && (DevId != INTEL_Q35_MCH_DEVICE_ID) &&
++      (DevId != 0xFFFF) && (PciRead16 (OVMF_HOSTBRIDGE_VID) == 0x8086))
++  {
++    DevId = INTEL_Q35_MCH_DEVICE_ID;
++  }
++
++  return DevId;
++}
++
+ //
+ // Values we program into the PM base address registers
+ //
+diff --git a/OvmfPkg/Library/AcpiTimerLib/BaseAcpiTimerLib.c b/OvmfPkg/Library/AcpiTimerLib/BaseAcpiTimerLib.c
+index 150fe07..7c7b1a7 100644
+--- a/OvmfPkg/Library/AcpiTimerLib/BaseAcpiTimerLib.c
++++ b/OvmfPkg/Library/AcpiTimerLib/BaseAcpiTimerLib.c
+@@ -39,7 +39,7 @@ AcpiTimerLibConstructor (
+   //
+   // Query Host Bridge DID to determine platform type
+   //
+-  HostBridgeDevId = PciRead16 (OVMF_HOSTBRIDGE_DID);
++  HostBridgeDevId = OvmfReadHostBridgeDevId ();
+   switch (HostBridgeDevId) {
+     case INTEL_82441_DEVICE_ID:
+       Pmba       = POWER_MGMT_REGISTER_PIIX4 (PIIX4_PMBA);
+diff --git a/OvmfPkg/Library/AcpiTimerLib/BaseRomAcpiTimerLib.c b/OvmfPkg/Library/AcpiTimerLib/BaseRomAcpiTimerLib.c
+index 9b3cd05..9eb1f52 100644
+--- a/OvmfPkg/Library/AcpiTimerLib/BaseRomAcpiTimerLib.c
++++ b/OvmfPkg/Library/AcpiTimerLib/BaseRomAcpiTimerLib.c
+@@ -37,7 +37,7 @@ AcpiTimerLibConstructor (
+   //
+   // Query Host Bridge DID to determine platform type
+   //
+-  HostBridgeDevId = PciRead16 (OVMF_HOSTBRIDGE_DID);
++  HostBridgeDevId = OvmfReadHostBridgeDevId ();
+   switch (HostBridgeDevId) {
+     case INTEL_82441_DEVICE_ID:
+       Pmba       = POWER_MGMT_REGISTER_PIIX4 (PIIX4_PMBA);
+@@ -105,7 +105,7 @@ InternalAcpiGetTimerTick (
+   //
+   // Query Host Bridge DID to determine platform type
+   //
+-  HostBridgeDevId = PciRead16 (OVMF_HOSTBRIDGE_DID);
++  HostBridgeDevId = OvmfReadHostBridgeDevId ();
+   switch (HostBridgeDevId) {
+     case INTEL_82441_DEVICE_ID:
+       Pmba = POWER_MGMT_REGISTER_PIIX4 (PIIX4_PMBA);
+diff --git a/OvmfPkg/Library/PeilessStartupLib/Hob.c b/OvmfPkg/Library/PeilessStartupLib/Hob.c
+index 725927d..86a7ecd 100644
+--- a/OvmfPkg/Library/PeilessStartupLib/Hob.c
++++ b/OvmfPkg/Library/PeilessStartupLib/Hob.c
+@@ -41,7 +41,7 @@ ConstructSecHobList (
+   EFI_HOB_PLATFORM_INFO       PlatformInfoHob;
+ 
+   ZeroMem (&PlatformInfoHob, sizeof (PlatformInfoHob));
+-  PlatformInfoHob.HostBridgeDevId = PciRead16 (OVMF_HOSTBRIDGE_DID);
++  PlatformInfoHob.HostBridgeDevId = OvmfReadHostBridgeDevId ();
+   PlatformGetSystemMemorySizeBelow4gb (&PlatformInfoHob);
+   LowMemorySize = PlatformInfoHob.LowMemory;
+   ASSERT (LowMemorySize != 0);
+diff --git a/OvmfPkg/Library/PeilessStartupLib/PeilessStartup.c b/OvmfPkg/Library/PeilessStartupLib/PeilessStartup.c
+index 170860f..65d453d 100644
+--- a/OvmfPkg/Library/PeilessStartupLib/PeilessStartup.c
++++ b/OvmfPkg/Library/PeilessStartupLib/PeilessStartup.c
+@@ -57,7 +57,7 @@ InitializePlatform (
+   PlatformInfoHob->DefaultMaxCpuNumber = 64;
+   PlatformInfoHob->PcdPciMmio64Size    = 0x800000000;
+ 
+-  PlatformInfoHob->HostBridgeDevId = PciRead16 (OVMF_HOSTBRIDGE_DID);
++  PlatformInfoHob->HostBridgeDevId = OvmfReadHostBridgeDevId ();
+   DEBUG ((DEBUG_INFO, "HostBridgeDeviceId = 0x%x\n", PlatformInfoHob->HostBridgeDevId));
+ 
+   PlatformAddressWidthInitialization (PlatformInfoHob);
+diff --git a/OvmfPkg/Library/PlatformBootManagerLib/BdsPlatform.c b/OvmfPkg/Library/PlatformBootManagerLib/BdsPlatform.c
+index b696f1b..9951db3 100644
+--- a/OvmfPkg/Library/PlatformBootManagerLib/BdsPlatform.c
++++ b/OvmfPkg/Library/PlatformBootManagerLib/BdsPlatform.c
+@@ -152,7 +152,10 @@ PlatformRegisterOptionsAndKeys (
+   Esc.ScanCode    = SCAN_ESC;
+   Esc.UnicodeChar = CHAR_NULL;
+   Status          = EfiBootManagerGetBootManagerMenu (&BootOption);
+-  ASSERT_EFI_ERROR (Status);
++  if (EFI_ERROR (Status)) {
++    return; // built without the boot manager menu (an EDK II boot entry)
++  }
++
+   Status = EfiBootManagerAddKeyOptionVariable (
+              NULL,
+              (UINT16)BootOption.OptionNumber,
+@@ -327,7 +330,7 @@ PlatformBootManagerBeforeConsole (
+              );
+ 
+   if (RETURN_ERROR (Status)) {
+-    FirmwareSetupEnabled = TRUE;
++    FirmwareSetupEnabled = FALSE; // "EFI Firmware Setup": an EDK II boot entry
+   }
+ 
+   PlatformRegisterFvBootOption (
+diff --git a/OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c b/OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c
+index 2fe6ab3..3e8fe42 100644
+--- a/OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c
++++ b/OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c
+@@ -806,7 +806,11 @@ TranslatePciOfwNodes (
+                 Slave ? "Slave" : "Master"
+                 );
+   } else if ((NumNodes >= FirstNonBridge + 3) &&
+-             SubstringEq (OfwNode[FirstNonBridge + 0].DriverName, "pci8086,2922") &&
++             (SubstringEq (OfwNode[FirstNonBridge + 0].DriverName, "pci8086,2922") ||
++              // the onboard AHCI with a real chipset's id
++              ((OfwNode[FirstNonBridge + 0].DriverName.Len == 12) &&
++               (AsciiStrnCmp (OfwNode[FirstNonBridge + 0].DriverName.Ptr, "pci8086,", 8) == 0) &&
++               SubstringEq (OfwNode[FirstNonBridge + 0].UnitAddress, "1f,2"))) &&
+              SubstringEq (OfwNode[FirstNonBridge + 1].DriverName, "drive") &&
+              SubstringEq (OfwNode[FirstNonBridge + 2].DriverName, "disk")
+              )
+diff --git a/OvmfPkg/Library/ResetSystemLib/BaseResetShutdown.c b/OvmfPkg/Library/ResetSystemLib/BaseResetShutdown.c
+index c21d3c8..1be65d6 100644
+--- a/OvmfPkg/Library/ResetSystemLib/BaseResetShutdown.c
++++ b/OvmfPkg/Library/ResetSystemLib/BaseResetShutdown.c
+@@ -32,7 +32,7 @@ ResetShutdown (
+   UINT16  HostBridgeDevId;
+ 
+   AcpiPmBaseAddress = 0;
+-  HostBridgeDevId   = PciRead16 (OVMF_HOSTBRIDGE_DID);
++  HostBridgeDevId   = OvmfReadHostBridgeDevId ();
+   switch (HostBridgeDevId) {
+     case INTEL_82441_DEVICE_ID:
+       AcpiPmBaseAddress = PIIX4_PMBA_VALUE;
+diff --git a/OvmfPkg/OvmfPkgX64.dsc b/OvmfPkg/OvmfPkgX64.dsc
+index 29027fa..f154259 100644
+--- a/OvmfPkg/OvmfPkgX64.dsc
++++ b/OvmfPkg/OvmfPkgX64.dsc
+@@ -42,7 +42,7 @@
+   #
+   # Shell can be useful for debugging but should not be enabled for production
+   #
+-  DEFINE BUILD_SHELL             = TRUE
++  DEFINE BUILD_SHELL             = FALSE
+ 
+   #
+   # Network definition
+diff --git a/OvmfPkg/OvmfPkgX64.fdf b/OvmfPkg/OvmfPkgX64.fdf
+index 545404f..15a892e 100644
+--- a/OvmfPkg/OvmfPkgX64.fdf
++++ b/OvmfPkg/OvmfPkgX64.fdf
+@@ -231,7 +231,6 @@ INF  MdeModulePkg/Universal/Console/TerminalDxe/TerminalDxe.inf
+ INF  MdeModulePkg/Universal/DriverHealthManagerDxe/DriverHealthManagerDxe.inf
+ INF  MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+ INF  MdeModulePkg/Application/UiApp/UiApp.inf
+-INF  MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenuApp.inf
+ INF  OvmfPkg/QemuKernelLoaderFsDxe/QemuKernelLoaderFsDxe.inf
+ INF  MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf
+ INF  MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+@@ -264,13 +263,11 @@ INF  OvmfPkg/AcpiPlatformDxe/AcpiPlatformDxe.inf
+ !if $(STANDALONE_MM_ENABLE) != TRUE
+ INF  MdeModulePkg/Universal/Acpi/BootScriptExecutorDxe/BootScriptExecutorDxe.inf
+ !endif
+-INF  MdeModulePkg/Universal/Acpi/BootGraphicsResourceTableDxe/BootGraphicsResourceTableDxe.inf
+ 
+ INF  FatPkg/EnhancedFatDxe/Fat.inf
+ INF  MdeModulePkg/Universal/Disk/UdfDxe/UdfDxe.inf
+ INF  OvmfPkg/VirtioFsDxe/VirtioFsDxe.inf
+ 
+-INF MdeModulePkg/Logo/LogoDxe.inf
+ 
+ INF OvmfPkg/TdxDxe/TdxDxe.inf
+ 
+diff --git a/OvmfPkg/PlatformPei/Platform.c b/OvmfPkg/PlatformPei/Platform.c
+index 1768a24..2b8134e 100644
+--- a/OvmfPkg/PlatformPei/Platform.c
++++ b/OvmfPkg/PlatformPei/Platform.c
+@@ -346,7 +346,7 @@ InitializePlatform (
+   //
+   // Query Host Bridge DID
+   //
+-  PlatformInfoHob->HostBridgeDevId = PciRead16 (OVMF_HOSTBRIDGE_DID);
++  PlatformInfoHob->HostBridgeDevId = OvmfReadHostBridgeDevId ();
+   AddressWidthInitialization (PlatformInfoHob);
+ 
+   MaxCpuCountInitialization (PlatformInfoHob);
+diff --git a/OvmfPkg/QemuVideoDxe/Driver.c b/OvmfPkg/QemuVideoDxe/Driver.c
+index 6feca83..254e6b3 100644
+--- a/OvmfPkg/QemuVideoDxe/Driver.c
++++ b/OvmfPkg/QemuVideoDxe/Driver.c
+@@ -74,6 +74,38 @@ QEMU_VIDEO_CARD  gQemuVideoCardList[] = {
+   }
+ };
+ 
++//
++// QEMU's stdvga with a real card's PCI ids (its "x-id-vendor"/"x-id-device"):
++// a VGA whose BAR 2 is the 4 KiB MMIO window of the bochs registers. Start()
++// checks the bochs id register before driving it.
++//
++STATIC QEMU_VIDEO_CARD  mStdVgaOtherId = {
++  PCI_CLASS_DISPLAY_VGA, 0, 0, QEMU_VIDEO_BOCHS_MMIO, L"Standard VGA"
++};
++
++STATIC
++QEMU_VIDEO_CARD *
++QemuVideoDetectStdVga (
++  IN EFI_PCI_IO_PROTOCOL  *PciIo,
++  IN PCI_TYPE00           *Pci
++  )
++{
++  EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR  *Desc;
++  BOOLEAN                            Match;
++
++  if (!IS_PCI_VGA (Pci)) {
++    return NULL;
++  }
++
++  if (EFI_ERROR (PciIo->GetBarAttributes (PciIo, PCI_BAR_IDX2, NULL, (VOID **)&Desc))) {
++    return NULL;
++  }
++
++  Match = (BOOLEAN)((Desc->ResType == ACPI_ADDRESS_SPACE_TYPE_MEM) && (Desc->AddrLen == SIZE_4KB));
++  FreePool (Desc);
++  return Match ? &mStdVgaOtherId : NULL;
++}
++
+ static QEMU_VIDEO_CARD *
+ QemuVideoDetect (
+   IN UINT8   SubClass,
+@@ -156,6 +188,10 @@ QemuVideoControllerDriverSupported (
+   }
+ 
+   Card = QemuVideoDetect (Pci.Hdr.ClassCode[1], Pci.Hdr.VendorId, Pci.Hdr.DeviceId);
++  if (Card == NULL) {
++    Card = QemuVideoDetectStdVga (PciIo, &Pci);
++  }
++
+   if (Card != NULL) {
+     DEBUG ((DEBUG_INFO, "QemuVideo: %s detected\n", Card->Name));
+     Status = EFI_SUCCESS;
+@@ -256,6 +292,10 @@ QemuVideoControllerDriverStart (
+   // Determine card variant.
+   //
+   Card = QemuVideoDetect (Pci.Hdr.ClassCode[1], Pci.Hdr.VendorId, Pci.Hdr.DeviceId);
++  if (Card == NULL) {
++    Card = QemuVideoDetectStdVga (Private->PciIo, &Pci);
++  }
++
+   if (Card == NULL) {
+     Status = EFI_DEVICE_ERROR;
+     goto ClosePciIo;
+@@ -451,6 +491,22 @@ QemuVideoControllerDriverStart (
+     goto DestructQemuVideoGraphics;
+   }
+ 
++  if (Private->EdidActive.SizeOfEdid != 0) {
++    if (EFI_ERROR (
++          gBS->InstallMultipleProtocolInterfaces (
++                 &Private->Handle,
++                 &gEfiEdidDiscoveredProtocolGuid,
++                 &Private->EdidDiscovered,
++                 &gEfiEdidActiveProtocolGuid,
++                 &Private->EdidActive,
++                 NULL
++                 )
++          ))
++    {
++      Private->EdidActive.SizeOfEdid = 0;
++    }
++  }
++
+   //
+   // Reference parent handle from child handle.
+   //
+@@ -581,6 +637,17 @@ QemuVideoControllerDriverStop (
+   ASSERT (Private->Handle == ChildHandleBuffer[0]);
+ 
+   QemuVideoGraphicsOutputDestructor (Private);
++  if (Private->EdidActive.SizeOfEdid != 0) {
++    gBS->UninstallMultipleProtocolInterfaces (
++           Private->Handle,
++           &gEfiEdidDiscoveredProtocolGuid,
++           &Private->EdidDiscovered,
++           &gEfiEdidActiveProtocolGuid,
++           &Private->EdidActive,
++           NULL
++           );
++  }
++
+   //
+   // Remove the GOP protocol interface from the system
+   //
+diff --git a/OvmfPkg/QemuVideoDxe/Initialize.c b/OvmfPkg/QemuVideoDxe/Initialize.c
+index ef5e7c8..cf8cded 100644
+--- a/OvmfPkg/QemuVideoDxe/Initialize.c
++++ b/OvmfPkg/QemuVideoDxe/Initialize.c
+@@ -328,6 +328,15 @@ QemuVideoBochsEdid (
+     return;
+   }
+ 
++  //
++  // The monitor's EDID, for the OS (Windows' basic display driver reports
++  // the monitor from EFI_EDID_ACTIVE_PROTOCOL); Driver.c installs these.
++  //
++  Private->EdidDiscovered.SizeOfEdid = sizeof (Private->Edid);
++  Private->EdidDiscovered.Edid       = Private->Edid;
++  Private->EdidActive.SizeOfEdid     = sizeof (Private->Edid);
++  Private->EdidActive.Edid           = Private->Edid;
++
+   DEBUG ((
+     DEBUG_INFO,
+     "%a: blob found (extensions: %d)\n",
+@@ -377,7 +386,6 @@ QemuVideoBochsEdid (
+     ASSERT_RETURN_ERROR (Status);
+   }
+ 
+-  // TODO: register edid as gEfiEdidDiscoveredProtocolGuid ?
+ }
+ 
+ EFI_STATUS
+diff --git a/OvmfPkg/QemuVideoDxe/Qemu.h b/OvmfPkg/QemuVideoDxe/Qemu.h
+index 3a190ae..7e1f193 100644
+--- a/OvmfPkg/QemuVideoDxe/Qemu.h
++++ b/OvmfPkg/QemuVideoDxe/Qemu.h
+@@ -18,6 +18,8 @@
+ #include <Protocol/PciIo.h>
+ #include <Protocol/DriverSupportedEfiVersion.h>
+ #include <Protocol/DevicePath.h>
++#include <Protocol/EdidDiscovered.h>
++#include <Protocol/EdidActive.h>
+ 
+ #include <Library/DebugLib.h>
+ #include <Library/UefiDriverEntryPoint.h>
+@@ -117,6 +119,8 @@ typedef struct {
+   UINT8                           FrameBufferVramBarIndex;
+ 
+   UINT8                           Edid[128];
++  EFI_EDID_DISCOVERED_PROTOCOL    EdidDiscovered;
++  EFI_EDID_ACTIVE_PROTOCOL        EdidActive;
+ } QEMU_VIDEO_PRIVATE_DATA;
+ 
+ ///
+diff --git a/OvmfPkg/QemuVideoDxe/QemuVideoDxe.inf b/OvmfPkg/QemuVideoDxe/QemuVideoDxe.inf
+index 9bca56e..6dc2cb6 100644
+--- a/OvmfPkg/QemuVideoDxe/QemuVideoDxe.inf
++++ b/OvmfPkg/QemuVideoDxe/QemuVideoDxe.inf
+@@ -57,6 +57,8 @@
+   gEfiGraphicsOutputProtocolGuid                # PROTOCOL BY_START
+   gEfiDevicePathProtocolGuid                    # PROTOCOL BY_START
+   gEfiPciIoProtocolGuid                         # PROTOCOL TO_START
++  gEfiEdidDiscoveredProtocolGuid                # PROTOCOL BY_START
++  gEfiEdidActiveProtocolGuid                    # PROTOCOL BY_START
+ 
+ [FeaturePcd]
+   gUefiOvmfPkgTokenSpaceGuid.PcdRemapFrameBufferWriteCombine
+diff --git a/OvmfPkg/SmmAccess/SmmAccessPei.c b/OvmfPkg/SmmAccess/SmmAccessPei.c
+index ded22f0..2d348b2 100644
+--- a/OvmfPkg/SmmAccess/SmmAccessPei.c
++++ b/OvmfPkg/SmmAccess/SmmAccessPei.c
+@@ -277,7 +277,7 @@ SmmAccessPeiEntryPoint (
+   //
+   // Verify if we're running on a Q35 machine type.
+   //
+-  HostBridgeDevId = PciRead16 (OVMF_HOSTBRIDGE_DID);
++  HostBridgeDevId = OvmfReadHostBridgeDevId ();
+   if (HostBridgeDevId != INTEL_Q35_MCH_DEVICE_ID) {
+     DEBUG ((
+       DEBUG_ERROR,

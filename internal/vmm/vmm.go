@@ -575,7 +575,13 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	}
 	if o.Stealth {
 		stealthEnv(env, ident)
-		machineCfg += stealthConfig(ident)
+		machineCfg += stealthConfig(ident, img.OS == "windows")
+		// qfa's OVMF (patches/ovmf) for the modes that boot the plain one:
+		// it boots with the CPU's host bridge id and has no EDK II traits.
+		switch env["BOOT_MODE"] {
+		case "", "uefi", "windows", "windows_plain":
+			env["QFA_OVMF_CODE"] = "OVMF_CODE_4M.qfa.fd"
+		}
 		env["ARGUMENTS"] += stealthAudio
 		// pvpanic (ACPI QEMU0001), vmcoreinfo (fw_cfg, whose ACPI node
 		// stealth drops) and the virtio-scsi dump controller are QEMU's own.
