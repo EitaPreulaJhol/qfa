@@ -537,6 +537,9 @@ func (m *Manager) suggest(iso ISO) ISOSuggestion {
 	if iso.OS == "windows" && iso.Label != "" {
 		name = "windows-" + strings.Trim(slugRe.ReplaceAllString(strings.ToLower(iso.Label), "-"), "-")
 	}
+	if n := isoFileName(iso); n != "" {
+		name = n
+	}
 	if len(name) > 40 {
 		name = strings.Trim(name[:40], "-")
 	}
@@ -569,6 +572,38 @@ func (m *Manager) suggest(iso ISO) ISOSuggestion {
 		s.Notes = append(s.Notes, fmt.Sprintf("Only %d GiB free above qfa's reserve: the install and its image need about %d GiB.", max(free, 0), 2*s.DiskGiB/3))
 	}
 	return s
+}
+
+// isoNoise: words of ISO file names that say nothing about the system
+// (language, architecture, media).
+var isoNoise = map[string]bool{"x64": true, "x86": true, "amd64": true, "x86_64": true, "64bit": true,
+	"dvd": true, "iso": true, "version": true, "editions": true, "edition": true, "release": true}
+
+// isoLangRe: a language tag (en-us), and x86_64 before it is split.
+var isoLangRe = regexp.MustCompile(`(^|[^a-z0-9])([a-z]{2}-[a-z]{2}|x86_64)([^a-z0-9]|$)`)
+
+// isoFileName is an image name from the ISO's file name, when it names the
+// system (en-us_windows_11_enterprise_ltsc_2024.iso: windows-11-enterprise-
+// ltsc-2024), which Windows labels (CES_X64FREO_EN-US_DV9) do not; "" if
+// it does not.
+func isoFileName(iso ISO) string {
+	base := strings.ToLower(strings.TrimSuffix(iso.Name, filepath.Ext(iso.Name)))
+	base = isoLangRe.ReplaceAllString(isoLangRe.ReplaceAllString(base, "$1 $3"), "$1 $3")
+	var words []string
+	for _, w := range slugRe.Split(base, -1) {
+		if w != "" && !isoNoise[w] {
+			words = append(words, w)
+		}
+	}
+	name := strings.Trim(slugRe.ReplaceAllString(strings.Join(words, "-"), "-"), "-")
+	want := map[string]string{"windows": "win"}[iso.OS]
+	if want == "" && iso.Distro != "" {
+		want = strings.ToLower(strings.Fields(iso.Distro)[0])
+	}
+	if want == "" || !strings.Contains(name, want) {
+		return ""
+	}
+	return name
 }
 
 // --------------------------------------------------------------- install
@@ -651,6 +686,12 @@ func isoEnv(env map[string]string, dir string, o CreateOptions) {
 	if o.Install.OS != "windows" {
 		return
 	}
+	// dockurr/windows reads QEMU's output for the firmware's boot lines (to
+	// press a key at "boot from CD" and to know the machine booted) and
+	// stops QEMU after 30 s without them: COM1 stays qfa's socket and is
+	// copied to QEMU's stdout, dockurr's pipe.
+	env["SERIAL"] = "chardev:qfaserial"
+	env["ARGUMENTS"] += " -chardev socket,id=qfaserial,path=" + runInGuest + "/serial.sock,server=on,wait=off,logfile=/dev/stdout"
 	if o.Install.User != "" {
 		env["USERNAME"] = o.Install.User
 	}

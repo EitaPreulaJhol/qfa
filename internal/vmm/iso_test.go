@@ -121,3 +121,36 @@ func TestNICLine(t *testing.T) {
 		t.Fatalf("parsed %q", m)
 	}
 }
+
+func TestISOFileName(t *testing.T) {
+	for file, want := range map[string]string{
+		"en-us_windows_11_enterprise_ltsc_2024.iso":                                                  "windows-11-enterprise-ltsc-2024",
+		"en-us_windows_11_consumer_editions_version_25h2.iso":                                        "windows-11-consumer-25h2",
+		"Win11_24H2_English_x64.iso":                                                                 "win11-24h2-english",
+		"26100.1742.240906-0331.ge_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso": "",
+	} {
+		if got := isoFileName(ISO{Name: file, OS: "windows"}); got != want {
+			t.Errorf("%s: %q, want %q", file, got, want)
+		}
+	}
+	if got := isoFileName(ISO{Name: "debian-12.15.0-amd64-netinst.iso", OS: "linux", Distro: "Debian"}); got != "debian-12-15-0-netinst" {
+		t.Errorf("debian: %q", got)
+	}
+	if got := isoFileName(ISO{Name: "custom.iso", OS: "linux", Distro: "Debian"}); got != "" {
+		t.Errorf("custom: %q", got)
+	}
+}
+
+func TestISOEnvSerial(t *testing.T) {
+	env := map[string]string{"BOOT": "x", "SERIAL": "unix:/run/qfa/serial.sock,server=on,wait=off"}
+	isoEnv(env, "", CreateOptions{ISO: "w.iso", Install: InstallOptions{OS: "windows"}})
+	if env["SERIAL"] != "chardev:qfaserial" || !strings.Contains(env["ARGUMENTS"], "id=qfaserial,path=/run/qfa/serial.sock") ||
+		!strings.Contains(env["ARGUMENTS"], "logfile=/dev/stdout") || env["BOOT"] != "" {
+		t.Errorf("windows install env: %v", env)
+	}
+	env = map[string]string{"SERIAL": "unix:/run/qfa/serial.sock,server=on,wait=off"}
+	isoEnv(env, "", CreateOptions{ISO: "l.iso", Install: InstallOptions{OS: "linux"}})
+	if env["SERIAL"] != "unix:/run/qfa/serial.sock,server=on,wait=off" || env["ARGUMENTS"] != "" {
+		t.Errorf("linux install env: %v", env)
+	}
+}
