@@ -33,10 +33,16 @@ COPY --from=compile /out/version /out/patches /usr/share/qfa-qemu/
 #  - BALLOON=N: no virtio-balloon (qemux always adds one to Linux guests).
 #  - SMBIOS_HOST_SERIAL=N: do not copy the host's product serial into the
 #    guest's SMBIOS (qemux does, for a stable identity).
+#  - SATA_ONBOARD=Y: SATA disks on the ports of Q35's onboard AHCI (00:1f.2,
+#    ide.0-5), not each on an AHCI controller of its own at 00:0a.0 and on.
 RUN set -e; \
     sed -i 's|^info "Booting image\${BOOT_DESC} using QEMU v\$version..." && echo$|&\nif [ -n "${QFA_ARGS_FILE:-}" ] \&\& [ -f "$QFA_ARGS_FILE" ]; then mapfile -t qfaArgs < "$QFA_ARGS_FILE"; cmd+=("${qfaArgs[@]}"); fi|' /run/entry.sh; \
     grep -q 'QFA_ARGS_FILE' /run/entry.sh; \
     sed -i 's|^  if \[\[ "\${BOOT_MODE,,}" != "windows"\* \]\] \|\| enabled "\${BALLOONING:-}"; then$|  if ! disabled "${BALLOON:-}" \&\& { [[ "${BOOT_MODE,,}" != "windows"* ]] \|\| enabled "${BALLOONING:-}"; }; then|' /run/config.sh; \
     grep -q 'disabled "${BALLOON:-}"' /run/config.sh; \
     sed -i 's|^detectSmbiosSerial$|disabled "${SMBIOS_HOST_SERIAL:-}" \&\& SM_BIOS="" \|\| detectSmbiosSerial|' /run/boot.sh; \
-    grep -q 'SMBIOS_HOST_SERIAL' /run/boot.sh
+    grep -q 'SMBIOS_HOST_SERIAL' /run/boot.sh; \
+    sed -i 's|^createDevice () {$|qfaOnboard () { enabled "${SATA_ONBOARD:-}" \&\& [ "$1" -ge 3 ] \&\& [ "$1" -le 8 ]; }\nqfaAhci () { qfaOnboard "$1" \|\| echo "-device ich9-ahci,id=ahci$1,addr=$2"; }\nqfaSataBus () { if qfaOnboard "$1"; then echo "ide.$(( $1 - 3 ))"; else echo "ahci$1.0"; fi; }\n\n&|' /run/disk.sh; \
+    sed -i 's|^      -device ich9-ahci,id=ahci\${diskIndex},addr=\$diskAddress \\$|      $(qfaAhci "$diskIndex" "$diskAddress") \\|' /run/disk.sh; \
+    sed -i 's|bus=ahci\$diskIndex\.0,rotation_rate|bus=$(qfaSataBus "$diskIndex"),rotation_rate|' /run/disk.sh; \
+    grep -q '^qfaSataBus ()' /run/disk.sh; grep -q 'qfaAhci "$diskIndex"' /run/disk.sh; grep -q 'bus=$(qfaSataBus' /run/disk.sh

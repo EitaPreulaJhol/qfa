@@ -76,26 +76,54 @@ type oemSystem struct {
 	biosRelease  string // major.minor
 	oemTable     string // ACPI OEM table id
 	chassisTower bool
+	chipset      *chipset
+	codec        uint32 // HD Audio codec vendor and device id
+}
+
+// chipset is the PCI ids of a board's southbridge (PCH) functions, which
+// replace Q35's ICH9 ones (2007, older than any profile). The host bridge
+// (MCH 8086:29c0) stays: OVMF only boots on Q35's or i440FX's.
+type chipset struct {
+	name                            string
+	lpc, ahci, smbus, hda, rootPort uint16
+	xhci                            uint16 // 0: none in the chipset (an add-on NEC controller)
 }
 
 var (
-	dellT3500  = oemSystem{oem: "dell", product: "Precision WorkStation T3500", board: "09KPNV", biosVersion: "A17", biosDate: "08/29/2013", biosRelease: "17.0", oemTable: "WN09   ", chassisTower: true}
-	asusX58    = oemSystem{oem: "asus", board: "P6X58D-E", biosVersion: "0701", biosDate: "11/22/2010", biosRelease: "8.15", oemTable: "OEMXSDT ", chassisTower: true}
-	asusX79    = oemSystem{oem: "asus", board: "P9X79", biosVersion: "4801", biosDate: "08/07/2014", biosRelease: "4.6", oemTable: "A M I   ", chassisTower: true}
-	dell990    = oemSystem{oem: "dell", product: "OptiPlex 990", board: "0VNP2H", biosVersion: "A23", biosDate: "11/02/2017", biosRelease: "4.6", oemTable: "CBX3   "}
-	lenovoM91p = oemSystem{oem: "lenovo", product: "4518A1U", family: "ThinkCentre M91p", version: "ThinkCentre M91p", board: "LENOVO", biosVersion: "9HKT61AUS", biosDate: "03/20/2013", biosRelease: "1.97", oemTable: "TC-9H   "}
-	dell7010   = oemSystem{oem: "dell", product: "OptiPlex 7010", board: "0GY6Y8", biosVersion: "A29", biosDate: "06/28/2018", biosRelease: "4.6", oemTable: "CBX3   "}
-	hp8300     = oemSystem{oem: "hp", product: "HP Compaq Elite 8300 SFF", sku: "QV996AV", board: "3397", biosVersion: "K01 v03.06", biosDate: "03/05/2018", biosRelease: "3.6", oemTable: "SLIC-BPC"}
-	lenovoM92p = oemSystem{oem: "lenovo", product: "3238C6U", family: "ThinkCentre M92p", version: "ThinkCentre M92p", board: "MAHOBAY", biosVersion: "9SKT9BAUS", biosDate: "03/07/2018", biosRelease: "1.155", oemTable: "TC-9S   "}
-	dell9020   = oemSystem{oem: "dell", product: "OptiPlex 9020", board: "0PC5F7", biosVersion: "A25", biosDate: "05/30/2019", biosRelease: "4.6", oemTable: "CBX3   "}
-	hp800g1    = oemSystem{oem: "hp", product: "HP EliteDesk 800 G1 SFF", sku: "C8N26AV", board: "18E7", biosVersion: "L01 v02.75", biosDate: "05/04/2018", biosRelease: "2.75", oemTable: "SLIC-BPC"}
-	lenovoM93p = oemSystem{oem: "lenovo", product: "10A7S0J300", family: "ThinkCentre M93p", version: "ThinkCentre M93p", board: "SHARKBAY", biosVersion: "FBKTD8AUS", biosDate: "04/11/2019", biosRelease: "1.216", oemTable: "TC-FB   "}
-	dell5810   = oemSystem{oem: "dell", product: "Precision Tower 5810", board: "0K240Y", biosVersion: "A34", biosDate: "10/14/2019", biosRelease: "65.34", oemTable: "CBX3   ", chassisTower: true}
-	hpZ440     = oemSystem{oem: "hp", product: "HP Z440 Workstation", sku: "G1X55AV", board: "212B", biosVersion: "M60 v02.51", biosDate: "08/20/2019", biosRelease: "2.51", oemTable: "SLIC-WKS", chassisTower: true}
-	asusZ97    = oemSystem{oem: "asus", board: "Z97-A", biosVersion: "2801", biosDate: "11/11/2015", biosRelease: "4.6", oemTable: "A M I   ", chassisTower: true}
-	dell7810   = oemSystem{oem: "dell", product: "Precision Tower 7810", board: "0GWHMW", biosVersion: "A33", biosDate: "08/06/2019", biosRelease: "65.33", oemTable: "CBX3   ", chassisTower: true}
-	hpZ640     = oemSystem{oem: "hp", product: "HP Z640 Workstation", sku: "T4K59AV", board: "212A", biosVersion: "M60 v02.51", biosDate: "08/20/2019", biosRelease: "2.51", oemTable: "SLIC-WKS", chassisTower: true}
-	asusX99    = oemSystem{oem: "asus", board: "X99-A II", biosVersion: "1902", biosDate: "11/29/2017", biosRelease: "5.11", oemTable: "A M I   ", chassisTower: true}
+	ich10r = &chipset{name: "X58 + ICH10R", lpc: 0x3a16, ahci: 0x3a22, smbus: 0x3a30, hda: 0x3a3e, rootPort: 0x3a40}
+	q67    = &chipset{name: "Q67", lpc: 0x1c4e, ahci: 0x1c02, smbus: 0x1c22, hda: 0x1c20, rootPort: 0x1c10}
+	x79    = &chipset{name: "X79", lpc: 0x1d41, ahci: 0x1d02, smbus: 0x1d22, hda: 0x1d20, rootPort: 0x1d10}
+	q77    = &chipset{name: "Q77", lpc: 0x1e47, ahci: 0x1e02, smbus: 0x1e22, hda: 0x1e20, rootPort: 0x1e10, xhci: 0x1e31}
+	q87    = &chipset{name: "Q87", lpc: 0x8c4e, ahci: 0x8c02, smbus: 0x8c22, hda: 0x8c20, rootPort: 0x8c10, xhci: 0x8c31}
+	z97    = &chipset{name: "Z97", lpc: 0x8cc4, ahci: 0x8c82, smbus: 0x8ca2, hda: 0x8ca0, rootPort: 0x8c90, xhci: 0x8cb1}
+	c612   = &chipset{name: "C612", lpc: 0x8d44, ahci: 0x8d02, smbus: 0x8d22, hda: 0x8d20, rootPort: 0x8d10, xhci: 0x8d31}
+	x99    = &chipset{name: "X99", lpc: 0x8d47, ahci: 0x8d02, smbus: 0x8d22, hda: 0x8d20, rootPort: 0x8d10, xhci: 0x8d31}
+)
+
+// HD Audio codecs (vendor << 16 | device).
+const (
+	alc221, alc269, alc280, alc662   = 0x10ec0221, 0x10ec0269, 0x10ec0280, 0x10ec0662
+	alc889, alc892, alc1150, ad1984a = 0x10ec0889, 0x10ec0892, 0x10ec0900, 0x11d4194a
+)
+
+var (
+	dellT3500  = oemSystem{oem: "dell", product: "Precision WorkStation T3500", board: "09KPNV", biosVersion: "A17", biosDate: "08/29/2013", biosRelease: "17.0", oemTable: "WN09   ", chassisTower: true, chipset: ich10r, codec: ad1984a}
+	asusX58    = oemSystem{oem: "asus", board: "P6X58D-E", biosVersion: "0701", biosDate: "11/22/2010", biosRelease: "8.15", oemTable: "OEMXSDT ", chassisTower: true, chipset: ich10r, codec: alc889}
+	asusX79    = oemSystem{oem: "asus", board: "P9X79", biosVersion: "4801", biosDate: "08/07/2014", biosRelease: "4.6", oemTable: "A M I   ", chassisTower: true, chipset: x79, codec: alc892}
+	dell990    = oemSystem{oem: "dell", product: "OptiPlex 990", board: "0VNP2H", biosVersion: "A23", biosDate: "11/02/2017", biosRelease: "4.6", oemTable: "CBX3   ", chipset: q67, codec: alc269}
+	lenovoM91p = oemSystem{oem: "lenovo", product: "4518A1U", family: "ThinkCentre M91p", version: "ThinkCentre M91p", board: "LENOVO", biosVersion: "9HKT61AUS", biosDate: "03/20/2013", biosRelease: "1.97", oemTable: "TC-9H   ", chipset: q67, codec: alc662}
+	dell7010   = oemSystem{oem: "dell", product: "OptiPlex 7010", board: "0GY6Y8", biosVersion: "A29", biosDate: "06/28/2018", biosRelease: "4.6", oemTable: "CBX3   ", chipset: q77, codec: alc269}
+	hp8300     = oemSystem{oem: "hp", product: "HP Compaq Elite 8300 SFF", sku: "QV996AV", board: "3397", biosVersion: "K01 v03.06", biosDate: "03/05/2018", biosRelease: "3.6", oemTable: "SLIC-BPC", chipset: q77, codec: alc221}
+	lenovoM92p = oemSystem{oem: "lenovo", product: "3238C6U", family: "ThinkCentre M92p", version: "ThinkCentre M92p", board: "MAHOBAY", biosVersion: "9SKT9BAUS", biosDate: "03/07/2018", biosRelease: "1.155", oemTable: "TC-9S   ", chipset: q77, codec: alc662}
+	dell9020   = oemSystem{oem: "dell", product: "OptiPlex 9020", board: "0PC5F7", biosVersion: "A25", biosDate: "05/30/2019", biosRelease: "4.6", oemTable: "CBX3   ", chipset: q87, codec: alc280}
+	hp800g1    = oemSystem{oem: "hp", product: "HP EliteDesk 800 G1 SFF", sku: "C8N26AV", board: "18E7", biosVersion: "L01 v02.75", biosDate: "05/04/2018", biosRelease: "2.75", oemTable: "SLIC-BPC", chipset: q87, codec: alc221}
+	lenovoM93p = oemSystem{oem: "lenovo", product: "10A7S0J300", family: "ThinkCentre M93p", version: "ThinkCentre M93p", board: "SHARKBAY", biosVersion: "FBKTD8AUS", biosDate: "04/11/2019", biosRelease: "1.216", oemTable: "TC-FB   ", chipset: q87, codec: alc662}
+	dell5810   = oemSystem{oem: "dell", product: "Precision Tower 5810", board: "0K240Y", biosVersion: "A34", biosDate: "10/14/2019", biosRelease: "65.34", oemTable: "CBX3   ", chassisTower: true, chipset: c612, codec: alc280}
+	hpZ440     = oemSystem{oem: "hp", product: "HP Z440 Workstation", sku: "G1X55AV", board: "212B", biosVersion: "M60 v02.51", biosDate: "08/20/2019", biosRelease: "2.51", oemTable: "SLIC-WKS", chassisTower: true, chipset: c612, codec: alc221}
+	asusZ97    = oemSystem{oem: "asus", board: "Z97-A", biosVersion: "2801", biosDate: "11/11/2015", biosRelease: "4.6", oemTable: "A M I   ", chassisTower: true, chipset: z97, codec: alc892}
+	dell7810   = oemSystem{oem: "dell", product: "Precision Tower 7810", board: "0GWHMW", biosVersion: "A33", biosDate: "08/06/2019", biosRelease: "65.33", oemTable: "CBX3   ", chassisTower: true, chipset: c612, codec: alc280}
+	hpZ640     = oemSystem{oem: "hp", product: "HP Z640 Workstation", sku: "T4K59AV", board: "212A", biosVersion: "M60 v02.51", biosDate: "08/20/2019", biosRelease: "2.51", oemTable: "SLIC-WKS", chassisTower: true, chipset: c612, codec: alc221}
+	asusX99    = oemSystem{oem: "asus", board: "X99-A II", biosVersion: "1902", biosDate: "11/29/2017", biosRelease: "5.11", oemTable: "A M I   ", chassisTower: true, chipset: x99, codec: alc1150}
 )
 
 var cpuProfiles = []CPUProfile{
@@ -570,6 +598,10 @@ func (it identity) ramDefault() string {
 	return "8G"
 }
 
+// stealthAudio is the board's onboard sound: HD Audio at 00:1b.0 (where
+// Intel's PCHs have it) with a codec, playing into nothing.
+const stealthAudio = " -audiodev none,id=qfasnd -device ich9-intel-hda,id=qfahda,bus=pcie.0,addr=0x1b -device hda-duplex,bus=qfahda.0,audiodev=qfasnd"
+
 // stealthEnv turns off qemux's virtual devices and picks real ones: SATA
 // (AHCI) disk, an Intel e1000e NIC with the OEM's MAC, NEC's xHCI, no
 // virtio RNG or balloon, a VGA with a real monitor, no hypervisor CPUID.
@@ -584,11 +616,14 @@ func stealthEnv(env map[string]string, it identity) {
 	}
 	env["ADAPTER"] = "e1000e"
 	env["MAC"] = it.mac
-	env["USB"] = "nec-usb-xhci,id=xhci"
+	// Where Intel boards have them: graphics 00:02.0, xHCI 00:14.0, the
+	// disk on the chipset's AHCI (00:1f.2), port 0.
+	env["USB"] = "nec-usb-xhci,id=xhci,addr=0x14"
+	env["SATA_ONBOARD"] = "Y"
 	env["RNG"] = "N"
 	// The monitor's EDID (stealthConfig) offers 1920x1080, which OVMF and
 	// then Windows' basic display driver take.
-	env["VGA"] = "VGA,id=video0,xres=1920,yres=1080"
+	env["VGA"] = "VGA,id=video0,xres=1920,yres=1080,addr=0x2"
 	env["UUID"] = it.uuid
 	env["HPET"] = "Y"
 	env["BALLOON"] = "N"
@@ -610,9 +645,23 @@ func stealthConfig(it identity) string {
 	b.WriteString(globalCfg("usb-tablet", "x-product", "USB Optical Mouse"))
 	b.WriteString(globalCfg("usb-tablet", "x-id-vendor", "0x046d"))
 	b.WriteString(globalCfg("usb-tablet", "x-id-product", "0xc077"))
-	// PCIe root ports (Red Hat 1b36:000c) as Intel 8 Series ones.
+	// The board's chipset: ICH9's functions and the PCIe root ports (Red
+	// Hat 1b36:000c) with its PCH's ids, its HD Audio codec.
+	cs := it.sys.chipset
+	id := func(v uint16) string { return fmt.Sprintf("0x%04x", v) }
 	b.WriteString(globalCfg("pcie-root-port", "x-id-vendor", "0x8086"))
-	b.WriteString(globalCfg("pcie-root-port", "x-id-device", "0x8c10"))
+	b.WriteString(globalCfg("pcie-root-port", "x-id-device", id(cs.rootPort)))
+	b.WriteString(globalCfg("ICH9-LPC", "x-id-device", id(cs.lpc)))
+	b.WriteString(globalCfg("ich9-ahci", "x-id-device", id(cs.ahci)))
+	b.WriteString(globalCfg("ICH9-SMB", "x-id-device", id(cs.smbus)))
+	b.WriteString(globalCfg("ich9-intel-hda", "x-id-device", id(cs.hda)))
+	if cs.xhci != 0 {
+		b.WriteString(globalCfg("nec-usb-xhci", "x-id-vendor", "0x8086"))
+		b.WriteString(globalCfg("nec-usb-xhci", "x-id-device", id(cs.xhci)))
+	}
+	b.WriteString(globalCfg("hda-duplex", "x-vendor-id", fmt.Sprintf("0x%08x", it.sys.codec)))
+	b.WriteString(globalCfg("hda-duplex", "x-subsystem-id", fmt.Sprintf("0x%04x%04x", it.subsysVendor, it.subsysID)))
+	b.WriteString(globalCfg("hda-duplex", "x-revision-id", "0x00100001"))
 	// Every PCI device carries the board maker's subsystem id, as onboard
 	// devices do (QEMU's is Red Hat 1af4:1100)...
 	b.WriteString(globalCfg("pci-device", "x-id-subsys-vendor", fmt.Sprintf("0x%04x", it.subsysVendor)))
@@ -754,6 +803,7 @@ func stealthSMBIOS(it identity, dir string, ports int, nic bool) (args []string,
 	}
 	// Onboard devices.
 	args = append(args, "-smbios", opt("type", "41", "designation", "Onboard IGD", "kind", "video", "instance", "1", "pcidev", "video0"))
+	args = append(args, "-smbios", opt("type", "41", "designation", "Onboard Audio", "kind", "sound", "instance", "1", "pcidev", "qfahda"))
 	if nic {
 		args = append(args, "-smbios", opt("type", "41", "designation", "Onboard LAN", "kind", "ethernet", "instance", "1", "pcidev", "net0"))
 	}
@@ -847,10 +897,10 @@ func smbiosFan(handle uint16, probe int, desc string, group int) []byte {
 
 // smbiosOnboard is a type 10 table: the board's video, SATA and network.
 func smbiosOnboard(handle uint16, nic bool) []byte {
-	f := []byte{0x83, 1, 0x89, 2}
-	strs := []string{"Onboard IGD", "Onboard SATA Controller"}
+	f := []byte{0x83, 1, 0x89, 2, 0x87, 3}
+	strs := []string{"Onboard IGD", "Onboard SATA Controller", "Onboard Audio"}
 	if nic {
-		f = append(f, 0x85, 3)
+		f = append(f, 0x85, 4)
 		strs = append(strs, "Onboard LAN")
 	}
 	return smbiosStruct(10, handle, f, strs...)

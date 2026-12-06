@@ -70,7 +70,8 @@ Without a matching profile, use vm_create with explicit fields and follow the sa
 - vm_create image=windows-11-stealth: a VM with no virtio device or software (agent on COM1),
   always stealth (guest_file_write over COM1 runs ~30 KB/s). Or stealth=true on any image: no hypervisor CPUID, a real CPU (cpu=<vm_cpu_profiles
   name>, default a desktop part at the host's clock) and a real OEM machine of its era in SMBIOS,
-  ACPI, disk, NICs, USB and monitor. What stays: the VGA id, VM-exit timing; with other images
+  ACPI (with a thermal zone), chipset ids, HD Audio, disk, NICs, USB and monitor. What stays: the
+  VGA id, the Q35 host bridge id, VM-exit timing; with other images
   their virtio-serial agent and drivers. No guest_panicked event; kd_configure turns debugging on.
 
 ## Further reading (VBS, Secure Kernel)

@@ -15,6 +15,10 @@ qfa: properties to hide what only virtual machines have (vm_create stealth=true)
 - x86 CPUs, x-l2-cache-kb/-ways and x-l3-cache-kb/-ways: a real part's
   L2 and L3 in CPUID leaves 4 and 2 (QEMU's named models without cache
   data say 4 MiB of L2 per core and 16 MiB of L3).
+- x-stealth=on also puts an ACPI thermal zone (\_TZ.THRM, 37-40 C) in
+  the DSDT, as real boards have (new AML helpers: ThermalZone, Timer, XOr).
+- hda-codec x-vendor-id/x-subsystem-id/x-revision-id: a real codec's ids
+  (QEMU's are 1af4:00xx, Red Hat's).
 - SMBIOS type 8 tables get handles of their own (0x800 on); QEMU gave the
   first port handle 0, which the type 0 table has.
 - PCI devices, x-id-vendor/x-id-device/x-id-subsys-vendor/x-id-subsys:
@@ -26,12 +30,49 @@ qfa: properties to hide what only virtual machines have (vm_create stealth=true)
   A device renamed with x-product has no serial number unless given one
   (QEMU's is "<number>-<controller path>-<port>").
 
-diff -ruN a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
---- a/hw/i386/acpi-build.c	2026-12-05 13:31:50.572299003 -0300
 diff -ruN a/hw/acpi/aml-build.c b/hw/acpi/aml-build.c
 --- a/hw/acpi/aml-build.c	2026-12-05 13:39:05.155669622 -0300
-+++ b/hw/acpi/aml-build.c	2026-12-05 13:39:05.177733401 -0300
-@@ -1758,10 +1758,17 @@
++++ b/hw/acpi/aml-build.c	2026-12-05 21:32:52.561584508 -0300
+@@ -711,6 +711,12 @@
+     return build_opcode_2arg_dst(0x7D /* OrOp */, arg1, arg2, dst);
+ }
+ 
++/* ACPI 1.0b: 16.2.5.4 Type 2 Opcodes Encoding: DefXOr */
++Aml *aml_xor(Aml *arg1, Aml *arg2, Aml *dst)
++{
++    return build_opcode_2arg_dst(0x7F /* XOrOp */, arg1, arg2, dst);
++}
++
+ /* ACPI 1.0b: 16.2.5.4 Type 2 Opcodes Encoding: DefLAnd */
+ Aml *aml_land(Aml *arg1, Aml *arg2)
+ {
+@@ -1182,6 +1188,25 @@
+     return var;
+ }
+ 
++/* ACPI 1.0b: 16.2.5.2 Named Objects Encoding: DefThermalZone */
++Aml *aml_thermal_zone(const char *name_format, ...)
++{
++    va_list ap;
++    Aml *var = aml_bundle(0x85 /* ThermalZoneOp */, AML_EXT_PACKAGE);
++    va_start(ap, name_format);
++    build_append_namestringv(var->buf, name_format, ap);
++    va_end(ap);
++    return var;
++}
++
++/* ACPI 3.0: 19.2.5.3 Type 2 Opcodes Encoding: DefTimer */
++Aml *aml_timer(void)
++{
++    Aml *var = aml_opcode(0x5B /* ExtOpPrefix */);
++    build_append_byte(var->buf, 0x33); /* TimerOp */
++    return var;
++}
++
+ /* ACPI 1.0b: 6.4.1 ASL Macros for Resource Descriptors */
+ Aml *aml_resource_template(void)
+ {
+@@ -1758,10 +1783,17 @@
      /* OEM Table ID */
      build_append_padded_str(array, desc->oem_table_id, 8, '\0');
      build_append_int_noprefix(array, 1, 4); /* OEM Revision */
@@ -51,7 +92,7 @@ diff -ruN a/hw/acpi/aml-build.c b/hw/acpi/aml-build.c
  void acpi_table_end(BIOSLinker *linker, AcpiTable *desc)
  {
      /*
-@@ -2585,7 +2592,7 @@
+@@ -2585,7 +2617,7 @@
      }
  
      /* Hypervisor Vendor Identity */
@@ -84,6 +125,50 @@ diff -ruN a/hw/acpi/pcihp.c b/hw/acpi/pcihp.c
      /* device present, functioning, decoding, not shown in UI */
      aml_append(dev, aml_name_decl("_STA", aml_int(0xB)));
      crs = aml_resource_template();
+diff -ruN a/hw/audio/hda-codec.c b/hw/audio/hda-codec.c
+--- a/hw/audio/hda-codec.c	2026-12-05 21:32:11.484782243 -0300
++++ b/hw/audio/hda-codec.c	2026-12-05 21:32:36.194850742 -0300
+@@ -187,6 +187,8 @@
+     /* properties */
+     uint32_t debug;
+     bool     mixer;
++    /* x-vendor-id, x-subsystem-id, x-revision-id: a real codec's ids */
++    uint32_t x_vendor_id, x_subsystem_id, x_revision_id;
+ };
+ 
+ static inline uint32_t hda_bytes_per_second(HDAAudioStream *st)
+@@ -477,10 +479,19 @@
+         if (param == NULL) {
+             goto fail;
+         }
+-        hda_codec_response(hda, true, param->val);
++        response = param->val;
++        if (payload == AC_PAR_VENDOR_ID && a->x_vendor_id) {
++            response = a->x_vendor_id;
++        } else if (payload == AC_PAR_SUBSYSTEM_ID && a->x_subsystem_id) {
++            response = a->x_subsystem_id;
++        } else if (payload == AC_PAR_REV_ID && a->x_revision_id) {
++            response = a->x_revision_id;
++        }
++        hda_codec_response(hda, true, response);
+         break;
+     case AC_VERB_GET_SUBSYSTEM_ID:
+-        hda_codec_response(hda, true, a->desc->iid);
++        hda_codec_response(hda, true,
++                           a->x_subsystem_id ?: a->desc->iid);
+         break;
+ 
+     /* all functions */
+@@ -800,6 +811,9 @@
+     DEFINE_AUDIO_PROPERTIES(HDAAudioState, audio_be),
+     DEFINE_PROP_UINT32("debug", HDAAudioState, debug,   0),
+     DEFINE_PROP_BOOL("mixer", HDAAudioState, mixer,  true),
++    DEFINE_PROP_UINT32("x-vendor-id", HDAAudioState, x_vendor_id, 0),
++    DEFINE_PROP_UINT32("x-subsystem-id", HDAAudioState, x_subsystem_id, 0),
++    DEFINE_PROP_UINT32("x-revision-id", HDAAudioState, x_revision_id, 0),
+ };
+ 
+ static void hda_audio_init_output(HDACodecDevice *hda, Error **errp)
 diff -ruN a/hw/display/edid-generate.c b/hw/display/edid-generate.c
 --- a/hw/display/edid-generate.c	2026-12-05 20:03:17.934900713 -0300
 +++ b/hw/display/edid-generate.c	2026-12-05 20:03:17.950364873 -0300
@@ -126,7 +211,7 @@ diff -ruN a/hw/display/edid-generate.c b/hw/display/edid-generate.c
      edid[18] = 1;
 diff -ruN a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 --- a/hw/i386/acpi-build.c	2026-12-05 13:31:50.572299003 -0300
-+++ b/hw/i386/acpi-build.c	2026-12-05 13:56:19.613517770 -0300
++++ b/hw/i386/acpi-build.c	2026-12-05 21:32:36.194347707 -0300
 @@ -1135,7 +1135,7 @@
      /* reserve GPE0 block resources */
      dev = aml_device("GPE0");
@@ -136,7 +221,7 @@ diff -ruN a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
      /* device present, functioning, decoding, not shown in UI */
      aml_append(dev, aml_name_decl("_STA", aml_int(0xB)));
      crs = aml_resource_template();
-@@ -1188,8 +1188,8 @@
+@@ -1188,11 +1188,33 @@
      aml_append(scope, aml_name_decl("_S5", pkg));
      aml_append(dsdt, scope);
  
@@ -147,7 +232,32 @@ diff -ruN a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
          scope = aml_scope("\\_SB.PCI0");
          fw_cfg_add_acpi_dsdt(scope, x86ms->fw_cfg);
          aml_append(dsdt, scope);
-@@ -2168,8 +2168,12 @@
++    } else {
++        /*
++         * A thermal zone, as real boards have (MSAcpi_ThermalZoneTemperature,
++         * /sys/class/thermal): 37-40 C, changing every couple of seconds.
++         */
++        Aml *tz = aml_thermal_zone("THRM");
++        Aml *t = aml_local(0);
++
++        method = aml_method("_TMP", 0, AML_NOTSERIALIZED);
++        aml_append(method, aml_store(aml_timer(), t));
++        aml_append(method, aml_xor(aml_shiftright(t, aml_int(24), NULL),
++                                   aml_shiftright(t, aml_int(27), NULL), t));
++        aml_append(method, aml_and(t, aml_int(0x0f), t));
++        aml_append(method, aml_return(aml_add(aml_int(3100),
++                                              aml_shiftleft(t, aml_int(1)),
++                                              NULL)));
++        aml_append(tz, method);
++        aml_append(tz, aml_name_decl("_CRT", aml_int(3732))); /* 100 C */
++        aml_append(tz, aml_name_decl("_TZP", aml_int(0)));
++        scope = aml_scope("\\_TZ");
++        aml_append(scope, tz);
++        aml_append(dsdt, scope);
+     }
+ 
+     sb_scope = aml_scope("\\_SB");
+@@ -2168,8 +2190,12 @@
                         x86ms->oem_id, x86ms->oem_table_id, &pcms->cxl_devices_state);
      }
  
@@ -517,7 +627,7 @@ diff -ruN a/hw/usb/desc.c b/hw/usb/desc.c
              ret = usb_desc_config(dev->device->confs + index, flags,
 diff -ruN a/include/hw/acpi/aml-build.h b/include/hw/acpi/aml-build.h
 --- a/include/hw/acpi/aml-build.h	2026-12-05 13:39:05.160540117 -0300
-+++ b/include/hw/acpi/aml-build.h	2026-12-05 13:39:05.176171527 -0300
++++ b/include/hw/acpi/aml-build.h	2026-12-05 21:32:52.560980240 -0300
 @@ -8,6 +8,12 @@
  #define ACPI_BUILD_APPNAME6 "BOCHS "
  #define ACPI_BUILD_APPNAME8 "BXPC    "
@@ -531,6 +641,23 @@ diff -ruN a/include/hw/acpi/aml-build.h b/include/hw/acpi/aml-build.h
  #define ACPI_BUILD_TABLE_FILE "etc/acpi/tables"
  #define ACPI_BUILD_RSDP_FILE "etc/acpi/rsdp"
  #define ACPI_BUILD_TPMLOG_FILE "etc/tpm/log"
+@@ -304,6 +310,7 @@
+ Aml *aml_store(Aml *val, Aml *target);
+ Aml *aml_and(Aml *arg1, Aml *arg2, Aml *dst);
+ Aml *aml_or(Aml *arg1, Aml *arg2, Aml *dst);
++Aml *aml_xor(Aml *arg1, Aml *arg2, Aml *dst);
+ Aml *aml_land(Aml *arg1, Aml *arg2);
+ Aml *aml_lor(Aml *arg1, Aml *arg2);
+ Aml *aml_shiftleft(Aml *arg1, Aml *count);
+@@ -391,6 +398,8 @@
+ /* Block AML object primitives */
+ Aml *aml_scope(const char *name_format, ...) G_GNUC_PRINTF(1, 2);
+ Aml *aml_device(const char *name_format, ...) G_GNUC_PRINTF(1, 2);
++Aml *aml_thermal_zone(const char *name_format, ...) G_GNUC_PRINTF(1, 2);
++Aml *aml_timer(void);
+ Aml *aml_method(const char *name, int arg_count, AmlSerializeFlag sflag);
+ Aml *aml_if(Aml *predicate);
+ Aml *aml_else(void);
 diff -ruN a/include/hw/display/edid.h b/include/hw/display/edid.h
 --- a/include/hw/display/edid.h	2026-12-05 20:03:17.930254707 -0300
 +++ b/include/hw/display/edid.h	2026-12-05 20:03:17.950004273 -0300

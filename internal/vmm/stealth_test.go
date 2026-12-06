@@ -1,6 +1,7 @@
 package vmm
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -22,6 +23,12 @@ func TestStealthIdentity(t *testing.T) {
 				t.Fatalf("identity of %s not deterministic", id)
 			}
 			oems[it.sys.oem] = true
+			if cs := it.sys.chipset; cs == nil || cs.lpc == 0 || cs.ahci == 0 || cs.smbus == 0 || cs.hda == 0 || cs.rootPort == 0 || it.sys.codec>>16 == 0 {
+				t.Fatalf("%s/%s: chipset %+v codec %x", p.Name, it.sys.board, it.sys.chipset, it.sys.codec)
+			}
+			if cfg := stealthConfig(it); !strings.Contains(cfg, fmt.Sprintf("value = \"0x%04x\"", it.sys.chipset.lpc)) || !strings.Contains(cfg, "hda-duplex") {
+				t.Fatalf("%s: config without the chipset:\n%s", p.Name, cfg)
+			}
 			if !uuidRe.MatchString(it.uuid) || !macRe.MatchString(it.mac) || !macRe.MatchString(it.kdnetMAC) {
 				t.Errorf("%s: uuid %q mac %q kdnet %q", id, it.uuid, it.mac, it.kdnetMAC)
 			}

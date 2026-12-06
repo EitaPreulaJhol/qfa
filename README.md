@@ -171,6 +171,9 @@ i5-4570). `cpu` works with or without stealth.
 | virtio-scsi disk "QEMU HARDDISK", serial `QM00001` | SATA (AHCI) disk of a real model (Samsung, WD, Seagate, Crucial, Intel SSDs), its firmware, a serial in the maker's format and the model's capacity (sparse) |
 | virtio-net, `52:54:00` MACs | Intel e1000e with an OUI of the OEM (also the KDNET NIC) |
 | virtio RNG, virtio balloon, pvpanic, vmcoreinfo, qfa's virtio-serial for kd's console | gone |
+| Q35's ICH9 southbridge (2007): LPC 2918, AHCI 2922, SMBus 2930; a second AHCI controller at 00:0a.0 for the disk; VGA at 00:01.0, xHCI at 00:03.0 | the board's chipset (X58/ICH10R, Q67, X79, Q77, Q87, Z97, C612 or X99): its LPC, AHCI, SMBus, HD Audio, root port and xHCI ids; the disk on the chipset's AHCI (00:1f.2, port 0), graphics at 00:02.0, xHCI at 00:14.0 as on Intel boards |
+| no sound device | HD Audio at 00:1b.0 with the board's Realtek (or ADI) codec and its subsystem: Windows has speakers and line in |
+| no ACPI thermal zone (`MSAcpi_ThermalZoneTemperature` "not supported", no `/sys/class/thermal`) | `\_TZ.THRM`, 37–40 °C, changing every couple of seconds |
 | `qemu-xhci` (Red Hat 1b36:000d), "QEMU USB Tablet" 0627:0001 with a serial | NEC xHCI, Logitech "USB Optical Mouse" 046d:c077, no serial |
 | PCIe root ports Red Hat 1b36:000c; every device's subsystem Red Hat 1af4:1100 | Intel 8c10; the OEM's subsystem (Dell 1028, HP 103c...) |
 | the monitor "RHT QEMU Monitor" (or none), 1280x800 | the OEM's monitor of the era (Dell P2414H, HP E231, Lenovo T2324p, ASUS VS248): EDID maker, model, serial, date and size; 1920x1080 |
@@ -185,7 +188,11 @@ services, programs or driver store packages, no QEMU guest agent or Spice,
 no device entries of the virtual hardware it was installed on, no SDK
 debuggers, test signing and kernel debugging off, a `DESKTOP-XXXXXXX`
 computer name, an account other than `Docker` (default `mike`, password
-`admin`, its profile folder renamed) with a few documents. The guest agent
+`admin`, its profile folder renamed) with a few documents; on its first
+boot each VM forgets the devices of the machine the image was made on
+and reinstalls its NIC and audio unnumbered (a startup task that then
+deletes itself, done about two minutes after boot), so `Enum\PCI` holds
+only its own board's. The guest agent
 is the same qemu-ga renamed (`SysDiag` service, `sysdiag.exe`) on COM1
 instead of a virtio-serial port, so its VMs have no virtio device at all
 (the image's `"agent": "isa-serial"`); its VMs are always stealth (its
@@ -201,8 +208,9 @@ What stays: with other images, their virtio-serial guest agent and
 whatever they installed; the VGA's QEMU id 1234:1111 (OVMF only drives
 QEMU's display devices, and without it there is no boot screen) and OVMF's
 own boot entries ("EFI Internal Shell"); timing (VM exits make CPUID or
-RDTSC around a trapping instruction slow); the Q35 chipset (ICH9) is older
-than the newer CPUs, and has no sound device; sysdiag.exe's version
+RDTSC around a trapping instruction slow); the Q35 host bridge (MCH
+8086:29c0, "82G33/G31/P35/P31", which OVMF checks); the SMBus controller
+has no driver (as on a real PC without Intel's chipset INF); sysdiag.exe's version
 resource still names the QEMU guest agent; Windows' event logs keep the
 original install's history; and uptime and usage history are those of a
 fresh VM. A stealth VM has no `guest_panicked` event (no pvpanic), no
@@ -436,12 +444,14 @@ changes. Current patches:
 | `0002-serial-rx-fifo-size.patch` | `isa-serial,rx-fifo-size=N` buffers up to N received bytes whether or not the guest enabled the FIFO, so the Windows hypervisor's kd (which gives up on a packet after ~70 ms) gets whole packets. Off by default. |
 | `0003-stealth-ids.patch` | For `stealth`: `-machine x-stealth=on` drops WAET, fw_cfg's ACPI node and the FADT hypervisor id, names the hotplug resource devices with numbers and has "AMI " create the tables; PCI `x-id-vendor`/`x-id-device`/`x-id-subsys-vendor`/`x-id-subsys` and USB `x-manufacturer`/`x-product`/`x-id-vendor`/`x-id-product` replace a device model's ids; display `x-edid-*` describe a real monitor; SMBIOS type 4 and 17 `x-*` options set caches, socket, voltage, memory type and the like; x86 CPU `x-l2-cache-kb`/`-ways` and `x-l3-cache-kb`/`-ways` put a real part's caches in CPUID leaves 4 and 2. Fixes QEMU giving the first SMBIOS port table the BIOS table's handle. All off by default. |
 
-The image also adjusts three things in `qemux/qemu`'s scripts, each opt-in
+The image also adjusts four things in `qemux/qemu`'s scripts, each opt-in
 (the build fails if a qemux update moves the code): `QFA_ARGS_FILE`
 appends arguments that contain spaces (one per line) to QEMU's command
-line, `BALLOON=N` drops the virtio balloon, and `SMBIOS_HOST_SERIAL=N`
+line, `BALLOON=N` drops the virtio balloon, `SMBIOS_HOST_SERIAL=N`
 stops qemux from copying the host's product serial into the guest's
-SMBIOS, which it otherwise does for every VM.
+SMBIOS, which it otherwise does for every VM, and `SATA_ONBOARD=Y` puts
+SATA disks on the ports of Q35's onboard AHCI (00:1f.2) instead of an AHCI
+controller each.
 
 Agents can change the emulator too (a device model to exercise a driver, a
 fix, instrumentation): `build_qemu` builds a QEMU source tree from a

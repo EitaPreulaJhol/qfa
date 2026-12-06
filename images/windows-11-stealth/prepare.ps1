@@ -101,6 +101,35 @@ foreach ($f in $files.Keys) {
   (Get-Item $path).LastWriteTime = $t.AddDays($rand.Next(0, 15))
 }
 
+Log 'first boot of each VM: forget the devices of the machine before'
+# The image keeps this VM's devices, which a VM of it (another board and
+# chipset) sees as non-present ones (HKLM\SYSTEM\CurrentControlSet\Enum);
+# and its NIC and audio endpoints get a number (" #2", "2- "). A startup
+# task removes them once (reinstalling those), then itself.
+$init = @'
+Start-Sleep 15
+$kinds = 'PCI\', 'HDAUDIO\', 'ACPI\', 'USB\', 'USBSTOR\', 'SCSI\', 'STORAGE\', 'DISPLAY\', 'MONITOR\', 'HID\', 'SWD\MMDEVAPI\', 'SWD\COMPUTER\', 'SWD\DRIVERENUM\'
+Get-PnpDevice | Where-Object { -not $_.Present } | ForEach-Object {
+  $id = $_.InstanceId
+  if ($kinds | Where-Object { $id.StartsWith($_, 'OrdinalIgnoreCase') }) { & pnputil.exe /remove-device $id | Out-Null }
+}
+$nics = @(Get-PnpDevice -Class Net -PresentOnly | Where-Object { $_.InstanceId -like 'PCI\*' -and $_.FriendlyName -match ' #\d+$' })
+foreach ($n in $nics) { & pnputil.exe /remove-device $n.InstanceId | Out-Null }
+# Audio endpoints made while the old ones existed: "Speakers (2- ...)".
+$eps = @(Get-PnpDevice -Class AudioEndpoint)
+$audio = [bool]($eps | Where-Object FriendlyName -match '\(\d+- ')
+if ($audio) {
+  foreach ($e in $eps) { & pnputil.exe /remove-device $e.InstanceId | Out-Null }
+  Get-PnpDevice -PresentOnly | Where-Object InstanceId -like 'HDAUDIO\FUNC_01*' | ForEach-Object { & pnputil.exe /remove-device $_.InstanceId /subtree | Out-Null }
+}
+if ($nics -or $audio) { & pnputil.exe /scan-devices | Out-Null }
+Unregister-ScheduledTask -TaskName 'SysDiagInit' -Confirm:$false
+Remove-Item $PSCommandPath -Force
+'@
+Set-Content 'C:\ProgramData\SysDiag\init.ps1' $init -Encoding UTF8
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\SysDiag\init.ps1'
+Register-ScheduledTask -TaskName 'SysDiagInit' -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+
 Log 'finishing in a scheduled task (removes this agent, then shuts down)'
 Copy-Item "$PSScriptRoot\finish.ps1" 'C:\Windows\Temp\sdfinish.ps1' -Force
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\Windows\Temp\sdfinish.ps1'

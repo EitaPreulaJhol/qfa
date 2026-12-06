@@ -576,6 +576,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	if o.Stealth {
 		stealthEnv(env, ident)
 		machineCfg += stealthConfig(ident)
+		env["ARGUMENTS"] += stealthAudio
 		// pvpanic (ACPI QEMU0001), vmcoreinfo (fw_cfg, whose ACPI node
 		// stealth drops) and the virtio-scsi dump controller are QEMU's own.
 		for _, dev := range []string{" -device pvpanic -action panic=pause", " -device vmcoreinfo", " -device virtio-scsi-pci,id=qfascsi"} {
