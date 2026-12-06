@@ -484,7 +484,12 @@ SMBIOS, which it otherwise does for every VM, and `SATA_ONBOARD=Y` puts
 SATA disks on the ports of Q35's onboard AHCI (00:1f.2) instead of an AHCI
 controller each, and `QFA_OVMF_CODE` names the UEFI firmware's code file
 (stealth VMs: `OVMF_CODE_4M.qfa.fd`, qfa's OVMF, built in the image from
-edk2 with `patches/ovmf/*.patch`), and `QFA_OVMF_VARS` its variable store
+edk2 with `patches/ovmf/*.patch` and SMM, so stealth VMs run with
+`SMM=Y` and a secure pflash: Secure Boot's authenticated variables are
+verified in SMM, as on a real board; without SMM OVMF verifies them in its
+runtime variable driver, whose OpenSSL keeps unconverted boot-time
+pointers, and Windows bugchecked (0x1E) whenever its Secure Boot servicing
+task touched db/KEK), and `QFA_OVMF_VARS` its variable store
 template (`OVMF_VARS_4M.qfa-<oem>[-sb].fd`), and `QFA_EARLY_ARGS` comes
 before qemux's devices on QEMU's command line (the PCIe root ports, which
 a stealth VM's NIC goes behind).

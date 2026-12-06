@@ -25,8 +25,14 @@ RUN SRC=/usr/share/qfa/qemu.tar.xz PATCHES=/usr/share/qfa/patches OUT=/out OBJ=/
 
 # OVMF for stealth VMs: edk2 of the version Debian's ovmf-generic (in
 # qemux/qemu) is, so its VARS templates fit, with patches/ovmf/*.patch.
-# Secure Boot support (without SMM, as qemux's plain OVMF): a real machine
-# has the SecureBoot variable, off ("0") without keys. Three builds, one
+# Secure Boot support, with SMM (SMM_REQUIRE: VMs need -machine smm=on and
+# a secure pflash): authenticated variables (db, dbx, KEK updates) are
+# verified in SMM, as on a real board. Without SMM, OVMF verifies them in
+# its runtime driver, whose OpenSSL keeps boot-time (physical) pointers that
+# SetVirtualAddressMap does not convert: Windows' Secure Boot servicing
+# (a db/dbx/KEK update) then bugchecks the OS (0x1E, in OpenSSL's
+# get_and_lock). A real machine has the SecureBoot variable, off ("0")
+# without keys. Three builds, one
 # per MMCONFIG (PCIEXBAR) layout of the boards stealth VMs are: qfa.fd
 # 0xE0000000 (X58, as QEMU's), qfa-f8.fd 0xF8000000/64 MB (client boards),
 # qfa-80.fd 0x80000000 (Xeon E5, PCI window above it).
@@ -44,7 +50,7 @@ RUN apt-get update \
 COPY --from=patches ovmf/ /patches-ovmf/
 RUN cd /edk2 && for p in /patches-ovmf/*.patch; do echo "== qfa: applying $p"; git apply "$p"; done \
  && make -s -C BaseTools -j"$(nproc)" >/dev/null \
- && ovmf() { bash -c 'd=("$@"); set --; . ./edksetup.sh >/dev/null && build -s -a X64 -t GCC -b RELEASE -n "$(nproc)" -p OvmfPkg/OvmfPkgX64.dsc -D FD_SIZE_4MB -D TPM2_ENABLE=TRUE -D SECURE_BOOT_ENABLE=TRUE "${d[@]}"' ovmf "$@"; } \
+ && ovmf() { bash -c 'd=("$@"); set --; . ./edksetup.sh >/dev/null && build -s -a X64 -t GCC -b RELEASE -n "$(nproc)" -p OvmfPkg/OvmfPkgX64.dsc -D FD_SIZE_4MB -D TPM2_ENABLE=TRUE -D SECURE_BOOT_ENABLE=TRUE -D SMM_REQUIRE=TRUE "${d[@]}"' ovmf "$@"; } \
  && ovmf \
  && cp Build/OvmfX64/RELEASE_GCC/FV/OVMF_CODE.fd /OVMF_CODE_4M.qfa.fd \
  && cp Build/OvmfX64/RELEASE_GCC/FV/OVMF_VARS.fd /OVMF_VARS_4M.qfa.fd \

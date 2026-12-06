@@ -602,6 +602,10 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		switch env["BOOT_MODE"] {
 		case "", "uefi", "windows", "windows_plain":
 			env["QFA_OVMF_CODE"] = ident.sys.chipset.ovmfCode()
+			// qfa's OVMF verifies Secure Boot variables in SMM (images/qemu/
+			// Dockerfile): SMM on, its variable store writable only from SMM.
+			env["SMM"] = "Y"
+			machineCfg += globalCfg("cfi.pflash01", "secure", "on")
 			secureBoot = img.OS == "windows"
 			if o.SecureBoot != nil {
 				secureBoot = *o.SecureBoot
