@@ -368,7 +368,7 @@ func (m *Manager) reap(ctx context.Context, now time.Time) {
 			continue
 		}
 		log := m.cfg.Log.With("vm", vm.ID, "name", vm.Name, "expired", l.ExpiresAt.Format(time.RFC3339))
-		if now.After(l.ExpiresAt.Add(m.cfg.Limits.TTLGrace)) {
+		if now.After(l.ExpiresAt.Add(m.cfg.Limits.TTLGrace)) && !vm.protected() {
 			if err := m.Destroy(ctx, vm.ID); err != nil {
 				log.Warn("destroy expired VM", "err", err)
 				continue

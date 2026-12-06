@@ -70,6 +70,8 @@ Typical loop:
  changes a stopped VM's network, RAM or vCPUs.
  iso_list / iso_fetch and vm_create iso=... deploy=... install an OS from an ISO into a new
  image (Windows unattended), and a VM of it.
+ vm_disk / vm_cdrom add disks and a CD drive, vm_options sets notes, tags, autostart and
+ protection, vm_clone copies a stopped VM; image_manage and storage_status manage images and disk.
  session_timeline exports a VM's session (calls, events, crashes) for a human.
  device_add / device_del hot-plug devices (test devices, disks, NICs) to exercise probe/remove.
  kernel_bisect finds the commit that introduced a bug (build, boot, test per step).
@@ -157,6 +159,7 @@ func New(mgr *vmm.Manager, bld *build.Builder, bis *bisect.Bisector, al *audit.L
 	s.registerBisect()
 	s.registerOps()
 	s.registerISOTools()
+	s.registerAdminTools()
 	s.registerProfiles()
 	s.registerPageWalk()
 	s.registerGuide()

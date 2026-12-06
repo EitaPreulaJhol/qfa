@@ -8,6 +8,7 @@ import {
 } from './kit.js';
 import { tabs, toolsPage, vmToolsPanel, debugPanel, snapshotsPanel, updateVMList, callTool } from './tools.js';
 import { newVMPage, vmNetPanel, deployBar } from './manage.js';
+import { storagePage, vmHardwarePanel, vmOptionsPanel } from './admin.js';
 
 // A VM whose container is not running is "stopped", whatever QEMU last said.
 const vmStopped = (v) => Boolean(v.container_state) && !['running', 'restarting'].includes(v.container_state);
@@ -16,8 +17,12 @@ const vmStopped = (v) => Boolean(v.container_state) && !['running', 'restarting'
 const vmStarting = (v) => !vmStopped(v) && !v.qemu_state;
 const vmState = (v) => (vmStopped(v) ? 'stopped' : vmStarting(v) ? 'starting' : v.qemu_state || v.container_state || 'unknown');
 const vmExpired = (v) => !v.pinned && v.expires_at && new Date(v.expires_at) <= new Date();
-const vmFlags = (v) => [v.profile, v.rr, v.fork_of && 'fork', v.vbs && 'vbs', v.stealth && 'stealth', v.secure_boot && 'secure boot', v.cpu, v.debugging && 'gdb', v.kd && 'kd', v.pinned && 'pinned', vmExpired(v) && 'expired']
-  .filter(Boolean).map((f) => el('span', { class: 'dl-flag', text: f }));
+const vmFlags = (v) => [
+  ...[v.protected && 'protected', v.autostart && 'autostart', v.profile, v.rr, v.fork_of && 'fork', v.vbs && 'vbs', v.stealth && 'stealth',
+    v.secure_boot && 'secure boot', v.cpu, v.debugging && 'gdb', v.kd && 'kd', v.pinned && 'pinned', vmExpired(v) && 'expired']
+    .filter(Boolean).map((f) => el('span', { class: 'dl-flag', text: f })),
+  ...(v.tags ?? []).map((t) => el('span', { class: 'dl-flag dl-flag--tag', text: `#${t}` })),
+];
 // "in 3 h", "5 min ago"
 const RTF = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
 const fmtRel = (t) => {
@@ -97,8 +102,8 @@ const state = {
   tabs: JSON.parse(sessionStorage.getItem('qfa.tabs') || '["home"]'),
   route: null,
   page: null, // { key, update(overview), onCall(call), cleanup() }
-  folders: JSON.parse(localStorage.getItem('qfa.folders') || '{"vms":true,"builds":false}'),
 };
+localStorage.removeItem('qfa.folders'); // the tree's folders, before it was flat
 const calls = new Map(); // id -> call, oldest first
 const MAX_CALLS = 500;
 
@@ -106,7 +111,7 @@ const keyFromHash = () => {
   const h = location.hash.slice(1);
   const vm = new URLSearchParams(h).get('vm');
   if (vm) return `vm:${vm}`;
-  return ['activity', 'builds', 'tools', 'home', 'new'].includes(h) ? h : 'home';
+  return ['activity', 'builds', 'tools', 'home', 'new', 'storage'].includes(h) ? h : 'home';
 };
 const hashFor = (key) => (key.startsWith('vm:') ? `#vm=${encodeURIComponent(key.slice(3))}` : `#${key}`);
 const vmByID = (id) => state.overview?.vms.find((v) => v.id === id);
@@ -116,6 +121,7 @@ const titleFor = (key) => {
   if (key === 'builds') return 'Builds';
   if (key === 'tools') return 'Tools';
   if (key === 'new') return 'New VM';
+  if (key === 'storage') return 'Storage';
   const v = vmByID(key.slice(3));
   return v ? `VM ${v.name || v.id}` : `VM ${key.slice(3)}`;
 };
@@ -131,43 +137,23 @@ function treeLink(key, label, { img, tone, count } = {}) {
   return el('li', {}, a);
 }
 
-function treeFolder(id, label, children, empty) {
-  const open = state.folders[id] !== false;
-  const btn = el('button', { type: 'button', class: 'hpsm-tree__row', 'aria-expanded': String(open) },
-    el('span', { class: 'hpsm-tree__toggle', 'aria-hidden': 'true', text: open ? '−' : '+' }),
-    icon('folder'), el('span', { class: 'hpsm-tree__label', text: label }));
-  btn.addEventListener('click', () => {
-    state.folders[id] = !open;
-    localStorage.setItem('qfa.folders', JSON.stringify(state.folders));
-    renderTree();
-  });
-  const kids = el('ul', { class: 'hpsm-tree__children', hidden: !open },
-    children.length ? children : el('li', { class: 'hpsm-tree__empty', text: empty }));
-  return el('li', {}, btn, kids);
-}
-
+// The navigator is flat: one row per page. What a page holds (the VMs, the
+// builds) is listed in the page itself; a VM's page opens as a document tab.
 function renderTree() {
   const o = state.overview;
   const vms = o?.vms ?? [];
   const builds = o?.builds ?? [];
   const running = builds.filter((b) => b.state === 'running').length;
+  const overview = treeLink('home', 'Overview', { img: 'home', count: `${vms.length} VM${vms.length === 1 ? '' : 's'}` });
+  // A VM's page belongs to the Overview's list: keep that row marked.
+  if (state.route?.startsWith('vm:')) overview.firstChild.classList.add('is-parent');
   $('#tree').replaceChildren(el('ul', { class: 'hpsm-tree__list' },
-    treeLink('home', 'Overview', { img: 'home' }),
-    treeFolder('vms', `Virtual machines (${vms.length})`,
-      vms.map((v) => treeLink(`vm:${v.id}`, v.name || v.id, { tone: TONES[vmState(v)] ?? 'gray' })),
-      'None yet: New VM creates one.'),
+    overview,
     treeLink('new', 'New VM or ISO deploy', { img: 'computer' }),
+    treeLink('storage', 'Storage', { img: 'disk' }),
     treeLink('activity', 'Agent activity', { img: 'history' }),
     treeLink('tools', 'Tools', { img: 'tools' }),
-    treeFolder('builds', 'Builds', [
-      treeLink('builds', 'All builds', { img: 'bricks', count: builds.length }),
-      ...builds.slice(0, 8).map((b) => {
-        const a = treeLink('builds', `${b.build_id} ${b.kind}${b.name ? ` ${b.name}` : b.preset ? ` ${b.preset}` : ''}`, { tone: TONES[b.state] ?? 'blue' });
-        a.firstChild.removeAttribute('aria-current');
-        return a;
-      }),
-    ], ''),
-    running ? el('li', { class: 'hpsm-tree__empty', text: `${running} build(s) running` }) : null,
+    treeLink('builds', 'Builds', { img: 'bricks', count: running ? `${builds.length}, ${running} running` : builds.length }),
   ));
 }
 
@@ -235,6 +221,7 @@ function route() {
         : key === 'builds' ? buildsPage(box)
           : key === 'tools' ? toolsPage(box)
           : key === 'new' ? newVMPage(box, { overview: () => state.overview, go: (k) => { location.hash = hashFor(k); } })
+          : key === 'storage' ? storagePage(box, { go: (k) => { location.hash = hashFor(k); } })
           : vmPage(box, key.slice(3));
     $('#sidebar').classList.remove('is-open');
     $('#backdrop').classList.remove('is-open');
@@ -728,6 +715,8 @@ function vmPage(box, id) {
   const dbg = debugPanel(id, vmByID);
   const snaps = snapshotsPanel(id);
   const net = vmNetPanel(id, vmByID, refresh);
+  const hw = vmHardwarePanel(id, vmByID, refresh);
+  const opts = vmOptionsPanel(id, vmByID, refresh, (k) => { location.hash = hashFor(k); });
   const dep = deployBar(id, vmByID, refresh);
 
   const tb = tabs('vm', [
@@ -736,7 +725,9 @@ function vmPage(box, id) {
     { id: 'activity', label: 'Agent activity', content: [ag.wrap, ag.foot] },
     { id: 'debug', label: 'Debug', pad: true, content: dbg.root },
     { id: 'snapshots', label: 'Snapshots', content: snaps.root, onShow: snaps.load },
-    { id: 'network', label: 'Network and hardware', pad: true, content: net.root, onShow: net.load },
+    { id: 'hardware', label: 'Hardware', pad: true, content: hw.root, onShow: hw.load },
+    { id: 'network', label: 'Network', pad: true, content: net.root, onShow: net.load },
+    { id: 'options', label: 'Options', pad: true, content: opts.root, onShow: opts.load },
     { id: 'tools', label: 'Tools', pad: true, render: (p) => p.append(vmToolsPanel(id)) },
   ]);
   box.append(head.root, toolbar, summary, notice, dep.root, tb.root);
@@ -765,7 +756,7 @@ function vmPage(box, id) {
       item('Memory', s ? `${fmtBytes(s.mem_bytes)} of ${fmtBytes(s.mem_limit)}` : '—'),
       item('Network', v.network === 'none' ? 'none' : v.network || '—'),
       item('Expires', fmtExpiry(v)),
-      ...(v.rr || v.fork_of || v.debugging || v.kd ? [item('Flags', vmFlags(v))] : []),
+      ...(v.rr || v.fork_of || v.debugging || v.kd || v.protected || v.autostart || v.tags?.length ? [item('Flags', vmFlags(v))] : []),
     );
   };
   // serial console

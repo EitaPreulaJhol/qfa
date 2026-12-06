@@ -1,0 +1,137 @@
+package mcpserver
+
+import (
+	"context"
+	"errors"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"qfa/internal/vmm"
+)
+
+// Tools that administer VMs, images and storage (what Proxmox's web UI does
+// by hand: hardware, options, clones, the storage view).
+
+type imageManageIn struct {
+	Action      string  `json:"action" jsonschema:"list, delete, rename, copy or update"`
+	Name        string  `json:"name,omitempty" jsonschema:"the image (all but list)"`
+	To          string  `json:"to,omitempty" jsonschema:"rename, copy: the new name"`
+	Description *string `json:"description,omitempty" jsonschema:"update: the image's description"`
+}
+
+type imageManageOut struct {
+	Images []vmm.ImageInfo `json:"images,omitempty"`
+	Image  *vmm.Image      `json:"image,omitempty"`
+	OK     bool            `json:"ok"`
+}
+
+type diskIn struct {
+	VMID      string `json:"vm_id" jsonschema:"VM id (stopped: vm_stop first)"`
+	AddGiB    int    `json:"add_gib,omitempty" jsonschema:"add an extra disk of this size (GiB, sparse)"`
+	Bus       string `json:"bus,omitempty" jsonschema:"with add_gib: virtio (default) or sata (stealth VMs: sata only)"`
+	Remove    int    `json:"remove,omitempty" jsonschema:"remove the extra disk with this id, deleting its data"`
+	Resize    int    `json:"resize,omitempty" jsonschema:"with resize_gib: the disk to grow (0: the VM's own disk)"`
+	ResizeGiB int    `json:"resize_gib,omitempty" jsonschema:"grow the disk to this size (GiB; disks only grow, the guest extends its partition)"`
+}
+
+type cdromIn struct {
+	VMID  string  `json:"vm_id" jsonschema:"VM id"`
+	Drive *bool   `json:"drive,omitempty" jsonschema:"true adds a CD drive, false removes it (stopped VM)"`
+	ISO   *string `json:"iso,omitempty" jsonschema:"insert this ISO of the store (iso_list); empty string ejects. On a running VM with a drive: at once"`
+	Boot  *bool   `json:"boot,omitempty" jsonschema:"boot from the CD before the disk (stopped VM)"`
+	Start bool    `json:"start,omitempty" jsonschema:"boot the VM afterwards"`
+}
+
+type optionsIn struct {
+	VMID      string    `json:"vm_id" jsonschema:"VM id"`
+	Name      *string   `json:"name,omitempty" jsonschema:"new name"`
+	Notes     *string   `json:"notes,omitempty" jsonschema:"free-form notes for people (up to 8 KiB)"`
+	Tags      *[]string `json:"tags,omitempty" jsonschema:"tags (lowercase, digits, . _ -), replacing the VM's"`
+	Autostart *bool     `json:"autostart,omitempty" jsonschema:"qfa starts the VM when qfa starts (a host reboot)"`
+	Protected *bool     `json:"protected,omitempty" jsonschema:"the VM cannot be destroyed (by hand or by expiry) while on"`
+}
+
+type cloneIn struct {
+	VMID   string `json:"vm_id" jsonschema:"the VM to clone (stopped: vm_stop first)"`
+	Name   string `json:"name,omitempty" jsonschema:"the clone's name (default: <name>-clone)"`
+	TTL    string `json:"ttl,omitempty" jsonschema:"the clone's lifetime, e.g. 4h (default: the server's; none: no expiry)"`
+	Pinned bool   `json:"pinned,omitempty" jsonschema:"the clone never expires"`
+}
+
+func (s *Server) registerAdminTools() {
+	addTool(s, &mcp.Tool{Name: "image_manage", Description: "Manage base images: list (with file size on disk, last change and the VMs made from each), delete, rename, copy (to=new name) or update (description). An image VMs are made from cannot be deleted or renamed (their disks are its overlays); copy it instead. image_create_from_vm makes images from VMs; vm_create iso=... deploy=... from ISOs.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)}},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in imageManageIn) (*mcp.CallToolResult, imageManageOut, error) {
+			var err error
+			out := imageManageOut{}
+			switch in.Action {
+			case "list":
+				out.Images, err = s.mgr.ImageInfos(ctx)
+				if out.Images == nil {
+					out.Images = []vmm.ImageInfo{}
+				}
+			case "delete":
+				err = s.mgr.DeleteImage(in.Name)
+			case "rename":
+				err = s.mgr.RenameImage(in.Name, in.To)
+			case "copy":
+				err = s.mgr.CopyImage(ctx, in.Name, in.To)
+			case "update":
+				out.Image, err = s.mgr.UpdateImage(ctx, in.Name, vmm.ImageUpdate{Description: in.Description})
+			default:
+				err = errors.New("action must be list, delete, rename, copy or update")
+			}
+			out.OK = err == nil
+			return nil, out, err
+		})
+	addTool(s, &mcp.Tool{Name: "storage_status", Description: "QFA_ROOT's disk: total, free and qfa's reserve, what each kind of content takes (images, ISOs, VM disks, builds, artifacts, caches, workspaces) and each VM's disks. Measured at most every 30 s.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, *vmm.Storage, error) {
+			return nil, s.mgr.Storage(), nil
+		})
+	addTool(s, &mcp.Tool{Name: "vm_disk", Description: "Change a stopped VM's disks: add_gib adds an extra disk (virtio or sata; stealth VMs sata), remove deletes one (by id, from vm_status disks), resize_gib grows the VM's own disk (resize=0) or an extra one. Disks only grow; the guest extends its partitions. Snapshots taken before may not restore."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in diskIn) (*mcp.CallToolResult, vmm.Meta, error) {
+			d := vmm.DiskOptions{Remove: in.Remove, Resize: in.Resize, ResizeGiB: in.ResizeGiB}
+			if in.AddGiB > 0 {
+				d.Add = &vmm.Disk{GiB: in.AddGiB, Bus: in.Bus}
+			}
+			vm, err := s.mgr.SetDisks(ctx, in.VMID, d)
+			if err != nil {
+				return nil, vmm.Meta{}, err
+			}
+			return nil, vm.Meta, nil
+		})
+	addTool(s, &mcp.Tool{Name: "vm_cdrom", Description: "A VM's CD/DVD drive (SATA): drive=true adds one (stopped VM), false removes it; iso inserts an ISO of the store (iso_list), at once on a running VM; iso=\"\" ejects; boot=true boots from the CD before the disk (stopped VM; e.g. a rescue ISO). start=true boots the VM afterwards."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in cdromIn) (*mcp.CallToolResult, vmm.Meta, error) {
+			vm, err := s.mgr.SetCDROM(ctx, in.VMID, vmm.CDROMOptions{Drive: in.Drive, ISO: in.ISO, Boot: in.Boot})
+			if err != nil {
+				return nil, vmm.Meta{}, err
+			}
+			if in.Start {
+				if err := s.mgr.Start(ctx, in.VMID); err != nil {
+					return nil, vm.Meta, err
+				}
+			}
+			return nil, vm.Meta, nil
+		})
+	addTool(s, &mcp.Tool{Name: "vm_options", Description: "A VM's options: name, notes, tags, autostart (qfa starts it when qfa starts) and protected (vm_destroy and expiry cannot destroy it). Omitted fields stay. vm_ttl sets its lifetime."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in optionsIn) (*mcp.CallToolResult, vmm.Meta, error) {
+			vm, err := s.mgr.SetOptions(in.VMID, vmm.VMOptions{Name: in.Name, Notes: in.Notes, Tags: in.Tags, Autostart: in.Autostart, Protected: in.Protected})
+			if err != nil {
+				return nil, vmm.Meta{}, err
+			}
+			return nil, vm.Meta, nil
+		})
+	addTool(s, &mcp.Tool{Name: "vm_clone", Description: "Full clone of a stopped VM: a new VM with a copy of its disks (overlays keep sharing the base image) and its settings, hardware, notes and tags, but an identity of its own (MACs, stealth serials) and no snapshots. The clone boots, as vm_create's VMs do; the source stays stopped (vm_start it). For parallel copies of a running VM's state, vm_fork."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in cloneIn) (*mcp.CallToolResult, vmm.Meta, error) {
+			ttl, err := parseTTL(in.TTL)
+			if err != nil {
+				return nil, vmm.Meta{}, err
+			}
+			vm, err := s.mgr.Clone(ctx, in.VMID, vmm.CloneOptions{Name: in.Name, TTL: ttl, Pinned: in.Pinned})
+			if err != nil {
+				return nil, vmm.Meta{}, err
+			}
+			return nil, vm.Meta, nil
+		})
+}

@@ -117,6 +117,16 @@ type Meta struct {
 	ISO     string          `json:"iso,omitempty"`
 	Install *InstallOptions `json:"install,omitempty"`
 	Deploy  *Deploy         `json:"deploy,omitempty"`
+	// Disks and CDROM: extra disks and a CD drive (hardware.go).
+	Disks []Disk `json:"disks,omitempty"`
+	CDROM *CDROM `json:"cdrom,omitempty"`
+	// Options (vmadmin.go): notes and tags for people, Autostart (qfa
+	// starts the VM when it starts), Protected (no destroy, by hand or
+	// by expiry).
+	Notes     string   `json:"notes,omitempty"`
+	Tags      []string `json:"tags,omitempty"`
+	Autostart bool     `json:"autostart,omitempty"`
+	Protected bool     `json:"protected,omitempty"`
 	// RR is "record" or "replay" for deterministic record/replay VMs.
 	RR        string    `json:"rr,omitempty"`
 	ReplayOf  string    `json:"replay_of,omitempty"`
@@ -166,6 +176,11 @@ type Manager struct {
 	sigs sigBook
 	// reserved holds the resources of VMs being created or started.
 	reserved map[string]reservation
+	// imgMu serializes changes to the images directory (images.go).
+	imgMu sync.Mutex
+	// store: the last Storage measurement.
+	storeMu sync.Mutex
+	store   *Storage
 }
 
 // New returns a Manager. Call Recover to reattach to VMs that survived a
@@ -309,10 +324,14 @@ type CreateOptions struct {
 	// Deploy, for an ISO VM: what to make of it once installed (an image,
 	// and a VM of it).
 	Deploy *Deploy
+	// Disks and CDROM: extra disks and a CD drive (hardware.go).
+	Disks []Disk
+	CDROM *CDROM
 
 	kernelCmdline string      // full kernel command line (clones repeat their source's)
 	macOf         string      // the VM id NIC MACs and the stealth identity derive from (Reconfigure)
 	fork          *forkSpec   // set by Fork
+	clone         *cloneSpec  // set by Clone
 	replay        *replaySpec // set by Replay
 }
 
@@ -610,14 +629,24 @@ func (m *Manager) containerSpec(ctx context.Context, id, dir string, img *Image,
 		}
 		env["ARGUMENTS"] += " -readconfig " + runInGuest + "/machine.cfg"
 	}
+	hw := hardwareArgs(o.Disks, o.CDROM)
 	if o.Stealth {
 		ramMiB, _ := ParseRAM(o.RAM)
 		args, blobs := stealthSMBIOS(ident, runInGuest, min(max(o.HotplugPorts, 0), 6), o.Network != "none", ramMiB)
+		args = append(args, hw...)
 		blobs["qemu.args"] = []byte(strings.Join(args, "\n") + "\n")
 		for name, b := range blobs {
 			if err := os.WriteFile(filepath.Join(dir, "run", name), b, 0o644); err != nil {
 				return spec, false, "", err
 			}
+		}
+		env["QFA_ARGS_FILE"] = runInGuest + "/qemu.args"
+	} else if len(hw) > 0 {
+		if img.ContainerImage != "" {
+			return spec, false, "", fmt.Errorf("extra disks and CD drives need qfa's QEMU container, not %s", img.ContainerImage)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "run", "qemu.args"), []byte(strings.Join(hw, "\n")+"\n"), 0o644); err != nil {
+			return spec, false, "", err
 		}
 		env["QFA_ARGS_FILE"] = runInGuest + "/qemu.args"
 	}
@@ -661,7 +690,7 @@ func (m *Manager) containerSpec(ctx context.Context, id, dir string, img *Image,
 				filepath.Join(dir, "disk") + ":/storage",
 				filepath.Join(dir, "run") + ":" + runInGuest,
 				filepath.Join(m.cfg.Root, "artifacts") + ":/artifacts:ro",
-			}, append(qemuBind, isoBinds(m.cfg.Root, dir, o)...)...),
+			}, append(append(qemuBind, isoBinds(m.cfg.Root, dir, o)...), cdBinds(m.cfg.Root, o)...)...),
 			Devices: []dockerapi.Device{
 				{PathOnHost: "/dev/kvm", PathInContainer: "/dev/kvm", CgroupPermissions: "rwm"},
 				{PathOnHost: "/dev/net/tun", PathInContainer: "/dev/net/tun", CgroupPermissions: "rwm"},
@@ -684,6 +713,12 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		return nil, err
 	}
 	id := newID()
+	if o.HotplugPorts == 0 {
+		o.HotplugPorts = 4 // Meta keeps the count, 0 being none
+	}
+	if err := validateHardware(o.Disks, o.CDROM, o.Stealth); err != nil {
+		return nil, err
+	}
 	pl, err := m.plan(img, &o, id)
 	if err != nil {
 		return nil, err
@@ -741,6 +776,15 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 			cleanup()
 			return nil, fmt.Errorf("link replay log: %w", err)
 		}
+	} else if o.clone != nil {
+		if err := m.checkDisk(diskUsage(o.clone.dir), "a clone's disks"); err != nil {
+			cleanup()
+			return nil, err
+		}
+		if err := cloneDisks(ctx, o.clone.dir, filepath.Join(dir, "disk")); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("clone %s: %w", o.clone.of, err)
+		}
 	} else if o.ISO != "" {
 		// The container creates the blank disk (DISK_SIZE); the install
 		// gets what it needs beside it.
@@ -771,6 +815,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 			ID: id, Name: o.Name, Image: img.Name, OS: img.OS, ContainerID: cid, ContainerName: cname,
 			RAM: o.RAM, CPUs: o.CPUs, Network: o.Network, DiskGiB: o.DiskGiB, CreatedAt: time.Now().UTC(),
 			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg, VBS: o.VBS, Stealth: o.Stealth, CPU: o.CPU, SecureBoot: secureBoot, Agent: img.Agent, Profile: o.Profile, QemuBuild: o.QemuBuild, HotplugPorts: max(o.HotplugPorts, 0),
+			Disks: o.Disks, CDROM: o.CDROM,
 			RR: rrMode, ReplayOf: replayOf(o), Pinned: o.Pinned,
 			ISO: o.ISO, Install: installMeta(o), Deploy: o.Deploy,
 		},
@@ -910,6 +955,8 @@ func (m *Manager) Recover(ctx context.Context) {
 		m.cfg.Log.Warn("recover: list containers", "err", err)
 		return
 	}
+	var stopped []*VM
+	defer func() { m.autostart(ctx, stopped) }()
 	for _, s := range list {
 		id := s.Labels[labelVM]
 		if !idRe.MatchString(id) {
@@ -936,6 +983,8 @@ func (m *Manager) Recover(ctx context.Context) {
 			if err := m.attach(ctx, vm, 15*time.Second); err != nil {
 				m.cfg.Log.Warn("recover: attach failed", "vm", id, "err", err)
 			}
+		} else {
+			stopped = append(stopped, vm)
 		}
 		m.mu.Lock()
 		m.vms[id] = vm
@@ -976,6 +1025,9 @@ func (m *Manager) Destroy(ctx context.Context, id string) error {
 	vm, err := m.Get(id)
 	if err != nil {
 		return err
+	}
+	if vm.protected() {
+		return ErrProtected
 	}
 	if !vm.lifecycle.TryLock() {
 		return ErrBusy

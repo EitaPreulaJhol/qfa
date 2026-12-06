@@ -126,6 +126,35 @@ function confirmDialog(title, text, ok) {
   }, { once: true }));
 }
 
+// promptDialog asks for a value in a modal dialog: the value, or null when
+// cancelled. multiline: a text area; pattern/title: the field's rule.
+let promptSeq = 0;
+function promptDialog(title, text, { value = '', ok = 'OK', multiline = false, pattern, hint, placeholder } = {}) {
+  const n = ++promptSeq;
+  const field = multiline
+    ? el('textarea', { class: 'dl-field dl-field--wide hpsm-modal__field', id: `prompt-field-${n}`, rows: 8, spellcheck: 'true' })
+    : el('input', { class: 'dl-field dl-field--wide hpsm-modal__field', id: `prompt-field-${n}`, autocomplete: 'off', spellcheck: 'false', required: true, pattern, title: hint, placeholder });
+  field.value = value;
+  const d = el('dialog', { class: 'hpsm-modal__box hpsm-modal__box--wide', 'aria-labelledby': `prompt-title-${n}` },
+    el('h1', { class: 'hpsm-modal__head', id: `prompt-title-${n}`, text: title }),
+    el('form', { method: 'dialog' },
+      el('div', { class: 'hpsm-modal__body hpsm-modal__body--stack' },
+        el('label', { for: field.id, class: 'hpsm-modal__message', text }), field,
+        hint ? el('span', { class: 'dl-form__hint', text: hint }) : null),
+      el('div', { class: 'hpsm-modal__actions' },
+        el('button', { class: 'dl-btn', value: 'cancel', formNoValidate: true, text: 'Cancel' }),
+        el('button', { class: 'dl-btn dl-btn--primary', value: 'ok', text: ok }))));
+  document.body.append(d);
+  d.showModal();
+  field.focus();
+  if (!multiline) field.select();
+  return new Promise((resolve) => d.addEventListener('close', () => {
+    resolve(d.returnValue === 'ok' ? field.value : null);
+    d.remove();
+  }, { once: true }));
+}
+
 export {
   $, el, icon, fmtBytes, fmtDur, fmtTime, fmtDateTime, pretty, api, TONES, status, bullet, section, grid, cell, emptyRow, showing, pageHead, message, confirmDialog,
+  promptDialog,
 };

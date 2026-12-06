@@ -37,6 +37,7 @@ type reconfigureIn struct {
 	RAM     string `json:"ram,omitempty" jsonschema:"new guest RAM, e.g. 8G"`
 	CPUs    int    `json:"cpus,omitempty" jsonschema:"new vCPU count (a CPU profile's VM: up to the part's threads)"`
 	Network string `json:"network,omitempty" jsonschema:"new network: none, isolated (internet only) or nat"`
+	CPU     string `json:"cpu,omitempty" jsonschema:"new CPU profile (vm_cpu_profiles), or host for the host's CPU"`
 	Start   bool   `json:"start,omitempty" jsonschema:"boot the VM afterwards"`
 }
 
@@ -77,9 +78,9 @@ func (s *Server) registerISOTools() {
 			d, err := s.mgr.FinishDeploy(ctx, in.VMID)
 			return nil, d, err
 		})
-	addTool(s, &mcp.Tool{Name: "vm_reconfigure", Description: "Change a stopped VM's RAM, vCPUs or network (none, isolated, nat): its container is made again from the VM's settings, keeping its disk, firmware variables, snapshots and (stealth) identity; a stealth VM's SMBIOS memory and NIC follow. start=true boots it afterwards. Snapshots taken with other hardware may not restore."},
+	addTool(s, &mcp.Tool{Name: "vm_reconfigure", Description: "Change a stopped VM's RAM, vCPUs, network (none, isolated, nat) or CPU profile: its container is made again from the VM's settings, keeping its disk, firmware variables, snapshots and (stealth) identity; a stealth VM's SMBIOS memory and NIC follow. start=true boots it afterwards. Snapshots taken with other hardware may not restore."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in reconfigureIn) (*mcp.CallToolResult, vmm.Meta, error) {
-			vm, err := s.mgr.Reconfigure(ctx, in.VMID, vmm.ReconfigureOptions{RAM: in.RAM, CPUs: in.CPUs, Network: in.Network})
+			vm, err := s.mgr.Reconfigure(ctx, in.VMID, vmm.ReconfigureOptions{RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, CPU: in.CPU})
 			if err != nil {
 				return nil, vmm.Meta{}, err
 			}

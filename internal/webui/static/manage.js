@@ -169,7 +169,10 @@ function imageForm(overview, go) {
     fill(f.kernel, [['', "the image's own kernel"], ...builds.filter((b) => b.kind === 'kernel').map((b) => [b.build_id, `${b.build_id}: ${b.kernel_release ?? ''} ${b.preset ?? ''} (${(b.src ?? '').split('/').pop()})`])]);
     fill(f.qemu, [['', "qfa's QEMU"], ...builds.filter((b) => b.kind === 'qemu').map((b) => [b.build_id, `${b.build_id}: ${b.name ?? b.src ?? ''}`])]);
     // A Windows image first when there is one: the common case.
-    const pick = images.find((i) => i.name === 'windows-11-dbg') ?? images[0];
+    // The Storage page's "New VM" names the image.
+    const want = sessionStorage.getItem('qfa.new.image');
+    sessionStorage.removeItem('qfa.new.image');
+    const pick = images.find((i) => i.name === want) ?? images.find((i) => i.name === 'windows-11-dbg') ?? images[0];
     if (pick) f.image.value = pick.name;
     f.network.value = 'none';
     sync(true);
@@ -426,22 +429,18 @@ export function vmNetPanel(id, vmByID, refresh) {
   const capStart = el('button', { type: 'button', class: 'dl-btn' }, icon('start'), 'Start capture');
   const capStop = el('button', { type: 'button', class: 'dl-btn' }, icon('stop'), 'Stop and summarize');
   const capOut = el('pre', { class: 'dl-serial', hidden: true, tabIndex: 0, 'aria-label': 'Capture summary' });
-  // hardware
-  const f = { network: select(NETWORKS), ram: text({ pattern: '[0-9]+[MGmg]' }), cpus: num({ min: 1, max: 64 }) };
+  // network mode (RAM, vCPUs and the rest: the Hardware tab)
+  const f = { network: select(NETWORKS) };
   const apply = el('button', { class: 'dl-btn dl-btn--primary' }, icon('refresh'), 'Apply');
   const hw = el('form', { class: 'dl-form' },
-    row('Network', f.network), row('RAM', f.ram), row('vCPUs', f.cpus),
+    row('Network', f.network),
     el('div', { class: 'dl-form__row' }, el('span'), el('div', {}, apply,
       el('span', { class: 'dl-form__hint', text: ' A running VM is stopped (ACPI shutdown), changed and started again: a cold boot. Snapshots taken with other hardware may not restore.' }))));
 
   const busy = (on) => { for (const b of [reload, capStart, capStop, apply, ...g.tbody.querySelectorAll('button')]) b.disabled = on; };
   const load = async () => {
     const v = vmByID(id);
-    if (v) {
-      f.network.value = v.network || 'none';
-      f.ram.value = v.ram || '';
-      f.cpus.value = String(v.cpus || '');
-    }
+    if (v) f.network.value = v.network || 'none';
     let info;
     try {
       info = await callTool('vm_network', { vm_id: id });
@@ -491,11 +490,9 @@ export function vmNetPanel(id, vmByID, refresh) {
     if (!v) return;
     const a = { vm_id: id };
     if (f.network.value !== v.network) a.network = f.network.value;
-    if (f.ram.value.trim() && f.ram.value.trim() !== v.ram) a.ram = f.ram.value.trim();
-    if (Number(f.cpus.value) && Number(f.cpus.value) !== v.cpus) a.cpus = Number(f.cpus.value);
     if (Object.keys(a).length === 1) { message('info', 'Nothing changed.'); return; }
     const running = Boolean(v.container_state) && ['running', 'restarting'].includes(v.container_state);
-    if (running && !(await confirmDialog('Change hardware', `Stop VM ${v.name || v.id}, change it and start it again? The guest is shut down (killed after 30 s).`, 'Stop and change'))) return;
+    if (running && !(await confirmDialog('Change network', `Stop VM ${v.name || v.id}, change it and start it again? The guest is shut down (killed after 30 s).`, 'Stop and change'))) return;
     busy(true);
     try {
       if (running) {
@@ -514,7 +511,7 @@ export function vmNetPanel(id, vmByID, refresh) {
     el('h2', { class: 'dl-subhead', text: 'Traffic capture' }),
     el('p', { class: 'dl-form__hint', text: 'QEMU records the VM\'s traffic (pcap) from outside the guest; stop shows a summary (protocols, flows, first packets).' }),
     el('div', { class: 'dl-toolbar' }, capStart, capStop), capOut,
-    el('h2', { class: 'dl-subhead', text: 'Network and hardware' }), hw);
+    el('h2', { class: 'dl-subhead', text: 'Network mode' }), hw);
   return { root, load };
 }
 
@@ -551,3 +548,5 @@ export function deployBar(id, vmByID, refresh) {
   };
   return { root, update };
 }
+
+export { row, check, text, num, select, box, fill, NETWORKS };

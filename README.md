@@ -95,7 +95,7 @@ losing it:
 | `vm_reset` | The reset button: QEMU restarts the machine at once, without the guest's knowledge. Works on a hung or panicked guest; a paused VM runs again. |
 | `vm_stop` | Powers the VM off (ACPI, killed after 30 s; `force` kills it at once) and keeps its disk and snapshots. |
 | `vm_start` | Boots a stopped VM again from its disk (a cold boot). |
-| `vm_reconfigure` | Changes a stopped VM's RAM, vCPUs or network: its container is made again from the VM's settings (same disk, firmware variables, snapshots and stealth identity; a stealth VM's SMBIOS memory devices and NIC follow). `start=true` boots it afterwards. |
+| `vm_reconfigure` | Changes a stopped VM's RAM, vCPUs, network or CPU profile (`cpu=host` for the host's): its container is made again from the VM's settings (same disk, firmware variables, snapshots and stealth identity; a stealth VM's SMBIOS memory devices and NIC follow). `start=true` boots it afterwards. |
 
 `vm_start`, `vm_reset` and `vm_reboot` can wait for the guest to be back:
 `wait_for_serial` (a regex such as `login:`) or `wait_for_agent` (for
@@ -299,13 +299,16 @@ above the free-space floor (HTTP 503 and the failing check otherwise).
 `http://127.0.0.1:7700/ui/` (the server's own port) shows what the VMs and
 the agents working with them are doing. It follows DeepLook's visual model
 (the HP Service Manager look): a blue top bar with host usage and a "Go to"
-field (Ctrl+K), a navigator tree (Overview, Virtual machines, Agent activity,
-Tools, Builds), document tabs for the open pages, and record pages whose
+field (Ctrl+K), a flat navigator (Overview, New VM or ISO deploy, Storage,
+Agent activity, Tools, Builds: no folders; the VMs and builds are listed in their
+pages, and a VM's page opens in a tab of its own), document tabs for the open pages, and record pages whose
 parts sit in tabs (arrow keys move between them; each page remembers its
 tab for the session). It follows the system's light or dark
 theme; the button in the top bar switches to the other one, and switching
 back to the system's returns to following it. The pages:
 
+- **Storage:** *Images* (new VM, copy, rename, describe, delete; which
+  VMs use each), *ISOs* and *Usage* (what each kind of content takes).
 - **Overview:** tabs *Virtual machines* (with **New VM…**, **Deploy from
   ISO…**, and bulk actions on the selected VMs: start, stop, force stop,
   destroy, and *Set network*, which stops, changes and starts the running
@@ -319,9 +322,12 @@ back to the system's returns to following it. The pages:
   an ISO").
 - **VM:** actions and a summary line, then tabs *Display and console*,
   *Events*, *Agent activity* (the VM's own tool calls), *Debug*,
-  *Snapshots*, *Network and hardware* (NICs, addresses, cable, traffic
-  capture; network, RAM and vCPUs, changed with a restart when the VM
-  runs) and *Tools*. An ISO VM shows its deploy's state, with *Finish
+  *Snapshots*, *Hardware* (CPU profile, RAM, vCPUs; disks: grow, add,
+  remove; the CD drive: insert and eject while running, boot order;
+  hot-plugged test devices), *Network* (NICs, addresses, cable, traffic
+  capture, network mode), *Options* (name, notes, tags, autostart,
+  protection, lifetime, clone, save as image) and *Tools*. Changes that
+  need the VM stopped stop and restart it after asking. An ISO VM shows its deploy's state, with *Finish
   deploy now*.
 - **Agent activity:** every tool call, filterable by tool, VM and errors.
 - **Tools:** every MCP tool, in tabs by area (Windows kd, gdb and memory,
@@ -387,6 +393,27 @@ for it once and keeps it in an HttpOnly, SameSite=Strict cookie. Other sites
 may link to the UI but not fetch, embed or post to it (Fetch Metadata), and
 the page runs under a strict Content-Security-Policy: a per-request nonce
 with `'strict-dynamic'`, Trusted Types required, no framing.
+
+### Hardware, options, clones and storage
+
+What Proxmox's web UI does by hand, as tools (and in the web UI: a VM's
+*Hardware* and *Options* tabs, the *Storage* page):
+
+| Tool | What it does |
+|---|---|
+| `vm_disk` | A stopped VM's disks: `add_gib` adds an extra disk (`virtio`, or `sata` on qfa's AHCI controller; stealth VMs `sata` only), `remove` deletes one, `resize_gib` grows the VM's own disk (`resize=0`) or an extra one. Disks only grow; the guest extends its partitions. |
+| `vm_cdrom` | A CD/DVD drive (SATA): `drive=true` adds it (stopped VM), `iso` inserts an ISO of the store (at once on a running VM), `iso=""` ejects, `boot=true` boots from it before the disk (a rescue ISO). |
+| `vm_options` | Name, notes, tags; `autostart` (qfa starts the VM when qfa starts, e.g. after a host reboot); `protected` (`vm_destroy` and expiry refuse to destroy it). |
+| `vm_clone` | Full clone of a stopped VM: a copy of its disks (an overlay stays an overlay of the same base image) and of its settings, hardware, notes and tags, with an identity of its own (MACs, stealth serials) and no snapshots. The clone boots. |
+| `image_manage` | Images: `list` (size on disk, last change, the VMs made from each), `delete`, `rename`, `copy`, `update` (description). An image VMs are made from cannot be deleted or renamed. |
+| `storage_status` | QFA_ROOT's disk: free space, qfa's reserve, and what images, ISOs, VM disks, builds, artifacts, caches and workspaces take; each VM's disks. |
+
+Hardware changes make the VM's container again from its settings (as
+`vm_reconfigure` does), so the VM must be stopped; the web UI stops a
+running VM, changes it and starts it again after asking. Extra disks and
+the CD drive go to QEMU through `QFA_ARGS_FILE` (qfa's QEMU container: not
+a Windows ISO install in `dockurr/windows`). A template, in Proxmox's
+sense, is an image: *Options → Save as image* (`image_create_from_vm`).
 
 ### Installing from an ISO
 

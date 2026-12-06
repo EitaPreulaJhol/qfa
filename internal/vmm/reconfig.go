@@ -19,31 +19,16 @@ type ReconfigureOptions struct {
 	RAM     string `json:"ram,omitempty"`
 	CPUs    int    `json:"cpus,omitempty"`
 	Network string `json:"network,omitempty"`
+	// CPU: a CPU profile (vm_cpu_profiles); "host" for the host's CPU.
+	CPU string `json:"cpu,omitempty"`
 }
 
-// Reconfigure changes a stopped VM's RAM, vCPUs or network: its container
-// is made again from the VM's settings (as Create would, with the same
-// identity, disk, firmware variables and snapshots), to be started with
-// Start. A stealth VM's tables follow (SMBIOS memory devices, the NIC).
+// Reconfigure changes a stopped VM's RAM, vCPUs, network or CPU profile:
+// its container is made again from the VM's settings (as Create would,
+// with the same identity, disk, firmware variables and snapshots), to be
+// started with Start. A stealth VM's tables follow (SMBIOS memory devices,
+// the NIC).
 func (m *Manager) Reconfigure(ctx context.Context, id string, r ReconfigureOptions) (*VM, error) {
-	vm, err := m.Get(id)
-	if err != nil {
-		return nil, err
-	}
-	if vm.RR != "" {
-		return nil, fmt.Errorf("a %s VM cannot be reconfigured", vm.RR)
-	}
-	if !vm.lifecycle.TryLock() {
-		return nil, ErrBusy
-	}
-	defer vm.lifecycle.Unlock()
-	st, err := m.cfg.Docker.Inspect(ctx, vm.ContainerID)
-	if err != nil {
-		return nil, fmt.Errorf("VM container: %w", err)
-	}
-	if st.Running {
-		return nil, errors.New("stop the VM first (vm_stop): its hardware changes at the next boot")
-	}
 	if r.RAM != "" {
 		if _, err := ParseRAM(r.RAM); err != nil {
 			return nil, err
@@ -52,78 +37,46 @@ func (m *Manager) Reconfigure(ctx context.Context, id string, r ReconfigureOptio
 	if r.CPUs < 0 {
 		return nil, errors.New("cpus must be positive")
 	}
-
+	vm, unlock, err := m.stoppedVM(ctx, id, "its hardware")
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	vm.mu.Lock()
 	meta := vm.Meta
 	vm.mu.Unlock()
-	o := CreateOptions{
-		Image: meta.Image, Name: meta.Name, RAM: meta.RAM, CPUs: meta.CPUs, Network: meta.Network,
-		DiskGiB: meta.DiskGiB, Kernel: meta.Kernel, kernelCmdline: meta.KernelAppend,
-		NoHyperV: meta.NoHyperV, HvSyndbg: meta.HvSyndbg, VBS: meta.VBS, Stealth: meta.Stealth, CPU: meta.CPU,
-		Profile: meta.Profile, QemuBuild: meta.QemuBuild, HotplugPorts: meta.HotplugPorts,
-		ISO: meta.ISO, macOf: meta.MACOf,
+	cpu := meta.CPU
+	if r.CPU == "host" {
+		cpu = ""
+	} else if r.CPU != "" {
+		cpu = r.CPU
 	}
-	if o.HotplugPorts == 0 {
-		o.HotplugPorts = -1 // Meta keeps none as 0
-	}
-	if meta.Stealth {
-		sb := meta.SecureBoot
-		o.SecureBoot = &sb
-	}
-	if meta.Install != nil {
-		o.Install = *meta.Install
-	}
-	if r.RAM != "" {
-		o.RAM = r.RAM
-	}
-	if r.CPUs > 0 {
-		o.CPUs = r.CPUs
-	}
-	if r.Network != "" {
-		o.Network = r.Network
-	}
-	var img *Image
-	if o.ISO != "" {
-		// Not isoImage: the deploy and disk checks are a new install's.
-		img = &Image{OS: "linux", BootMode: "uefi"}
-		if o.Install.OS == "windows" {
-			img = &Image{OS: "windows", ContainerImage: WindowsInstallImage}
+	if err := m.rebuild(ctx, vm, func(o *CreateOptions) {
+		if r.RAM != "" {
+			o.RAM = r.RAM
 		}
-		o.HotplugPorts = -1
-	} else if img, err = m.image(ctx, o.Image); err != nil {
-		return nil, fmt.Errorf("the VM's image: %w", err)
-	}
-	pl, err := m.plan(img, &o, id)
-	if err != nil {
-		return nil, err
-	}
-	spec, secureBoot, _, err := m.containerSpec(ctx, id, vm.dir, img, o, pl)
-	if err != nil {
-		return nil, err
-	}
-	if err := m.cfg.Docker.Remove(ctx, vm.ContainerID); err != nil {
-		return nil, fmt.Errorf("remove the old container: %w", err)
-	}
-	cid, err := m.cfg.Docker.Create(ctx, meta.ContainerName, spec)
-	if err != nil {
-		return nil, fmt.Errorf("the VM's new container (the VM cannot start until this works; retry vm_reconfigure): %w", err)
-	}
-	vm.mu.Lock()
-	vm.ContainerID, vm.RAM, vm.CPUs, vm.Network, vm.SecureBoot = cid, o.RAM, o.CPUs, o.Network, secureBoot
-	vm.links = nil
-	vm.mu.Unlock()
-	if err := vm.saveMeta(); err != nil {
+		if r.CPUs > 0 {
+			o.CPUs = r.CPUs
+		}
+		if r.Network != "" {
+			o.Network = r.Network
+		}
+		o.CPU = cpu
+	}); err != nil {
 		return nil, err
 	}
 	var ch []string
-	if o.RAM != meta.RAM {
-		ch = append(ch, "ram "+meta.RAM+" -> "+o.RAM)
+	if vm.RAM != meta.RAM {
+		ch = append(ch, "ram "+meta.RAM+" -> "+vm.RAM)
 	}
-	if o.CPUs != meta.CPUs {
-		ch = append(ch, fmt.Sprintf("cpus %d -> %d", meta.CPUs, o.CPUs))
+	if vm.CPUs != meta.CPUs {
+		ch = append(ch, fmt.Sprintf("cpus %d -> %d", meta.CPUs, vm.CPUs))
 	}
-	if o.Network != meta.Network {
-		ch = append(ch, "network "+meta.Network+" -> "+o.Network)
+	if vm.Network != meta.Network {
+		ch = append(ch, "network "+meta.Network+" -> "+vm.Network)
+	}
+	if vm.CPU != meta.CPU {
+		ch = append(ch, "cpu "+firstNonEmpty(meta.CPU, "host")+" -> "+firstNonEmpty(vm.CPU, "host"))
 	}
 	if len(ch) == 0 {
 		ch = append(ch, "container made again, no change")
