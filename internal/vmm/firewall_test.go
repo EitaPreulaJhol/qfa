@@ -105,7 +105,7 @@ func TestCloudInitSeed(t *testing.T) {
 	}
 	var u map[string]any
 	_ = json.Unmarshal(cfg.Users[1], &u)
-	if u["name"] != "dev" || u["plain_text_passwd"] != `s3cr3t: "x"` || len(u["ssh_authorized_keys"].([]any)) != 1 || !cfg.PwAu {
+	if u["name"] != "dev" || u["passwd"] != sha512CryptSalt(`s3cr3t: "x"`, strings.Split(u["passwd"].(string), "$")[2]) || len(u["ssh_authorized_keys"].([]any)) != 1 || !cfg.PwAu {
 		t.Fatalf("user: %v", u)
 	}
 	if cfg.Pkgs[len(cfg.Pkgs)-1] != "qemu-guest-agent" || !strings.Contains(cfg.Run[0], "qemu-guest-agent") || cfg.Run[1] != "echo hi > /tmp/x" {
@@ -120,5 +120,23 @@ func TestCloudInitSeed(t *testing.T) {
 		if err := bad.normalize(); err == nil {
 			t.Errorf("%+v accepted", bad)
 		}
+	}
+}
+
+func TestSHA512Crypt(t *testing.T) {
+	// Vectors from Drepper's specification.
+	if got := sha512CryptSalt("Hello world!", "saltstring"); got != "$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1" {
+		t.Fatalf("got %s", got)
+	}
+	c := &CloudInit{User: "dev", Password: "secret-pw"}
+	if err := c.normalize(); err != nil || !strings.HasPrefix(c.Password, "$6$") {
+		t.Fatalf("not hashed: %v %q", err, c.Password)
+	}
+	h := c.Password
+	if err := c.normalize(); err != nil || c.Password != h {
+		t.Fatal("hash re-hashed")
+	}
+	if ud, _ := c.seedFiles("x", "vm"); strings.Contains(ud, "secret-pw") || !strings.Contains(ud, `"passwd"`) {
+		t.Fatalf("user-data: %s", ud)
 	}
 }

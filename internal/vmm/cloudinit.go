@@ -29,8 +29,10 @@ import (
 
 // CloudInit configures a VM's first boot.
 type CloudInit struct {
-	User     string   `json:"user,omitempty"`     // a user to create (sudo without a password)
-	Password string   `json:"password,omitempty"` // its password (also for the console); none: SSH keys only
+	User string `json:"user,omitempty"` // a user to create (sudo without a password)
+	// Password: its password (also for the console); none: SSH keys only.
+	// Kept as a SHA-512 crypt hash ($6$…), which may also be given.
+	Password string   `json:"password,omitempty"`
 	SSHKeys  []string `json:"ssh_keys,omitempty"` // its authorized SSH public keys
 	Hostname string   `json:"hostname,omitempty"` // default: the VM's name
 	Packages []string `json:"packages,omitempty"` // packages to install
@@ -73,6 +75,9 @@ func (c *CloudInit) normalize() error {
 		return errors.New("too many keys, packages or commands")
 	case len(c.UserData) > 64<<10:
 		return errors.New("user_data: up to 64 KiB")
+	}
+	if c.Password != "" && !isCryptHash(c.Password) {
+		c.Password = sha512Crypt(c.Password)
 	}
 	keys := c.SSHKeys[:0]
 	for _, k := range c.SSHKeys {
@@ -122,7 +127,11 @@ func (c *CloudInit) seedFiles(id, name string) (userData, metaData string) {
 		if c.User != "" {
 			u := map[string]any{"name": c.User, "sudo": "ALL=(ALL) NOPASSWD:ALL", "shell": "/bin/bash", "lock_passwd": c.Password == ""}
 			if c.Password != "" {
-				u["plain_text_passwd"] = c.Password
+				if isCryptHash(c.Password) {
+					u["passwd"] = c.Password
+				} else {
+					u["plain_text_passwd"] = c.Password // configured before qfa hashed passwords
+				}
 			}
 			if len(c.SSHKeys) > 0 {
 				u["ssh_authorized_keys"] = c.SSHKeys

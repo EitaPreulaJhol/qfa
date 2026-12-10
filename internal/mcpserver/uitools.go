@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"qfa/internal/auth"
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -84,5 +85,10 @@ func (u *UITools) Call(ctx context.Context, name string, args json.RawMessage) (
 	if len(args) > 0 && string(args) != "null" {
 		a = args
 	}
-	return cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: a})
+	p := &mcp.CallToolParams{Name: name, Arguments: a}
+	// The signed-in user (webui puts it in ctx): the tools check its role.
+	if id := auth.From(ctx); id != nil {
+		p.Meta = mcp.Meta{UIUserMeta: map[string]any{"user": id.User, "role": string(id.Role)}}
+	}
+	return cs.CallTool(ctx, p)
 }

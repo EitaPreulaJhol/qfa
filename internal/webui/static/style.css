@@ -797,3 +797,12 @@ a.dl-btn:visited { color: var(--dl-grid-text); }
   .dl-chart__line.dl-chart__s1, .dl-chart__line.dl-chart__s2 { stroke: CanvasText; }
   .dl-chart__line.dl-chart__s2 { stroke-dasharray: 6 4; }
 }
+
+/* ------------------------------------------------------------------ users and account */
+
+.dl-pad { padding: 0.5rem 0.75rem; }
+.dl-pad:empty { display: none; }
+.dl-field--small { padding-block: 0.1rem; }
+.hpsm-topbar__user { display: inline-flex; align-items: center; gap: 0.375rem; color: inherit; }
+.hpsm-topbar__user a { color: inherit; }
+.hpsm-topbar__user form { display: contents; }

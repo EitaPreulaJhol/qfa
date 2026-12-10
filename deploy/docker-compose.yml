@@ -22,6 +22,11 @@ services:
       QFA_DOCKER_HOST: tcp://docker-proxy:2375
       QFA_QEMU_IMAGE: ${QFA_QEMU_IMAGE:-qfa/qemu:dev}
       QFA_TOKEN: ${QFA_TOKEN:-}
+      # Users, roles and API tokens (off by default): QFA_AUTH=users. The
+      # first start creates the user admin with QFA_ADMIN_PASSWORD, or a
+      # random password written to $QFA_ROOT/auth/initial-admin-password.
+      QFA_AUTH: ${QFA_AUTH:-}
+      QFA_ADMIN_PASSWORD: ${QFA_ADMIN_PASSWORD:-}
       # Extra host names the web UI (/ui/) answers to besides localhost,
       # e.g. behind a reverse proxy (comma-separated).
       QFA_UI_HOSTS: ${QFA_UI_HOSTS:-}

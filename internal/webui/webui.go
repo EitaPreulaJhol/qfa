@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -23,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"qfa/internal/auth"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,6 +57,9 @@ type Config struct {
 	Root     string // QFA_ROOT, for disk usage
 	NoVNC    string // directory holding noVNC (core/rfb.js), "" if absent
 	Token    string // QFA_TOKEN: required as a cookie or bearer token when set
+	// Auth: users and roles (QFA_AUTH=users): sign-in with a user name and
+	// password instead of the token, and what each role may do.
+	Auth *auth.Store
 	// Hosts are extra Host header names accepted besides loopback ones
 	// (QFA_UI_HOSTS), for reaching the UI through a proxy or tunnel.
 	Hosts []string
@@ -108,6 +113,8 @@ func Handler(cfg Config) http.Handler {
 	mux.HandleFunc("GET /ui/vnc/{id}", u.vnc)
 	mux.HandleFunc("GET /ui/login", u.loginForm)
 	mux.HandleFunc("POST /ui/login", u.login)
+	mux.HandleFunc("POST /ui/logout", u.logout)
+	mux.HandleFunc("GET /ui/api/me", u.me)
 	return u.guard(mux)
 }
 
@@ -186,17 +193,36 @@ func (u *ui) guard(next http.Handler) http.Handler {
 				return
 			}
 		}
-		if u.cfg.Token != "" && !strings.HasPrefix(r.URL.Path, "/ui/login") && !u.authorized(r) {
-			if r.Method == http.MethodGet && (r.URL.Path == "/ui/" || r.URL.Path == "/ui/index.html") {
-				http.Redirect(w, r, "/ui/login", http.StatusSeeOther)
+		if !strings.HasPrefix(r.URL.Path, "/ui/login") {
+			ok := true
+			if u.cfg.Auth.Enabled() {
+				id := u.identity(r)
+				ok = id != nil
+				if ok {
+					// A viewer only looks: no VM actions, console, uploads
+					// or cleanups (tool calls are checked by the tool).
+					if acts && id.Role == auth.Viewer && !strings.HasPrefix(r.URL.Path, "/ui/api/tools/") && r.URL.Path != "/ui/logout" {
+						http.Error(w, "permission denied: "+id.User+" is a viewer", http.StatusForbidden)
+						return
+					}
+					r = r.WithContext(auth.With(r.Context(), id))
+				}
+			} else if u.cfg.Token != "" {
+				ok = u.authorized(r)
+			}
+			if !ok {
+				if r.Method == http.MethodGet && (r.URL.Path == "/ui/" || r.URL.Path == "/ui/index.html") {
+					http.Redirect(w, r, "/ui/login", http.StatusSeeOther)
+					return
+				}
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
 		}
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Referrer-Policy", "no-referrer")
+		// same-origin, not no-referrer: with no-referrer a form posts Origin: null.
+		h.Set("Referrer-Policy", "same-origin")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
@@ -237,8 +263,70 @@ func (u *ui) authorized(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(got), want) == 1
 }
 
+// identity: the session cookie's user, or a bearer token's (an API token
+// or QFA_TOKEN).
+func (u *ui) identity(r *http.Request) *auth.Identity {
+	if c, err := r.Cookie(sessionCookie); err == nil {
+		if id := u.cfg.Auth.Session(c.Value); id != nil {
+			return id
+		}
+	}
+	if h := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(h, "Bearer ") {
+		return u.cfg.Auth.Verify(strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")))
+	}
+	return nil
+}
+
+const sessionCookie = "qfa_session"
+
+// remoteAddr is the client's address, for locking out repeated failures.
+func remoteAddr(r *http.Request) string {
+	h, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return h
+}
+
+// me: who is signed in (access control on), for the UI to show and adapt.
+func (u *ui) me(w http.ResponseWriter, r *http.Request) {
+	out := map[string]any{"access_control": u.cfg.Auth.Enabled()}
+	if id := auth.From(r.Context()); id != nil {
+		out["user"], out["role"], out["via"] = id.User, id.Role, id.Via
+	}
+	writeJSON(w, out)
+}
+
+func (u *ui) logout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(sessionCookie); err == nil && u.cfg.Auth.Enabled() {
+		u.cfg.Auth.Logout(c.Value)
+	}
+	for _, n := range []string{sessionCookie, tokenCookie} {
+		http.SetCookie(w, &http.Cookie{Name: n, Value: "", Path: "/ui", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	}
+	http.Redirect(w, r, "/ui/login", http.StatusSeeOther)
+}
+
+const loginStyle = `<style>body{font:15px system-ui;display:grid;place-items:center;min-height:100vh;margin:0;background:Canvas}
+form{display:grid;gap:.5rem;min-inline-size:18rem}h1{margin:0 0 .5rem;font-size:1.4rem}input,button{font:inherit;padding:.35rem .5rem}
+button{margin-block-start:.5rem}.err{color:#c00;margin:0}@media (prefers-color-scheme:dark){.err{color:#f77}}</style>`
+
 func (u *ui) loginForm(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if u.cfg.Auth.Enabled() {
+		msg := ""
+		if e := r.URL.Query().Get("error"); e != "" {
+			msg = `<p class="err" role="alert">` + html.EscapeString(e) + `</p>`
+		}
+		fmt.Fprint(w, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<meta name="color-scheme" content="light dark"><title>qfa — sign in</title>`+loginStyle+`
+<form method="post" action="/ui/login"><h1>QEMU for Agents</h1>`+msg+`<label for="u">User name</label>
+<input id="u" name="user" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+<label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required>
+<button>Sign in</button></form></html>`)
+		return
+	}
 	fmt.Fprint(w, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <meta name="color-scheme" content="light dark"><title>qfa — sign in</title>
 <style>body{font:16px system-ui;display:grid;place-items:center;min-height:100vh;margin:0}form{display:grid;gap:.6rem;min-width:18rem}</style>
@@ -247,6 +335,18 @@ func (u *ui) loginForm(w http.ResponseWriter, r *http.Request) {
 }
 
 func (u *ui) login(w http.ResponseWriter, r *http.Request) {
+	if u.cfg.Auth.Enabled() {
+		sid, _, err := u.cfg.Auth.Login(r.PostFormValue("user"), r.PostFormValue("password"), remoteAddr(r))
+		if err != nil {
+			u.cfg.Log.Warn("ui sign-in refused", "user", r.PostFormValue("user"), "addr", remoteAddr(r), "err", err)
+			http.Redirect(w, r, "/ui/login?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: sid, Path: "/ui", HttpOnly: true,
+			SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil})
+		http.Redirect(w, r, "/ui/", http.StatusSeeOther)
+		return
+	}
 	tok := r.PostFormValue("token")
 	if u.cfg.Token == "" || subtle.ConstantTimeCompare([]byte(tok), []byte(u.cfg.Token)) != 1 {
 		http.Error(w, "wrong token", http.StatusUnauthorized)
@@ -880,7 +980,11 @@ func (u *ui) toolList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]toolView, 0, len(list))
+	id := auth.From(r.Context())
 	for _, t := range list {
+		if id != nil && !auth.Allowed(id.Role, t.Name, t.Annotations != nil && t.Annotations.ReadOnlyHint) {
+			continue
+		}
 		v := toolView{Name: t.Name, Title: t.Title, Description: t.Description, InputSchema: t.InputSchema}
 		if a := t.Annotations; a != nil {
 			v.ReadOnly = a.ReadOnlyHint

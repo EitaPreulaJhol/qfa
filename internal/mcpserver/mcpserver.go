@@ -20,6 +20,7 @@ import (
 
 	"qfa/internal/activity"
 	"qfa/internal/audit"
+	"qfa/internal/auth"
 	"qfa/internal/bisect"
 	"qfa/internal/build"
 	"qfa/internal/events"
@@ -131,6 +132,8 @@ Outputs are capped; use cursors (serial_read) and max_bytes to page through long
 
 // Server wires MCP tools to the VM manager.
 type Server struct {
+	// Auth: users and roles (nil or off: no access control).
+	Auth  *auth.Store
 	mgr   *vmm.Manager
 	bld   *build.Builder
 	bis   *bisect.Bisector
@@ -166,6 +169,7 @@ func New(mgr *vmm.Manager, bld *build.Builder, bis *bisect.Bisector, al *audit.L
 	s.registerAdminTools()
 	s.registerBackupTools()
 	s.registerNetTools()
+	s.registerAuthTools()
 	s.registerProfiles()
 	s.registerPageWalk()
 	s.registerGuide()
@@ -186,6 +190,22 @@ func addTool[In, Out any](s *Server, t *mcp.Tool, h mcp.ToolHandlerFor[In, Out])
 				session = UISession
 			}
 		}
+		id, err := s.identity(req)
+		if err == nil && id != nil && !auth.Allowed(id.Role, t.Name, t.Annotations != nil && t.Annotations.ReadOnlyHint) {
+			err = fmt.Errorf("%w: %s (%s) may not call %s", auth.ErrDenied, id.User, id.Role, t.Name)
+		}
+		user := ""
+		if id != nil {
+			user = id.User
+			ctx = auth.With(ctx, id)
+		}
+		if err != nil {
+			if s.audit != nil {
+				s.audit.Write(audit.Entry{Time: start.UTC(), Tool: t.Name, Session: session, User: user, Args: args, Error: err.Error()})
+			}
+			var zero Out
+			return nil, zero, err
+		}
 		var callID int64
 		if s.Activity != nil {
 			vmID := ""
@@ -198,7 +218,7 @@ func addTool[In, Out any](s *Server, t *mcp.Tool, h mcp.ToolHandlerFor[In, Out])
 		if s.Activity != nil {
 			s.Activity.Finish(callID, activityOutput(out), err)
 		}
-		e := audit.Entry{Time: start.UTC(), Tool: t.Name, Session: session, Args: args, OK: err == nil, DurationMS: time.Since(start).Milliseconds()}
+		e := audit.Entry{Time: start.UTC(), Tool: t.Name, Session: session, User: user, Args: args, OK: err == nil, DurationMS: time.Since(start).Milliseconds()}
 		if err != nil {
 			e.Error = err.Error()
 		}
@@ -207,6 +227,68 @@ func addTool[In, Out any](s *Server, t *mcp.Tool, h mcp.ToolHandlerFor[In, Out])
 		}
 		return res, out, err
 	})
+}
+
+// UIUserMeta is the _meta key the web UI's in-process session names its
+// signed-in user with (trusted from that session only).
+const UIUserMeta = "qfa.dev/user"
+
+// identity is who calls a tool: the web UI's user (from the UI session's
+// _meta), or the bearer token's (an MCP client over HTTP). With access
+// control off it is nil (everyone may do everything, as before).
+func (s *Server) identity(req *mcp.CallToolRequest) (*auth.Identity, error) {
+	if !s.Auth.Enabled() {
+		return nil, nil
+	}
+	if req == nil {
+		return nil, errors.New("unauthenticated")
+	}
+	if req.Session != nil && req.Session == s.uiSession.Load() {
+		if req.Params != nil {
+			if m, ok := req.Params.GetMeta()[UIUserMeta].(map[string]any); ok {
+				name, _ := m["user"].(string)
+				role, _ := m["role"].(string)
+				if name != "" && auth.Role(role).Valid() {
+					return &auth.Identity{User: name, Role: auth.Role(role), Via: "session"}, nil
+				}
+			}
+		}
+		return nil, errors.New("unauthenticated: the web UI call names no user")
+	}
+	if req.Extra != nil && req.Extra.TokenInfo != nil {
+		if id, ok := req.Extra.TokenInfo.Extra["identity"].(*auth.Identity); ok {
+			return id, nil
+		}
+	}
+	// stdio: the local user who started qfa-server.
+	if req.Extra == nil || req.Extra.Header == nil {
+		return &auth.Identity{User: "stdio", Role: auth.Admin, Via: "stdio"}, nil
+	}
+	return nil, errors.New("unauthenticated")
+}
+
+// secretKeys are fields never logged nor shown in the activity feed
+// (passwords, a new API token).
+var secretKeys = map[string]bool{"password": true, "old_password": true, "secret": true, "passwd": true, "plain_text_passwd": true}
+
+// hideSecrets masks secretKeys anywhere in a decoded JSON value.
+func hideSecrets(v any) {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, e := range x {
+			if secretKeys[k] {
+				if s, ok := e.(string); !ok || s != "" {
+					x[k] = "<hidden>"
+				}
+				continue
+			}
+			hideSecrets(e)
+		}
+	case []any:
+		for _, e := range x {
+			hideSecrets(e)
+		}
+	}
 }
 
 // redact keeps audit lines small: large string fields (file contents) are
@@ -220,6 +302,7 @@ func redact(in any) any {
 	if json.Unmarshal(b, &m) != nil {
 		return in
 	}
+	hideSecrets(m)
 	for k, v := range m {
 		if str, ok := v.(string); ok && len(str) > 512 {
 			m[k] = fmt.Sprintf("<%d bytes>", len(str))
@@ -231,7 +314,9 @@ func redact(in any) any {
 // activityOutput is a tool's result for the activity view: JSON with long
 // strings shortened, capped at 4 KiB.
 func activityOutput(out any) string {
-	b, err := json.Marshal(shorten(out, 0))
+	v := shorten(out, 0)
+	hideSecrets(v)
+	b, err := json.Marshal(v)
 	if err != nil || string(b) == "null" {
 		return ""
 	}

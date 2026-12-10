@@ -8,12 +8,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	sdkauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"qfa/internal/auth"
 	"qfa/internal/syndbg"
 	"strings"
 	"syscall"
@@ -154,6 +156,18 @@ func main() {
 	srv := mcpserver.New(mgr, bld, bis, al)
 	act := activity.New(500)
 	srv.Activity = act
+	// Access control (QFA_AUTH=users): users, roles, API tokens.
+	authMode := strings.ToLower(strings.TrimSpace(os.Getenv("QFA_AUTH")))
+	if authMode != "" && authMode != "off" && authMode != "users" {
+		log.Error("QFA_AUTH: off (default) or users", "value", authMode)
+		os.Exit(1)
+	}
+	users, err := auth.Open(*root, authMode == "users", os.Getenv("QFA_TOKEN"), os.Getenv("QFA_ADMIN_PASSWORD"), log)
+	if err != nil {
+		log.Error("auth", "err", err)
+		os.Exit(1)
+	}
+	srv.Auth = users
 	col := &gc.Collector{Root: *root, Bld: bld, Bis: bis, Mgr: mgr, Log: log}
 	srv.GC, srv.GCAge = col, gcAge
 	if gcAge > 0 && gcEvery > 0 {
@@ -170,8 +184,20 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", requireToken(os.Getenv("QFA_TOKEN"),
-		mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv.MCP() }, nil)))
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv.MCP() }, nil)
+	if users.Enabled() {
+		// Every MCP client names itself: QFA_TOKEN (an admin) or a user's API token.
+		verify := func(_ context.Context, tok string, _ *http.Request) (*sdkauth.TokenInfo, error) {
+			id := users.Verify(tok)
+			if id == nil {
+				return nil, sdkauth.ErrInvalidToken
+			}
+			return &sdkauth.TokenInfo{UserID: id.User, Extra: map[string]any{"identity": id}}, nil
+		}
+		mux.Handle("/mcp", sdkauth.RequireBearerToken(verify, &sdkauth.RequireBearerTokenOptions{AllowMissingExpiration: true})(mcpHandler))
+	} else {
+		mux.Handle("/mcp", requireToken(os.Getenv("QFA_TOKEN"), mcpHandler))
+	}
 	novnc := "/usr/share/novnc"
 	if _, err := os.Stat(filepath.Join(novnc, "core", "rfb.js")); err != nil {
 		novnc = ""
@@ -183,7 +209,7 @@ func main() {
 		}
 	}
 	mux.Handle("/ui/", webui.Handler(webui.Config{Manager: mgr, Builder: bld, Activity: act, Docker: dc, GC: col, GCAge: gcAge, System: func() any { return srv.SystemStatus() }, Tools: srv.UI(),
-		Root: *root, NoVNC: novnc, Token: os.Getenv("QFA_TOKEN"), Hosts: uiHosts, Log: log}))
+		Root: *root, NoVNC: novnc, Token: os.Getenv("QFA_TOKEN"), Auth: users, Hosts: uiHosts, Log: log}))
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/ui/", http.StatusSeeOther) })
 	mux.HandleFunc("/healthz", healthz(dc, *root, *qemuImage, lim.MinFreeGiB))
 
@@ -194,7 +220,7 @@ func main() {
 		defer cancel()
 		_ = hs.Shutdown(sctx)
 	}()
-	log.Info("qfa-server listening", "addr", *addr, "root", *root, "mcp", "/mcp", "ui", "/ui/", "auth", os.Getenv("QFA_TOKEN") != "")
+	log.Info("qfa-server listening", "addr", *addr, "root", *root, "mcp", "/mcp", "ui", "/ui/", "token", os.Getenv("QFA_TOKEN") != "", "users", users.Enabled())
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("http", "err", err)
 		os.Exit(1)

@@ -11,6 +11,7 @@ import { newVMPage, vmNetPanel, deployBar } from './manage.js';
 import { storagePage, vmHardwarePanel, vmOptionsPanel } from './admin.js';
 import { tasksPage, vmBackupPanel, metricsPanel } from './ops.js';
 import { networkPage, vmPortsPanel, vmFirewallPanel, vmCloudInitPanel } from './net.js';
+import { usersPage } from './users.js';
 
 // A VM whose container is not running is "stopped", whatever QEMU last said.
 const vmStopped = (v) => Boolean(v.container_state) && !['running', 'restarting'].includes(v.container_state);
@@ -104,6 +105,7 @@ const state = {
   tabs: JSON.parse(sessionStorage.getItem('qfa.tabs') || '["home"]'),
   route: null,
   page: null, // { key, update(overview), onCall(call), cleanup() }
+  me: { access_control: false }, // /ui/api/me: who is signed in
 };
 localStorage.removeItem('qfa.folders'); // the tree's folders, before it was flat
 const calls = new Map(); // id -> call, oldest first
@@ -113,7 +115,7 @@ const keyFromHash = () => {
   const h = location.hash.slice(1);
   const vm = new URLSearchParams(h).get('vm');
   if (vm) return `vm:${vm}`;
-  return ['activity', 'builds', 'tools', 'home', 'new', 'storage', 'tasks', 'network'].includes(h) ? h : 'home';
+  return ['activity', 'builds', 'tools', 'home', 'new', 'storage', 'tasks', 'network', 'users'].includes(h) ? h : 'home';
 };
 const hashFor = (key) => (key.startsWith('vm:') ? `#vm=${encodeURIComponent(key.slice(3))}` : `#${key}`);
 const vmByID = (id) => state.overview?.vms.find((v) => v.id === id);
@@ -126,6 +128,7 @@ const titleFor = (key) => {
   if (key === 'storage') return 'Storage';
   if (key === 'tasks') return 'Tasks';
   if (key === 'network') return 'Network';
+  if (key === 'users') return state.me.role === 'admin' || !state.me.access_control ? 'Users' : 'Account';
   const v = vmByID(key.slice(3));
   return v ? `VM ${v.name || v.id}` : `VM ${key.slice(3)}`;
 };
@@ -161,6 +164,7 @@ function renderTree() {
     treeLink('activity', 'Agent activity', { img: 'history' }),
     treeLink('tools', 'Tools', { img: 'tools' }),
     treeLink('builds', 'Builds', { img: 'bricks', count: running ? `${builds.length}, ${running} running` : builds.length }),
+    state.me.access_control ? treeLink('users', titleFor('users'), { img: 'key' }) : null,
   ));
 }
 
@@ -231,6 +235,7 @@ function route() {
           : key === 'storage' ? storagePage(box, { go: (k) => { location.hash = hashFor(k); } })
           : key === 'tasks' ? tasksPage(box)
           : key === 'network' ? networkPage(box)
+          : key === 'users' ? usersPage(box, state.me)
           : vmPage(box, key.slice(3));
     $('#sidebar').classList.remove('is-open');
     $('#backdrop').classList.remove('is-open');
@@ -1059,7 +1064,21 @@ $('#theme-toggle').addEventListener('click', () => {
 });
 window.addEventListener('storage', (e) => { if (e.key === SCHEME_KEY) applyScheme(e.newValue); });
 
+// Who is signed in (access control on): shown in the top bar, with Sign out.
+async function loadMe() {
+  try { state.me = await api('/ui/api/me'); } catch { return; }
+  document.documentElement.dataset.role = state.me.role ?? '';
+  if (!state.me.access_control) return;
+  const out = el('form', { method: 'post', action: '/ui/logout' },
+    el('button', { class: 'hpsm-topbar__iconbtn', title: 'Sign out' }, icon('logout'), 'Sign out'));
+  $('#user-box').replaceChildren(el('span', { class: 'hpsm-topbar__user' },
+    icon('key'), el('a', { href: '#users', title: 'Your account', text: `${state.me.user} (${state.me.role})` }), out));
+  renderTree();
+  if (state.route) renderTabs();
+}
+
 openActivity();
+loadMe();
 refresh();
 setInterval(() => { if (!document.hidden) refresh(); }, 3000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });

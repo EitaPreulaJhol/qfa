@@ -11,13 +11,15 @@ import (
 
 // Entry is one audited call.
 type Entry struct {
-	Time       time.Time `json:"time"`
-	Tool       string    `json:"tool"`
-	Session    string    `json:"session,omitempty"`
-	Args       any       `json:"args"`
-	OK         bool      `json:"ok"`
-	Error      string    `json:"error,omitempty"`
-	DurationMS int64     `json:"duration_ms"`
+	Time    time.Time `json:"time"`
+	Tool    string    `json:"tool"`
+	Session string    `json:"session,omitempty"`
+	// User: who called (access control on: QFA_AUTH=users).
+	User       string `json:"user,omitempty"`
+	Args       any    `json:"args"`
+	OK         bool   `json:"ok"`
+	Error      string `json:"error,omitempty"`
+	DurationMS int64  `json:"duration_ms"`
 }
 
 // Log is an append-only JSONL audit log. Past MaxBytes the file is rotated

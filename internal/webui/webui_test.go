@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"qfa/internal/auth"
 	"regexp"
 	"strings"
 	"testing"
@@ -153,5 +154,40 @@ func TestToolEndpoints(t *testing.T) {
 	}
 	if w = do(Handler(Config{Log: slog.Default()}), "GET", "/ui/api/tools", host, nil, ""); w.Code != 404 {
 		t.Errorf("no tools configured: %d", w.Code)
+	}
+}
+
+func TestUsers(t *testing.T) {
+	st, err := auth.Open(t.TempDir(), true, "", "admin-password", slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.AddUser("vic", auth.Viewer, "viewer-password")
+	h := Handler(Config{Log: slog.Default(), Auth: st})
+	host := "127.0.0.1:7700"
+	ct := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+	if w := do(h, "GET", "/ui/", host, nil, ""); w.Code != http.StatusSeeOther {
+		t.Fatalf("signed out: %d", w.Code)
+	}
+	if w := do(h, "POST", "/ui/login", host, ct, url.Values{"user": {"vic"}, "password": {"nope"}}.Encode()); !strings.Contains(w.Header().Get("Location"), "error=") {
+		t.Fatalf("wrong password: %q", w.Header().Get("Location"))
+	}
+	w := do(h, "POST", "/ui/login", host, ct, url.Values{"user": {"vic"}, "password": {"viewer-password"}}.Encode())
+	c := w.Result().Cookies()
+	if len(c) != 1 || c[0].Name != sessionCookie {
+		t.Fatalf("login: %d %+v", w.Code, c)
+	}
+	ck := map[string]string{"Cookie": c[0].Name + "=" + c[0].Value}
+	if w := do(h, "GET", "/ui/api/me", host, ck, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"role":"viewer"`) {
+		t.Fatalf("me: %d %s", w.Code, w.Body)
+	}
+	if w := do(h, "POST", "/ui/api/vms/x/action", host, ck, `{}`); w.Code != 403 {
+		t.Fatalf("viewer acted: %d", w.Code)
+	}
+	if w := do(h, "POST", "/ui/logout", host, ck, ""); w.Code != http.StatusSeeOther {
+		t.Fatalf("logout: %d", w.Code)
+	}
+	if w := do(h, "GET", "/ui/api/me", host, ck, ""); w.Code != 401 {
+		t.Fatalf("after logout: %d", w.Code)
 	}
 }
