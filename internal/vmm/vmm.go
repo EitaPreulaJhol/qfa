@@ -76,6 +76,9 @@ type Image struct {
 	// Agent is the guest agent's channel: "" (virtio-serial) or
 	// "isa-serial" (COM1, so a VM needs no virtio device).
 	Agent string `json:"agent,omitempty"`
+	// CloudInit: a cloud image, whose first boot cloud-init configures
+	// (vm_cloudinit); images imported by URL are.
+	CloudInit bool `json:"cloud_init,omitempty"`
 }
 
 // Meta is the persisted description of a VM.
@@ -833,7 +836,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 			return nil, fmt.Errorf("link replay log: %w", err)
 		}
 	} else if o.clone != nil {
-		if err := m.checkDisk(diskUsage(o.clone.dir), "a clone's disks"); err != nil {
+		if err := m.checkDisk(cloneNeed(ctx, o.clone.dir), "a clone's disks"); err != nil {
 			cleanup()
 			return nil, err
 		}
@@ -913,6 +916,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		m.mu.Unlock()
 		vm.Events.Publish(events.Event{Class: events.ClassLifecycle, Type: "created", Source: "qfa", Detail: "installing from " + o.ISO})
 		go m.installWatch(vm)
+		m.followDeploy(vm)
 		return vm, nil
 	}
 	if err := m.attach(ctx, vm, 5*time.Minute); err != nil {
@@ -1036,6 +1040,7 @@ func (m *Manager) Recover(ctx context.Context) {
 		if vm.ISO != "" && vm.Deploy != nil && vm.Deploy.State == "installing" {
 			// An install may still be preparing its media.
 			go m.installWatch(vm)
+			m.followDeploy(vm)
 		} else if s.State == "running" {
 			if err := m.attach(ctx, vm, 15*time.Second); err != nil {
 				m.cfg.Log.Warn("recover: attach failed", "vm", id, "err", err)

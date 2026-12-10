@@ -164,6 +164,7 @@ func (m *Manager) CopyImage(ctx context.Context, name, to string) error {
 // ImageUpdate changes an image's description (nil: keeps it).
 type ImageUpdate struct {
 	Description *string `json:"description,omitempty"`
+	CloudInit   *bool   `json:"cloud_init,omitempty"`
 }
 
 // UpdateImage changes an image's metadata.
@@ -184,6 +185,13 @@ func (m *Manager) UpdateImage(ctx context.Context, name string, u ImageUpdate) (
 			return nil, errors.New("descriptions are up to 4096 bytes")
 		}
 		meta["description"] = *u.Description
+	}
+	if u.CloudInit != nil {
+		if *u.CloudInit {
+			meta["cloud_init"] = true
+		} else {
+			delete(meta, "cloud_init")
+		}
 	}
 	b, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
@@ -219,6 +227,7 @@ var storageKinds = []struct{ kind, dir, note string }{
 	{"Images", "images", "base images (vm_list_images)"},
 	{"ISOs", isoDir, "installation ISOs (iso_list)"},
 	{"VM disks", "vms", "VMs' overlays, extra disks, snapshots and firmware"},
+	{"Backups", backupsDir, "VM backups (backup_list), compressed"},
 	{"Builds", "build", "kernel, module and driver build trees (gc frees old ones)"},
 	{"Artifacts", "artifacts", "build outputs: kernels, modules, QEMU builds"},
 	{"Download cache", "cache", "installers fetched for ISO deploys"},

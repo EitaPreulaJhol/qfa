@@ -14,7 +14,7 @@ import (
 
 type backupCreateIn struct {
 	VMID string `json:"vm_id" jsonschema:"VM id"`
-	Mode string `json:"mode,omitempty" jsonschema:"a running VM: suspend (default: paused while its disk files are copied, then compressed while it runs) or stop (shut down, backed up, started again)"`
+	Mode string `json:"mode,omitempty" jsonschema:"a running VM: live (default: QEMU copies the disks as they were at the start while the VM keeps running), suspend (paused while its disk files are copied) or stop (shut down, backed up, started again). All are crash-consistent but stop"`
 	Note string `json:"note,omitempty" jsonschema:"a note kept with the backup"`
 	Wait int    `json:"wait,omitempty" jsonschema:"wait up to this many seconds for the backup to finish (default 0: return the task at once; task_info waits)"`
 }
@@ -32,7 +32,7 @@ type backupScheduleIn struct {
 	VMID   string `json:"vm_id" jsonschema:"VM id"`
 	Every  string `json:"every,omitempty" jsonschema:"back the VM up this often, e.g. 24h or 7d (at least 1h)"`
 	Keep   int    `json:"keep,omitempty" jsonschema:"keep this many scheduled backups (default 7; older ones are deleted; backups made by hand stay)"`
-	Mode   string `json:"mode,omitempty" jsonschema:"suspend (default) or stop"`
+	Mode   string `json:"mode,omitempty" jsonschema:"live (default), suspend or stop"`
 	Remove bool   `json:"remove,omitempty" jsonschema:"remove the VM's schedule"`
 }
 

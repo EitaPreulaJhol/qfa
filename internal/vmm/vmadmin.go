@@ -2,6 +2,7 @@ package vmm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -179,6 +180,68 @@ func (m *Manager) Clone(ctx context.Context, id string, c CloneOptions) (*VM, er
 // cloneDisks copies a VM's disk directory into dst: qcow2 files through
 // qemu-img convert (no snapshots; an overlay keeps its base image), the
 // firmware's files as they are, not the MAC files (the clone's are its own).
+// cloneNeed estimates what cloneDisks writes: a standalone disk (a backup's,
+// compressed) takes what qemu-img measure says once converted; an overlay
+// about its own size; a fork's disk its flattened chain.
+func cloneNeed(ctx context.Context, dir string) int64 {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	var need int64
+	for _, e := range ents {
+		name := e.Name()
+		fi, err := e.Info()
+		if err != nil || !fi.Mode().IsRegular() || strings.HasPrefix(name, ".") || strings.HasPrefix(name, forkPrefix) {
+			continue
+		}
+		size := fi.Size()
+		path := filepath.Join(dir, name)
+		if strings.HasSuffix(name, ".qcow2") {
+			b, _ := qcow2Backing(ctx, path)
+			if !strings.HasPrefix(b, "/base/") {
+				src := []string{"-f", "qcow2", path}
+				if strings.HasPrefix(b, "/storage/") {
+					if opts, err := chainOpts(ctx, path, dir); err == nil {
+						src = []string{"--image-opts", opts}
+					}
+				}
+				var m struct {
+					Required int64 `json:"required"`
+				}
+				out, err := exec.CommandContext(ctx, "qemu-img", append([]string{"measure", "--output=json", "-O", "qcow2"}, src...)...).Output()
+				if err == nil && json.Unmarshal(out, &m) == nil && m.Required > size {
+					size = m.Required
+				}
+			}
+		}
+		need += size
+	}
+	return need
+}
+
+// chainOpts opens a qcow2 disk whose backing chain names files as its
+// container sees them (/storage/x: x in dir), for qemu-img --image-opts.
+// The chain's end (a /base/ image) opens as recorded.
+func chainOpts(ctx context.Context, path, dir string) (string, error) {
+	esc := func(s string) string { return strings.ReplaceAll(s, ",", ",,") }
+	var parts []string
+	prefix := ""
+	for i := 0; ; i++ {
+		if i > 32 {
+			return "", errors.New("backing chain too long")
+		}
+		parts = append(parts, prefix+"driver=qcow2", prefix+"file.driver=file", prefix+"file.filename="+esc(path))
+		b, err := qcow2Backing(ctx, path)
+		if err != nil || !strings.HasPrefix(b, "/storage/") {
+			break
+		}
+		path = filepath.Join(dir, filepath.Base(b))
+		prefix += "backing."
+	}
+	return strings.Join(parts, ","), nil
+}
+
 func cloneDisks(ctx context.Context, src, dst string) error {
 	ents, err := os.ReadDir(src)
 	if err != nil {
@@ -189,6 +252,10 @@ func cloneDisks(ctx context.Context, src, dst string) error {
 		if !e.Type().IsRegular() || strings.HasSuffix(name, ".mac") || strings.HasSuffix(name, ".json") || strings.HasPrefix(name, ".") {
 			continue
 		}
+		// A fork's layers are flattened into the disk above them.
+		if strings.HasPrefix(name, forkPrefix) && strings.HasSuffix(name, ".qcow2") {
+			continue
+		}
 		from, to := filepath.Join(src, name), filepath.Join(dst, name)
 		if !strings.HasSuffix(name, ".qcow2") {
 			if err := copyFile(to, from); err != nil {
@@ -196,13 +263,23 @@ func cloneDisks(ctx context.Context, src, dst string) error {
 			}
 			continue
 		}
-		args := []string{"convert", "-f", "qcow2", "-O", "qcow2"}
+		args := []string{"convert", "-O", "qcow2"}
 		// An overlay of a base image stays one; a fork's layers (paths in
-		// its container) are flattened.
-		if b, err := qcow2Backing(ctx, from); err == nil && strings.HasPrefix(b, "/base/") {
-			args = append(args, "-B", b, "-F", "qcow2")
+		// its container, /storage/…) are flattened, read from beside it.
+		b, _ := qcow2Backing(ctx, from)
+		switch {
+		case strings.HasPrefix(b, "/base/"):
+			args = append(args, "-f", "qcow2", "-B", b, "-F", "qcow2", from)
+		case strings.HasPrefix(b, "/storage/"):
+			opts, err := chainOpts(ctx, from, src)
+			if err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			args = append(args, "--image-opts", opts)
+		default:
+			args = append(args, "-f", "qcow2", from)
 		}
-		args = append(args, from, to)
+		args = append(args, to)
 		if out, err := exec.CommandContext(ctx, "qemu-img", args...).CombinedOutput(); err != nil {
 			return fmt.Errorf("qemu-img convert %s: %v: %s", name, err, out)
 		}

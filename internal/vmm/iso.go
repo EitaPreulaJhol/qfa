@@ -964,3 +964,66 @@ func isoParent(vm *VM) *Image {
 	}
 	return &Image{OS: "windows", BootMode: mode, Description: "installed from " + vm.ISO}
 }
+
+// followDeploy shows an ISO deploy in the task list: it follows the
+// install until the image (and its VM) is made or the deploy fails.
+// Cancelling the task destroys the install VM.
+func (m *Manager) followDeploy(vm *VM) {
+	d := vm.deploy()
+	if d == nil || d.State == "done" || d.State == "failed" {
+		return
+	}
+	title := fmt.Sprintf("Install of %s as image %s", vm.ISO, d.Image)
+	m.StartTask("iso_deploy", vm.ID, title, func(ctx context.Context, t *TaskRun) (any, error) {
+		how := "through the VM's display; power the guest off when done (or deploy_finish)"
+		if vm.OS == "windows" {
+			how = "unattended (20 to 60 minutes)"
+		}
+		if !d.Auto {
+			how = "through the VM's display; deploy_finish saves it"
+		}
+		t.Logf("installing %s in VM %s, %s", vm.ISO, vm.ID, how)
+		last := d.State
+		progress := map[string]float64{"installing": 0.05, "saving": 0.7, "creating": 0.9}
+		t.SetProgress(progress[last])
+		for {
+			select {
+			case <-ctx.Done():
+				if d := vm.deploy(); d != nil && d.State == "installing" {
+					t.Logf("cancelled: destroying the install VM")
+					if err := m.Destroy(context.WithoutCancel(ctx), vm.ID); err != nil {
+						t.Logf("destroy: %v", err)
+					}
+				}
+				return nil, ctx.Err()
+			case <-time.After(5 * time.Second):
+			}
+			d := vm.deploy()
+			if d == nil {
+				return nil, errors.New("the VM has no deploy any more")
+			}
+			if d.State != last {
+				last = d.State
+				switch d.State {
+				case "saving":
+					t.Logf("the install is done: saving the disk as image %s", d.Image)
+				case "creating":
+					t.Logf("image %s saved: creating its VM", d.Image)
+				}
+				t.SetProgress(progress[d.State])
+			}
+			switch d.State {
+			case "done":
+				if d.VM != "" {
+					t.Logf("VM %s created; the install VM is removed", d.VM)
+				}
+				return map[string]string{"image": d.Image, "vm_id": d.VM}, nil
+			case "failed":
+				return nil, errors.New(d.Error)
+			}
+			if _, err := m.Get(vm.ID); err != nil {
+				return nil, errors.New("the install VM was destroyed before the install was saved")
+			}
+		}
+	})
+}

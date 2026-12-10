@@ -356,7 +356,7 @@ func (m *Manager) importImage(ctx context.Context, t *TaskRun, o ImportOptions) 
 	if desc == "" {
 		desc = "Imported from " + o.URL
 	}
-	meta := Image{Name: o.Name, OS: o.OS, Description: desc, File: o.Name + ".qcow2"}
+	meta := Image{Name: o.Name, OS: o.OS, Description: desc, File: o.Name + ".qcow2", CloudInit: o.OS == "linux"}
 	b, _ := json.MarshalIndent(meta, "", "  ")
 	m.imgMu.Lock()
 	defer m.imgMu.Unlock()

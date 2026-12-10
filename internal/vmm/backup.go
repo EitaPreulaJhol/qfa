@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,7 +32,7 @@ type BackupInfo struct {
 	VM        string    `json:"vm"`
 	VMName    string    `json:"vm_name,omitempty"`
 	Created   time.Time `json:"created"`
-	Mode      string    `json:"mode"` // suspend, stop, stopped
+	Mode      string    `json:"mode"` // live, suspend, stop, stopped
 	Note      string    `json:"note,omitempty"`
 	Scheduled bool      `json:"scheduled,omitempty"`
 	Bytes     int64     `json:"bytes"`
@@ -55,8 +56,10 @@ type BackupSchedule struct {
 
 // BackupOptions describe a backup.
 type BackupOptions struct {
-	// Mode for a running VM: "suspend" (paused while its files are
-	// copied; default) or "stop" (shut down, backed up, started again).
+	// Mode for a running VM: "live" (default: QEMU copies the disks as
+	// they were when the backup started while the VM keeps running),
+	// "suspend" (paused while its files are copied) or "stop" (shut down,
+	// backed up, started again).
 	Mode      string
 	Note      string
 	scheduled bool
@@ -83,9 +86,9 @@ func (m *Manager) Backup(ctx context.Context, id string, o BackupOptions) (*Task
 	case vm.ISO != "":
 		return nil, errors.New("an ISO install VM cannot be backed up: deploy it first")
 	case o.Mode == "":
-		o.Mode = "suspend"
-	case o.Mode != "suspend" && o.Mode != "stop":
-		return nil, errors.New("mode must be suspend or stop")
+		o.Mode = "live"
+	case !validBackupMode(o.Mode):
+		return nil, errors.New("mode must be live, suspend or stop")
 	}
 	if len(o.Note) > 1024 {
 		return nil, errors.New("notes are up to 1 KiB")
@@ -147,6 +150,8 @@ func (m *Manager) backup(ctx context.Context, t *TaskRun, vm *VM, o BackupOption
 	switch {
 	case !up:
 		info.Mode = "stopped"
+	case o.Mode == "live":
+		info.Mode = "live"
 	case o.Mode == "stop":
 		info.Mode = "stop"
 		t.Logf("shutting the VM down")
@@ -170,6 +175,9 @@ func (m *Manager) backup(ctx context.Context, t *TaskRun, vm *VM, o BackupOption
 			return ErrBusy
 		}
 		defer vm.lifecycle.Unlock()
+		if info.Mode == "live" {
+			return liveCopy(ctx, t, vm, src, staging)
+		}
 		if info.Mode == "suspend" {
 			q, err := vm.QMP()
 			if err != nil {
@@ -461,10 +469,10 @@ func (m *Manager) SetBackupSchedule(id string, s *BackupSchedule) (*VM, error) {
 			return nil, errors.New("keep: 1 to 100")
 		}
 		if s.Mode == "" {
-			s.Mode = "suspend"
+			s.Mode = "live"
 		}
-		if s.Mode != "suspend" && s.Mode != "stop" {
-			return nil, errors.New("mode must be suspend or stop")
+		if !validBackupMode(s.Mode) {
+			return nil, errors.New("mode must be live, suspend or stop")
 		}
 		if vm.ISO != "" || vm.RR != "" {
 			return nil, errors.New("this VM cannot be backed up")
@@ -524,4 +532,146 @@ func (m *Manager) BackupScheduler(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func validBackupMode(m string) bool { return m == "live" || m == "suspend" || m == "stop" }
+
+// liveCopy copies a running VM's disks without pausing it: QEMU's
+// blockdev-backup (sync=full, all disks in one transaction: one point in
+// time) writes each disk as it was when the backup started into a file
+// beside it, while the guest keeps writing. Crash-consistent, as the
+// suspend mode. The other files (firmware variables) are copied as they
+// are. The copies end up in staging under the disks' names.
+func liveCopy(ctx context.Context, t *TaskRun, vm *VM, src, staging string) error {
+	q, err := vm.QMP()
+	if err != nil {
+		return err
+	}
+	_, blk, err := vm.snapshotNodes(ctx)
+	if err != nil {
+		return err
+	}
+	type target struct{ node, name, tmp, tnode string }
+	var tg []target
+	cleanup := func() {
+		for _, x := range tg {
+			_ = q.Execute(context.WithoutCancel(ctx), "blockdev-del", map[string]any{"node-name": x.tnode}, nil)
+			_ = os.Remove(x.tmp)
+		}
+	}
+	defer cleanup()
+	stamp := time.Now().UnixNano()
+	for i, b := range blk {
+		if b.Inserted == nil || b.Inserted.RO || !strings.HasSuffix(b.Inserted.File, ".qcow2") || !strings.HasPrefix(b.Inserted.File, "/storage/") {
+			continue
+		}
+		name := filepath.Base(b.Inserted.File)
+		host := filepath.Join(src, name)
+		var info struct {
+			Size int64 `json:"virtual-size"`
+		}
+		out, err := exec.CommandContext(ctx, "qemu-img", "info", "-U", "--output=json", host).Output()
+		if err != nil || json.Unmarshal(out, &info) != nil {
+			return fmt.Errorf("qemu-img info %s: %v", name, err)
+		}
+		tmpName := fmt.Sprintf(".qfabackup-%d-%s", stamp, name)
+		x := target{node: b.Inserted.NodeName, name: name, tmp: filepath.Join(src, tmpName), tnode: fmt.Sprintf("qfabk%d", i)}
+		if out, err := exec.CommandContext(ctx, "qemu-img", "create", "-q", "-f", "qcow2", x.tmp, strconv.FormatInt(info.Size, 10)).CombinedOutput(); err != nil {
+			return fmt.Errorf("qemu-img create: %v: %s", err, out)
+		}
+		_ = os.Chmod(x.tmp, 0o666)
+		tg = append(tg, x)
+		if err := q.Execute(ctx, "blockdev-add", map[string]any{
+			"driver": "qcow2", "node-name": x.tnode,
+			"file": map[string]any{"driver": "file", "filename": "/storage/" + tmpName},
+		}, nil); err != nil {
+			tg = tg[:len(tg)-1]
+			_ = os.Remove(x.tmp)
+			return fmt.Errorf("open the backup target: %w", err)
+		}
+	}
+	if len(tg) == 0 {
+		return errors.New("no disk to back up")
+	}
+	var actions []map[string]any
+	jobs := map[string]string{}
+	for _, x := range tg {
+		id := "qfa-backup-" + x.tnode
+		jobs[id] = x.name
+		actions = append(actions, map[string]any{"type": "blockdev-backup", "data": map[string]any{
+			"job-id": id, "device": x.node, "target": x.tnode, "sync": "full", "auto-dismiss": false,
+		}})
+	}
+	t.Logf("copying %d disk(s) while the VM runs", len(tg))
+	start := time.Now()
+	if err := q.Execute(ctx, "transaction", map[string]any{"actions": actions}, nil); err != nil {
+		return fmt.Errorf("start the copy: %w", err)
+	}
+	cancelJobs := func() {
+		for id := range jobs {
+			_ = q.Execute(context.WithoutCancel(ctx), "block-job-cancel", map[string]any{"device": id, "force": true}, nil)
+		}
+	}
+	tick := time.NewTicker(500 * time.Millisecond)
+	defer tick.Stop()
+	for len(jobs) > 0 {
+		select {
+		case <-ctx.Done():
+			cancelJobs()
+			return ctx.Err()
+		case <-tick.C:
+		}
+		var list []struct {
+			ID      string `json:"id"`
+			Status  string `json:"status"`
+			Error   string `json:"error"`
+			Current int64  `json:"current-progress"`
+			Total   int64  `json:"total-progress"`
+		}
+		if err := q.Execute(ctx, "query-jobs", nil, &list); err != nil {
+			cancelJobs()
+			return err
+		}
+		var cur, tot int64
+		for _, j := range list {
+			if _, ok := jobs[j.ID]; !ok {
+				continue
+			}
+			cur, tot = cur+j.Current, tot+j.Total
+			if j.Status == "concluded" {
+				_ = q.Execute(ctx, "job-dismiss", map[string]any{"id": j.ID}, nil)
+				if j.Error != "" {
+					cancelJobs()
+					return fmt.Errorf("copy %s: %s", jobs[j.ID], j.Error)
+				}
+				delete(jobs, j.ID)
+			}
+		}
+		if tot > 0 {
+			t.SetProgress(0.1 * float64(cur) / float64(tot))
+		}
+	}
+	t.Logf("disks copied in %.1f s, the VM running", time.Since(start).Seconds())
+	for _, x := range tg {
+		_ = q.Execute(context.WithoutCancel(ctx), "blockdev-del", map[string]any{"node-name": x.tnode}, nil)
+		if err := os.Rename(x.tmp, filepath.Join(staging, x.name)); err != nil {
+			return err
+		}
+	}
+	tg = nil
+	// The rest (UEFI variables, markers) as files.
+	ents, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, e := range ents {
+		n := e.Name()
+		if !e.Type().IsRegular() || strings.HasPrefix(n, ".") || strings.HasSuffix(n, ".qcow2") {
+			continue
+		}
+		if err := copyFile(filepath.Join(staging, n), filepath.Join(src, n)); err != nil {
+			return err
+		}
+	}
+	return nil
 }

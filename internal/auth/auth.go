@@ -8,7 +8,8 @@
 //
 // Users and tokens are kept in QFA_ROOT/auth/users.json (passwords as
 // PBKDF2-SHA256, tokens as SHA-256: the secrets themselves are not
-// stored). Sessions live in memory: a restart signs everyone out.
+// stored). Sessions are kept in sessions.json beside it, by their hash, so
+// a restart signs no one out.
 package auth
 
 import (
@@ -137,6 +138,13 @@ type session struct {
 	seen    time.Time
 }
 
+// savedSession is a session on disk (keyed by its secret's hash).
+type savedSession struct {
+	User    string    `json:"user"`
+	Created time.Time `json:"created"`
+	Seen    time.Time `json:"seen"`
+}
+
 type failures struct {
 	n     int
 	until time.Time
@@ -154,6 +162,7 @@ type Store struct {
 	sessions map[string]*session
 	failed   map[string]*failures
 	saveUsed time.Time
+	saveSeen time.Time
 }
 
 const (
@@ -204,6 +213,7 @@ func Open(root string, enabled bool, master, adminPassword string, log *slog.Log
 	case !os.IsNotExist(err):
 		return nil, err
 	}
+	s.loadSessions()
 	if len(s.users) == 0 {
 		pw, generated := adminPassword, false
 		if pw == "" {
@@ -299,6 +309,45 @@ func checkPasswordRules(pw string) error {
 
 // ---------------------------------------------------------------- web UI sessions
 
+func (s *Store) sessionsPath() string { return filepath.Join(filepath.Dir(s.path), "sessions.json") }
+
+// loadSessions reads the sessions that have not expired.
+func (s *Store) loadSessions() {
+	b, err := os.ReadFile(s.sessionsPath())
+	if err != nil {
+		return
+	}
+	var saved map[string]savedSession
+	if json.Unmarshal(b, &saved) != nil {
+		return
+	}
+	now := time.Now()
+	for k, v := range saved {
+		u := s.users[v.User]
+		if u == nil || u.Disabled || now.Sub(v.Seen) > sessionIdle || now.Sub(v.Created) > sessionMax {
+			continue
+		}
+		s.sessions[k] = &session{id: Identity{User: u.Name, Role: u.Role, Via: "session"}, created: v.Created, seen: v.Seen}
+	}
+}
+
+// saveSessions writes the sessions (the caller holds mu).
+func (s *Store) saveSessions() {
+	saved := make(map[string]savedSession, len(s.sessions))
+	for k, se := range s.sessions {
+		saved[k] = savedSession{User: se.id.User, Created: se.created, Seen: se.seen}
+	}
+	b, err := json.Marshal(saved)
+	if err != nil {
+		return
+	}
+	tmp := s.sessionsPath() + ".tmp"
+	if os.WriteFile(tmp, b, 0o600) == nil {
+		_ = os.Rename(tmp, s.sessionsPath())
+	}
+	s.saveSeen = time.Now()
+}
+
 // Login checks a user's password and starts a session; it returns the
 // session's secret (the cookie's value). Repeated failures for a user or
 // an address lock them out for a while.
@@ -343,6 +392,7 @@ func (s *Store) Login(name, password, addr string) (string, *Identity, error) {
 	sid := randomString(32)
 	id := Identity{User: u.Name, Role: u.Role, Via: "session"}
 	s.sessions[hashToken(sid)] = &session{id: id, created: now, seen: now}
+	s.saveSessions()
 	return sid, &id, nil
 }
 
@@ -361,15 +411,20 @@ func (s *Store) Session(sid string) *Identity {
 	}
 	if now.Sub(se.seen) > sessionIdle || now.Sub(se.created) > sessionMax {
 		delete(s.sessions, k)
+		s.saveSessions()
 		return nil
 	}
 	// The user's current role: a change applies at once.
 	u := s.users[se.id.User]
 	if u == nil || u.Disabled {
 		delete(s.sessions, k)
+		s.saveSessions()
 		return nil
 	}
 	se.seen = now
+	if now.Sub(s.saveSeen) > 5*time.Minute {
+		s.saveSessions()
+	}
 	id := se.id
 	id.Role = u.Role
 	return &id
@@ -379,6 +434,7 @@ func (s *Store) Session(sid string) *Identity {
 func (s *Store) Logout(sid string) {
 	s.mu.Lock()
 	delete(s.sessions, hashToken(sid))
+	s.saveSessions()
 	s.mu.Unlock()
 }
 
@@ -389,6 +445,7 @@ func (s *Store) endSessions(name string) {
 			delete(s.sessions, k)
 		}
 	}
+	s.saveSessions()
 }
 
 // ---------------------------------------------------------------- tokens

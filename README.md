@@ -318,13 +318,20 @@ back to the system's returns to following it. The pages:
   ISO…**, and bulk actions on the selected VMs: start, stop, force stop,
   destroy, and *Set network*, which stops, changes and starts the running
   ones), *Host and limits*, *Leftovers* and *Latest builds*.
-- **New VM:** *From an image*: every `vm_create` field, filled in from the
-  chosen image (OS, stealth, size) and from what qfa's limits leave (RAM,
-  vCPUs), with the CPU profiles that run on this host, the setup profiles,
-  and the kernel and QEMU builds there are. *Deploy from an ISO*: the ISO
-  store (upload, download from a URL, delete), and for the chosen ISO a
-  deploy form filled in from what was detected in it (see "Installing from
-  an ISO").
+- **New VM:** a wizard, as Proxmox's *Create: Virtual Machine*. Its steps
+  are *General*, *OS*, *System*, *Hardware*, *Network*, *Cloud-Init* and
+  *Confirm*; a step appears only when it applies.
+  - A VM is made from an image, or from an installation ISO: the OS step
+    holds the ISO store (upload, download from a URL, delete), and qfa
+    installs the ISO, saves the disk as an image and makes the VM from it.
+  - Fields are filled in from the image or the ISO and from what qfa's
+    limits leave.
+  - Only the common settings show. *Advanced* adds the rest: setup
+    profiles, CPU profile, Secure Boot, VBS, kernel and QEMU builds,
+    cloud-init packages and commands, the Windows install's debugging
+    options. The choice is remembered.
+  - *Confirm* lists everything before anything is created; in advanced
+    mode it also shows the `vm_create` call.
 - **VM:** actions and a summary line, then tabs *Display and console*,
   *Events*, *Agent activity* (the VM's own tool calls), *Debug*,
   *Graphs* (CPU, memory, network, disk; last hour, day or week),
@@ -414,7 +421,7 @@ What Proxmox's web UI does by hand, as tools (and in the web UI: a VM's
 | `vm_cdrom` | A CD/DVD drive (SATA): `drive=true` adds it (stopped VM), `iso` inserts an ISO of the store (at once on a running VM), `iso=""` ejects, `boot=true` boots from it before the disk (a rescue ISO). |
 | `vm_options` | Name, notes, tags; `autostart` (qfa starts the VM when qfa starts, e.g. after a host reboot); `protected` (`vm_destroy` and expiry refuse to destroy it). |
 | `vm_clone` | Full clone of a stopped VM: a copy of its disks (an overlay stays an overlay of the same base image) and of its settings, hardware, notes and tags, with an identity of its own (MACs, stealth serials) and no snapshots. The clone boots. |
-| `image_manage` | Images: `list` (size on disk, last change, the VMs made from each), `delete`, `rename`, `copy`, `update` (description). An image VMs are made from cannot be deleted or renamed. |
+| `image_manage` | Images: `list` (size on disk, last change, the VMs made from each), `delete`, `rename`, `copy`, `update` (description; `cloud_init`: a cloud image, so the New VM wizard offers cloud-init; imported images are). An image VMs are made from cannot be deleted or renamed. |
 | `storage_status` | QFA_ROOT's disk: free space, qfa's reserve, and what images, ISOs, VM disks, builds, artifacts, caches and workspaces take; each VM's disks. |
 
 Hardware changes make the VM's container again from its settings (as
@@ -481,11 +488,11 @@ manages users and tokens, and the top bar shows who is signed in, with
 
 | Tool | What it does |
 |---|---|
-| `backup_create` | Backs a VM up into `QFA_ROOT/backups/<vm>/<time>/`: its disks flattened (independent of the base image) and compressed, its firmware variables and settings. A running VM is paused only while its disk files are copied (`mode=suspend`, crash-consistent, like a power cut; 20 s for a Windows VM here) or shut down and started again (`mode=stop`); the compression runs afterwards. |
+| `backup_create` | Backs a VM up into `QFA_ROOT/backups/<vm>/<time>/`: its disks flattened (independent of the base image) and compressed, its firmware variables and settings. A running VM keeps running by default (`mode=live`): QEMU copies its disks as they were when the backup started (`blockdev-backup`, all disks at one point in time) while the guest keeps writing. Alternatives: paused while its disk files are copied (`mode=suspend`), or shut down and started again (`mode=stop`, the only clean one; the others are crash-consistent, like a power cut). The compression runs afterwards. |
 | `backup_restore` | Makes a new VM from a backup (the backed-up VM, if it still exists, is left alone), with a new identity, or the old one (`same_identity`) once that VM is gone. Works when the base image is gone. |
 | `backup_list`, `backup_delete` | The backups, also of destroyed VMs. |
 | `backup_schedule` | Backs a VM up every `every` (e.g. `24h`), keeping its `keep` newest scheduled backups. |
-| `task_list`, `task_info`, `task_cancel` | Long operations (backups, restores, image copies, clones) as tasks: state, progress, log; `task_info wait=N` waits for one. One backup or restore runs at a time, the others queue. Kept in `QFA_ROOT/tasks.jsonl`. |
+| `task_list`, `task_info`, `task_cancel` | Long operations (backups, restores, image copies and imports, clones, ISO installs) as tasks: state, progress, log; `task_info wait=N` waits for one. `vm_clone` and `image_manage action=copy` wait for the copy unless `background=true`, which returns the task. Cancelling an ISO install's task destroys the install VM. One backup or restore runs at a time, the others queue. Kept in `QFA_ROOT/tasks.jsonl`. |
 | `vm_metrics` | Usage history of a VM or the host: CPU, memory, network and disk throughput (host: CPU, memory, load), over the last hour (10 s points), day (5 min) or week (30 min). Kept in `QFA_ROOT/metrics.json`. |
 
 In the web UI: a VM's *Graphs* and *Backup* tabs, *Storage → Backups*, and

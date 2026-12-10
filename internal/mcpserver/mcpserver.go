@@ -405,6 +405,7 @@ type createIn struct {
 	Password     string              `json:"password,omitempty" jsonschema:"ISO VMs (Windows): the local admin's password (default admin)"`
 	CloudInit    *vmm.CloudInit      `json:"cloud_init,omitempty" jsonschema:"Linux cloud images: first-boot configuration (vm_cloudinit): user, password, ssh_keys, hostname, packages, runcmd"`
 	Ports        []vmm.PortMap       `json:"ports,omitempty" jsonschema:"host ports forwarded to the guest (vm_ports)"`
+	Firewall     *vmm.Firewall       `json:"firewall,omitempty" jsonschema:"the VM's firewall (vm_firewall): enabled, in, out, rules"`
 	Deploy       *vmm.Deploy         `json:"deploy,omitempty" jsonschema:"ISO VMs: once installed, save the disk as image (deploy.image, a new image name) and optionally create deploy.target (name, ram, cpus, network, ttl, pinned) from it, destroying the ISO VM. auto: when the guest powers off (Windows installs power off when done); else deploy_finish"`
 }
 
@@ -806,7 +807,7 @@ func (s *Server) register() {
 			if err != nil {
 				return nil, createOut{}, err
 			}
-			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{TTL: ttl, Pinned: in.Pinned, Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, VBS: in.VBS, Stealth: in.Stealth, CPU: in.CPU, SecureBoot: in.SecureBoot, Record: in.Record, QemuBuild: in.QemuBuild, HotplugPorts: in.HotplugPorts, ISO: in.ISO, Install: installOf(in), Deploy: in.Deploy, CloudInit: in.CloudInit, Ports: in.Ports})
+			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{TTL: ttl, Pinned: in.Pinned, Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, VBS: in.VBS, Stealth: in.Stealth, CPU: in.CPU, SecureBoot: in.SecureBoot, Record: in.Record, QemuBuild: in.QemuBuild, HotplugPorts: in.HotplugPorts, ISO: in.ISO, Install: installOf(in), Deploy: in.Deploy, CloudInit: in.CloudInit, Ports: in.Ports, Firewall: in.Firewall})
 			if err != nil {
 				return nil, createOut{}, err
 			}

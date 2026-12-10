@@ -70,8 +70,11 @@ func TestUsersAndSessions(t *testing.T) {
 	if s.Session(bsid) != nil || s.Verify(sec) != nil {
 		t.Fatal("disabled user still in")
 	}
-	// Reload from disk.
+	// Reload from disk: the users, and the admin's session.
 	s2, err := Open(root, true, "", "", nil)
+	if err == nil && s2.Session(sid) == nil {
+		t.Fatal("session lost on restart")
+	}
 	if err != nil || len(s2.Users()) != 2 {
 		t.Fatalf("reload: %v %d", err, len(s2.Users()))
 	}

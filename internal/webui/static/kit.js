@@ -107,6 +107,7 @@ function message(kind, text) {
   close.addEventListener('click', () => m.remove());
   bar.prepend(m);
   while (bar.children.length > 4) bar.lastElementChild.remove();
+  return m;
 }
 
 // ------------------------------------------------------------------ confirmation

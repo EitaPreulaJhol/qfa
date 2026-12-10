@@ -181,11 +181,11 @@ export function backupsTab(go) {
 // vmBackupPanel: a VM's Backup tab: back up now, the schedule, its backups
 // and tasks.
 export function vmBackupPanel(id, vmByID, refresh) {
-  const mode = select([['suspend', 'Suspend: paused while its disk files are copied'], ['stop', 'Stop: shut down, backed up, started again']]);
+  const mode = select([['live', 'Live: the VM keeps running'], ['suspend', 'Suspend: paused while its disk files are copied'], ['stop', 'Stop: shut down, backed up, started again']]);
   const note = text({ placeholder: 'optional', maxLength: 1024 });
   const go = el('button', { type: 'submit', class: 'dl-btn dl-btn--primary' }, icon('disk'), 'Back up now');
   const now = el('form', { class: 'dl-form dl-form--compact' },
-    row('Mode', mode, 'For a running VM. Suspend is crash-consistent (like a power cut); the compression runs after the VM resumes.'),
+    row('Mode', mode, 'For a running VM. Live and suspend are crash-consistent (like a power cut); live copies the disks as they were at the start while the guest keeps working. Stop is clean but the guest shuts down.'),
     row('Note', note), el('div', { class: 'dl-form__actions' }, go));
   now.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -203,7 +203,7 @@ export function vmBackupPanel(id, vmByID, refresh) {
   const EVERY = [['', 'No schedule'], ['6h', 'Every 6 hours'], ['12h', 'Every 12 hours'], ['24h', 'Daily'], ['7d', 'Weekly']];
   const every = select(EVERY);
   const keep = num({ min: 1, max: 100, value: 7 });
-  const smode = select([['suspend', 'Suspend'], ['stop', 'Stop']]);
+  const smode = select([['live', 'Live'], ['suspend', 'Suspend'], ['stop', 'Stop']]);
   const last = el('span', { class: 'dl-form__hint' });
   const save = el('button', { type: 'submit', class: 'dl-btn' }, icon('history'), 'Save schedule');
   const sched = el('form', { class: 'dl-form dl-form--compact' }, row('Schedule', every), row('Keep', keep, 'Scheduled backups kept; older ones are deleted. Backups made by hand stay.'),
@@ -238,7 +238,7 @@ export function vmBackupPanel(id, vmByID, refresh) {
     // A schedule set by an agent may not be one of the menu's.
     if (s && !EVERY.some(([k]) => k === s.every)) every.append(el('option', { value: s.every, text: `Every ${s.every}` }));
     every.value = s?.every ?? '';
-    if (s) { keep.value = s.keep; smode.value = s.mode || 'suspend'; }
+    if (s) { keep.value = s.keep; smode.value = s.mode || 'live'; }
     last.textContent = s?.last ? `Last scheduled backup: ${fmtDateTime(s.last)}` : '';
     loadAll();
   };
@@ -359,8 +359,13 @@ function lineChart({ title, series, fmt, bytes, floorMax = 0 }) {
 
 // metricsPanel: the graphs of a VM (or "host") with a range selector,
 // reloaded every 10 s while shown.
-export function metricsPanel(id) {
+// network(): the VM's network mode; with none, the Network graph would only
+// show the VM container's own few packets, so it says so instead.
+export function metricsPanel(id, network = () => '') {
   const isHost = id === 'host';
+  let netChart = null;
+  const noNet = el('div', { class: 'dl-chart dl-chart--empty', hidden: true },
+    el('strong', { text: 'Network' }), el('p', { class: 'dl-note', text: 'No network (mode none): the guest has no network card. The VM\'s Network tab changes the mode.' }));
   const range = select([['hour', 'Last hour'], ['day', 'Last day'], ['week', 'Last week']], { 'aria-label': 'Range' });
   const note = el('span', { class: 'dl-note', text: isHost ? 'CPU: % of all the host\'s CPUs.' : 'CPU: % of one CPU (200% = two busy). Network and disk: what the guest sends, receives, reads and writes. Sampled every 10 s while qfa runs.' });
   const charts = isHost ? [
@@ -370,17 +375,19 @@ export function metricsPanel(id) {
   ] : [
     lineChart({ title: 'CPU', series: [{ key: 'cpu', label: 'CPU' }], fmt: fmtPct, floorMax: 100 }),
     lineChart({ title: 'Memory in use', series: [{ key: 'mem', label: 'Memory' }], fmt: fmtBytes, bytes: true }),
-    lineChart({ title: 'Network', series: [{ key: 'net_rx', label: 'In' }, { key: 'net_tx', label: 'Out' }], fmt: fmtRate, bytes: true }),
+    netChart = lineChart({ title: 'Network', series: [{ key: 'net_rx', label: 'In' }, { key: 'net_tx', label: 'Out' }], fmt: fmtRate, bytes: true }),
     lineChart({ title: 'Disk', series: [{ key: 'disk_rd', label: 'Read' }, { key: 'disk_wr', label: 'Write' }], fmt: fmtRate, bytes: true }),
   ];
   const root = el('div', { class: 'dl-stack' },
     el('div', { class: 'dl-toolbar' }, range, note),
-    el('div', { class: 'dl-charts' }, ...charts.map((c) => c.root)));
+    el('div', { class: 'dl-charts' }, ...charts.map((c) => c.root), noNet));
   let shown = false, last = 0, busy = false;
   const load = async () => {
     if (busy) return;
     busy = true;
     try {
+      const none = network() === 'none';
+      if (netChart) { netChart.root.hidden = none; noNet.hidden = !none; }
       const r = await callTool('vm_metrics', { vm_id: id, range: range.value });
       for (const c of charts) c.update(r.points ?? [], r.step_seconds, RANGES[range.value]);
       last = Date.now();

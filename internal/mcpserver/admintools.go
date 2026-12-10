@@ -19,6 +19,8 @@ type imageManageIn struct {
 	Name        string  `json:"name,omitempty" jsonschema:"the image (all but list)"`
 	To          string  `json:"to,omitempty" jsonschema:"rename, copy: the new name"`
 	Description *string `json:"description,omitempty" jsonschema:"update: the image's description"`
+	CloudInit   *bool   `json:"cloud_init,omitempty" jsonschema:"update: whether it is a cloud image (cloud-init configures its first boot; the New VM wizard offers it)"`
+	Background  bool    `json:"background,omitempty" jsonschema:"copy: return at once with the task (task_info follows it) instead of waiting"`
 }
 
 type imageManageOut struct {
@@ -59,6 +61,13 @@ type cloneIn struct {
 	Name   string `json:"name,omitempty" jsonschema:"the clone's name (default: <name>-clone)"`
 	TTL    string `json:"ttl,omitempty" jsonschema:"the clone's lifetime, e.g. 4h (default: the server's; none: no expiry)"`
 	Pinned bool   `json:"pinned,omitempty" jsonschema:"the clone never expires"`
+	// Background: return the task at once (task_info wait=N follows it).
+	Background bool `json:"background,omitempty" jsonschema:"return at once with the task (task_info follows it) instead of waiting for the copy"`
+}
+
+type cloneOut struct {
+	vmm.Meta
+	Task *vmm.Task `json:"task,omitempty"`
 }
 
 func (s *Server) registerAdminTools() {
@@ -78,9 +87,15 @@ func (s *Server) registerAdminTools() {
 			case "rename":
 				err = s.mgr.RenameImage(in.Name, in.To)
 			case "copy":
-				_, err = s.mgr.RunTask(ctx, "image_copy", "", "Copy of image "+in.Name+" to "+in.To, func(ctx context.Context, _ *vmm.TaskRun) (any, error) {
+				title := "Copy of image " + in.Name + " to " + in.To
+				fn := func(ctx context.Context, _ *vmm.TaskRun) (any, error) {
 					return nil, s.mgr.CopyImage(ctx, in.Name, in.To)
-				})
+				}
+				if in.Background {
+					out.Task = s.mgr.StartTask("image_copy", "", title, fn)
+				} else {
+					_, err = s.mgr.RunTask(ctx, "image_copy", "", title, fn)
+				}
 			case "import":
 				desc := ""
 				if in.Description != nil {
@@ -88,7 +103,7 @@ func (s *Server) registerAdminTools() {
 				}
 				out.Task, err = s.mgr.ImportImage(ctx, vmm.ImportOptions{URL: in.URL, Name: in.Name, OS: in.OS, Description: desc})
 			case "update":
-				out.Image, err = s.mgr.UpdateImage(ctx, in.Name, vmm.ImageUpdate{Description: in.Description})
+				out.Image, err = s.mgr.UpdateImage(ctx, in.Name, vmm.ImageUpdate{Description: in.Description, CloudInit: in.CloudInit})
 			default:
 				err = errors.New("action must be list, delete, rename, copy, update or import")
 			}
@@ -134,21 +149,28 @@ func (s *Server) registerAdminTools() {
 			return nil, vm.Meta, nil
 		})
 	addTool(s, &mcp.Tool{Name: "vm_clone", Description: "Full clone of a stopped VM: a new VM with a copy of its disks (overlays keep sharing the base image) and its settings, hardware, notes and tags, but an identity of its own (MACs, stealth serials) and no snapshots. The clone boots, as vm_create's VMs do; the source stays stopped (vm_start it). For parallel copies of a running VM's state, vm_fork."},
-		func(ctx context.Context, _ *mcp.CallToolRequest, in cloneIn) (*mcp.CallToolResult, vmm.Meta, error) {
+		func(ctx context.Context, _ *mcp.CallToolRequest, in cloneIn) (*mcp.CallToolResult, cloneOut, error) {
 			ttl, err := parseTTL(in.TTL)
 			if err != nil {
-				return nil, vmm.Meta{}, err
+				return nil, cloneOut{}, err
 			}
-			var meta vmm.Meta
-			_, err = s.mgr.RunTask(ctx, "clone", in.VMID, "Clone of "+in.VMID, func(ctx context.Context, t *vmm.TaskRun) (any, error) {
+			var out cloneOut
+			fn := func(ctx context.Context, t *vmm.TaskRun) (any, error) {
 				vm, err := s.mgr.Clone(ctx, in.VMID, vmm.CloneOptions{Name: in.Name, TTL: ttl, Pinned: in.Pinned})
 				if err != nil {
 					return nil, err
 				}
-				meta = vm.Meta
+				out.Meta = vm.Meta
 				t.Logf("VM %s created", vm.ID)
 				return map[string]string{"vm_id": vm.ID}, nil
-			})
-			return nil, meta, err
+			}
+			if in.Background {
+				if _, err := s.mgr.Get(in.VMID); err != nil {
+					return nil, out, err
+				}
+				return nil, cloneOut{Task: s.mgr.StartTask("clone", in.VMID, "Clone of "+in.VMID, fn)}, nil
+			}
+			_, err = s.mgr.RunTask(ctx, "clone", in.VMID, "Clone of "+in.VMID, fn)
+			return nil, out, err
 		})
 }

@@ -7,7 +7,8 @@ import {
   $, el, icon, fmtBytes, fmtDur, fmtTime, fmtDateTime, pretty, api, TONES, status, bullet, section, grid, cell, emptyRow, showing, pageHead, message, confirmDialog,
 } from './kit.js';
 import { tabs, toolsPage, vmToolsPanel, debugPanel, snapshotsPanel, updateVMList, callTool } from './tools.js';
-import { newVMPage, vmNetPanel, deployBar } from './manage.js';
+import { vmNetPanel, deployBar } from './manage.js';
+import { newVMPage } from './wizard.js';
 import { storagePage, vmHardwarePanel, vmOptionsPanel } from './admin.js';
 import { tasksPage, vmBackupPanel, metricsPanel } from './ops.js';
 import { networkPage, vmPortsPanel, vmFirewallPanel, vmCloudInitPanel } from './net.js';
@@ -351,7 +352,7 @@ function overviewPage(box) {
     update(state.overview);
   });
   const newVM = el('a', { class: 'dl-btn dl-btn--small', href: '#new' }, icon('computer'), 'New VM…');
-  const deployISO = el('a', { class: 'dl-btn dl-btn--small', href: '#new', onclick: () => sessionStorage.setItem('qfa.tab.new', 'iso') }, icon('start'), 'Deploy from ISO…');
+  const deployISO = el('a', { class: 'dl-btn dl-btn--small', href: '#new', onclick: () => sessionStorage.setItem('qfa.new.source', 'iso') }, icon('start'), 'Deploy from ISO…');
   const vmBar = el('div', { class: 'dl-panelbar' }, newVM, deployISO,
     el('span', { class: 'dl-note', text: 'Select VMs for bulk actions; open one for its display, console, debuggers, snapshots and tools.' }));
 
@@ -736,7 +737,7 @@ function vmPage(box, id) {
   const ports = vmPortsPanel(id, vmByID, refresh);
   const fw = vmFirewallPanel(id, vmByID);
   const ci = vmCloudInitPanel(id, vmByID, refresh);
-  const graphs = metricsPanel(id);
+  const graphs = metricsPanel(id, () => vmByID(id)?.network);
   cleanups.push(graphs.hide);
 
   const tb = tabs('vm', [
