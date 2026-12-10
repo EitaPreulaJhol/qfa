@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"qfa/internal/auth"
 	"qfa/internal/dockerapi"
 	"qfa/internal/events"
 	"qfa/internal/qga"
@@ -83,23 +84,27 @@ type Image struct {
 
 // Meta is the persisted description of a VM.
 type Meta struct {
-	ID            string `json:"id"`
-	Name          string `json:"name,omitempty"`
-	Image         string `json:"image"`
-	OS            string `json:"os"`
-	ContainerID   string `json:"container_id"`
-	ContainerName string `json:"container_name"`
-	RAM           string `json:"ram"`
-	CPUs          int    `json:"cpus"`
-	Network       string `json:"network"`
-	DiskGiB       int    `json:"disk_gib"`
-	Kernel        string `json:"kernel_build,omitempty"`
-	KernelAppend  string `json:"kernel_append,omitempty"`
-	QemuBuild     string `json:"qemu_build,omitempty"`
-	HotplugPorts  int    `json:"hotplug_ports,omitempty"`
-	NoHyperV      bool   `json:"no_hyperv,omitempty"`
-	HvSyndbg      bool   `json:"hv_syndbg,omitempty"`
-	VBS           bool   `json:"vbs,omitempty"`
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+	// Owner: the user who made the VM (access control on); Shares: other
+	// users and what they may do on it (operator or viewer). vm_access.
+	Owner         string            `json:"owner,omitempty"`
+	Shares        map[string]string `json:"shares,omitempty"`
+	Image         string            `json:"image"`
+	OS            string            `json:"os"`
+	ContainerID   string            `json:"container_id"`
+	ContainerName string            `json:"container_name"`
+	RAM           string            `json:"ram"`
+	CPUs          int               `json:"cpus"`
+	Network       string            `json:"network"`
+	DiskGiB       int               `json:"disk_gib"`
+	Kernel        string            `json:"kernel_build,omitempty"`
+	KernelAppend  string            `json:"kernel_append,omitempty"`
+	QemuBuild     string            `json:"qemu_build,omitempty"`
+	HotplugPorts  int               `json:"hotplug_ports,omitempty"`
+	NoHyperV      bool              `json:"no_hyperv,omitempty"`
+	HvSyndbg      bool              `json:"hv_syndbg,omitempty"`
+	VBS           bool              `json:"vbs,omitempty"`
 	// Stealth: the VM hides that it is one (stealth.go); CPU: the CPU
 	// profile it presents ("" = the host's CPU).
 	Stealth bool   `json:"stealth,omitempty"`
@@ -288,6 +293,8 @@ func (m *Manager) image(ctx context.Context, name string) (*Image, error) {
 
 // CreateOptions describes a new VM.
 type CreateOptions struct {
+	// Owner: the VM's owner (default: the signed-in user of ctx).
+	Owner   string
 	Image   string
 	Name    string
 	RAM     string // e.g. "4G"
@@ -744,6 +751,9 @@ func (m *Manager) containerSpec(ctx context.Context, id, dir string, img *Image,
 }
 
 func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
+	if o.Owner == "" {
+		o.Owner = ownerOf(ctx)
+	}
 	var img *Image
 	var err error
 	switch {
@@ -877,7 +887,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 			Disks: o.Disks, CDROM: o.CDROM, BaseImage: o.baseImage,
 			Ports: o.Ports, Firewall: o.Firewall, CloudInit: o.CloudInit, NetHook: o.Network != "none" && rrMode == "",
 			RR: rrMode, ReplayOf: replayOf(o), Pinned: o.Pinned,
-			ISO: o.ISO, Install: installMeta(o), Deploy: o.Deploy,
+			ISO: o.ISO, Install: installMeta(o), Deploy: o.Deploy, Owner: o.Owner,
 		},
 		dir: dir,
 		log: m.cfg.Log.With("vm", id),
@@ -1390,4 +1400,22 @@ func replayOf(o CreateOptions) string {
 		return o.replay.of
 	}
 	return ""
+}
+
+// ownerOf is the user a VM made in ctx belongs to: the signed-in user, or
+// none (access control off, QFA_TOKEN, stdio, qfa itself).
+func ownerOf(ctx context.Context) string {
+	if id := auth.From(ctx); id != nil && (id.Via == "session" || id.Via == "token") {
+		return id.User
+	}
+	return ""
+}
+
+// withOwner is ctx acting for a VM's owner (work qfa does on its own for
+// a user's VM, such as an ISO deploy it finishes).
+func withOwner(ctx context.Context, user string) context.Context {
+	if user == "" {
+		return ctx
+	}
+	return auth.With(ctx, &auth.Identity{User: user, Role: auth.Operator, Via: "session"})
 }

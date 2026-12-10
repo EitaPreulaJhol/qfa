@@ -28,15 +28,18 @@ const backupsDir = "backups"
 // BackupInfo describes a backup.
 type BackupInfo struct {
 	// ID is "<vm id>/<time>" (20060102-150405).
-	ID        string    `json:"id"`
-	VM        string    `json:"vm"`
-	VMName    string    `json:"vm_name,omitempty"`
-	Created   time.Time `json:"created"`
-	Mode      string    `json:"mode"` // live, suspend, stop, stopped
-	Note      string    `json:"note,omitempty"`
-	Scheduled bool      `json:"scheduled,omitempty"`
-	Bytes     int64     `json:"bytes"`
-	Disks     []string  `json:"disks"`
+	ID      string    `json:"id"`
+	VM      string    `json:"vm"`
+	VMName  string    `json:"vm_name,omitempty"`
+	Created time.Time `json:"created"`
+	Mode    string    `json:"mode"` // live, suspend, stop, stopped
+	// FSFrozen: live, with the guest's file systems frozen by its agent
+	// at the copy's point in time (consistent, not only crash-consistent).
+	FSFrozen  bool     `json:"fs_frozen,omitempty"`
+	Note      string   `json:"note,omitempty"`
+	Scheduled bool     `json:"scheduled,omitempty"`
+	Bytes     int64    `json:"bytes"`
+	Disks     []string `json:"disks"`
 	// VMExists: the VM is still there (a restore makes another one).
 	VMExists bool `json:"vm_exists"`
 	// Meta and Image: the VM's settings and its base image's description
@@ -94,7 +97,7 @@ func (m *Manager) Backup(ctx context.Context, id string, o BackupOptions) (*Task
 		return nil, errors.New("notes are up to 1 KiB")
 	}
 	title := "Backup of " + firstNonEmpty(vm.Name, vm.ID)
-	return m.StartTask("backup", vm.ID, title, func(ctx context.Context, t *TaskRun) (any, error) {
+	return m.StartTask(ctx, "backup", vm.ID, title, func(ctx context.Context, t *TaskRun) (any, error) {
 		return m.backup(ctx, t, vm, o)
 	}), nil
 }
@@ -176,7 +179,7 @@ func (m *Manager) backup(ctx context.Context, t *TaskRun, vm *VM, o BackupOption
 		}
 		defer vm.lifecycle.Unlock()
 		if info.Mode == "live" {
-			return liveCopy(ctx, t, vm, src, staging)
+			return liveCopy(ctx, t, vm, src, staging, &info.FSFrozen)
 		}
 		if info.Mode == "suspend" {
 			q, err := vm.QMP()
@@ -407,7 +410,7 @@ func (m *Manager) Restore(ctx context.Context, id string, r RestoreOptions) (*Ta
 		}
 	}
 	title := "Restore of " + firstNonEmpty(info.VMName, info.VM) + " (" + info.Created.Format("2006-01-02 15:04") + ")"
-	return m.StartTask("restore", info.VM, title, func(ctx context.Context, t *TaskRun) (any, error) {
+	return m.StartTask(ctx, "restore", info.VM, title, func(ctx context.Context, t *TaskRun) (any, error) {
 		release, err := m.acquireBackup(ctx, t)
 		if err != nil {
 			return nil, err
@@ -539,10 +542,13 @@ func validBackupMode(m string) bool { return m == "live" || m == "suspend" || m 
 // liveCopy copies a running VM's disks without pausing it: QEMU's
 // blockdev-backup (sync=full, all disks in one transaction: one point in
 // time) writes each disk as it was when the backup started into a file
-// beside it, while the guest keeps writing. Crash-consistent, as the
-// suspend mode. The other files (firmware variables) are copied as they
-// are. The copies end up in staging under the disks' names.
-func liveCopy(ctx context.Context, t *TaskRun, vm *VM, src, staging string) error {
+// beside it, while the guest keeps writing. With a guest agent, the
+// guest's file systems are frozen (guest-fsfreeze: flushed, writes held;
+// VSS on Windows) only while the copy's point in time is taken, so the
+// copy is consistent; without one, crash-consistent, as the suspend mode.
+// The other files (firmware variables) are copied as they are. The copies
+// end up in staging under the disks' names.
+func liveCopy(ctx context.Context, t *TaskRun, vm *VM, src, staging string, frozen *bool) error {
 	q, err := vm.QMP()
 	if err != nil {
 		return err
@@ -602,9 +608,12 @@ func liveCopy(ctx context.Context, t *TaskRun, vm *VM, src, staging string) erro
 			"job-id": id, "device": x.node, "target": x.tnode, "sync": "full", "auto-dismiss": false,
 		}})
 	}
+	thaw := freezeGuest(ctx, t, vm, frozen)
 	t.Logf("copying %d disk(s) while the VM runs", len(tg))
 	start := time.Now()
-	if err := q.Execute(ctx, "transaction", map[string]any{"actions": actions}, nil); err != nil {
+	err = q.Execute(ctx, "transaction", map[string]any{"actions": actions}, nil)
+	thaw() // the copy's point in time is set: the guest may write again
+	if err != nil {
 		return fmt.Errorf("start the copy: %w", err)
 	}
 	cancelJobs := func() {
@@ -674,4 +683,43 @@ func liveCopy(ctx context.Context, t *TaskRun, vm *VM, src, staging string) erro
 		}
 	}
 	return nil
+}
+
+// freezeGuest freezes the guest's file systems through its agent, if it
+// answers; the returned func thaws them. Failing that, the backup goes on
+// crash-consistent.
+func freezeGuest(ctx context.Context, t *TaskRun, vm *VM, frozen *bool) func() {
+	g := vm.QGA()
+	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	err := g.Ping(pctx)
+	cancel()
+	if err != nil {
+		t.Logf("no guest agent: the copy is crash-consistent (like a power cut)")
+		return func() {}
+	}
+	fctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	var n int
+	err = g.Call(fctx, "guest-fsfreeze-freeze", nil, &n)
+	cancel()
+	if err != nil {
+		t.Logf("the guest agent could not freeze the file systems (%v): the copy is crash-consistent", err)
+		// A failed freeze may have frozen some: thaw them.
+		tctx, c := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		_ = g.Call(tctx, "guest-fsfreeze-thaw", nil, nil)
+		c()
+		return func() {}
+	}
+	start := time.Now()
+	*frozen = true
+	t.Logf("guest file systems frozen (%d)", n)
+	return func() {
+		tctx, c := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer c()
+		var m int
+		if err := g.Call(tctx, "guest-fsfreeze-thaw", nil, &m); err != nil {
+			t.Logf("thaw: %v", err)
+			return
+		}
+		t.Logf("guest file systems thawed after %d ms", time.Since(start).Milliseconds())
+	}
 }

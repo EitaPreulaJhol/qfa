@@ -18,6 +18,7 @@ type userManageIn struct {
 	Role     string `json:"role,omitempty" jsonschema:"add, update: admin, operator or viewer; token_create: the token's role (at most the user's; default the user's)"`
 	Password string `json:"password,omitempty" jsonschema:"add, update: the password (at least 8 characters)"`
 	Disabled *bool  `json:"disabled,omitempty" jsonschema:"update: a disabled user cannot sign in, its tokens stop working"`
+	AllVMs   *bool  `json:"all_vms,omitempty" jsonschema:"add, update: the user works on every VM (within its role), not only on its own and those shared with it (vm_access)"`
 	Token    string `json:"token,omitempty" jsonschema:"token_create: the token's name; token_delete: its id"`
 	TTL      string `json:"ttl,omitempty" jsonschema:"token_create: lifetime, e.g. 30d (default: none)"`
 }
@@ -55,7 +56,7 @@ func ttlOf(s string) (time.Duration, error) {
 }
 
 func (s *Server) registerAuthTools() {
-	addTool(s, &mcp.Tool{Name: "user_manage", Description: "Admins: qfa's users and their API tokens (access control on: QFA_AUTH=users). Roles: admin (everything), operator (every tool but this one), viewer (read-only tools). list; add name role password; update name role/password/disabled; delete name; token_create name token (its name) role ttl: the secret is shown once; token_delete name token (its id). The last admin cannot be removed or demoted.",
+	addTool(s, &mcp.Tool{Name: "user_manage", Description: "Admins: qfa's users and their API tokens (access control on: QFA_AUTH=users). Roles: admin (everything), operator (every tool but this one), viewer (read-only tools). Operators and viewers work on the VMs they made and those shared with them (vm_access), or on every VM with all_vms. list; add name role password; update name role/password/disabled; delete name; token_create name token (its name) role ttl: the secret is shown once; token_delete name token (its id). The last admin cannot be removed or demoted.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)}},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in userManageIn) (*mcp.CallToolResult, userOut, error) {
 			out := userOut{Enabled: s.Auth.Enabled()}
@@ -67,7 +68,10 @@ func (s *Server) registerAuthTools() {
 			case "list":
 				out.Users = s.Auth.Users()
 			case "add":
-				if err = s.Auth.AddUser(in.Name, auth.Role(in.Role), in.Password); err == nil {
+				if err = s.Auth.AddUser(in.Name, auth.Role(in.Role), in.Password); err == nil && in.AllVMs != nil {
+					err = s.Auth.SetAllVMs(in.Name, *in.AllVMs)
+				}
+				if err == nil {
 					out.User, err = s.Auth.User(in.Name)
 				}
 			case "update":
@@ -80,7 +84,10 @@ func (s *Server) registerAuthTools() {
 				if in.Password != "" {
 					pw = &in.Password
 				}
-				if err = s.Auth.Update(in.Name, role, pw, in.Disabled); err == nil {
+				if err = s.Auth.Update(in.Name, role, pw, in.Disabled); err == nil && in.AllVMs != nil {
+					err = s.Auth.SetAllVMs(in.Name, *in.AllVMs)
+				}
+				if err == nil {
 					out.User, err = s.Auth.User(in.Name)
 				}
 			case "delete":

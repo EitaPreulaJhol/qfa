@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -86,7 +87,9 @@ func (s *Server) registerOps() {
 
 	addTool(s, &mcp.Tool{Name: "system_status", Description: "qfa's resource limits and what is in use: VMs, running RAM and vCPUs against QFA_MAX_*, free disk and the floor qfa keeps, builds running and queued, VMs about to expire, the last cleanup. Check it when a call fails with \"quota exceeded\".", Annotations: ro},
 		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, systemOut, error) {
-			return nil, s.SystemStatus(), nil
+			out := s.SystemStatus()
+			out.Usage.Expiring = slices.DeleteFunc(out.Usage.Expiring, func(l vmm.Lease) bool { return !s.sees(ctx, l.ID) })
+			return nil, out, nil
 		})
 
 	addTool(s, &mcp.Tool{Name: "gc", Description: "Free disk space: removes builds (kernels, modules, drivers, QEMU) and bisections that finished more than older_than ago, and the object directories no remaining build uses. Keeps builds a VM boots or runs on, running builds and bisections, modules' kernels, and the latest successful build of each source tree and configuration (the next build reuses it). VM directories without a VM are only reported. Dry run by default.", Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)}},

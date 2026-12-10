@@ -9,11 +9,11 @@ func TestStartFinishSubscribe(t *testing.T) {
 	l := New(2)
 	ch, cancel := l.Subscribe()
 	defer cancel()
-	a := l.Start("vm_list", "s1", "", nil)
+	a := l.Start("vm_list", "s1", "", "", nil)
 	l.Finish(a, `{"vms":[]}`, nil)
-	b := l.Start("guest_exec", "s1", "abc", map[string]any{"vm_id": "abc"})
+	b := l.Start("guest_exec", "s1", "", "abc", map[string]any{"vm_id": "abc"})
 	l.Finish(b, "", errors.New("boom"))
-	l.Start("vm_status", "s1", "abc", nil)
+	l.Start("vm_status", "s1", "", "abc", nil)
 
 	var states []string
 	for range 5 {

@@ -290,3 +290,53 @@ export function networkPage(box0) {
   let last = Date.now();
   return { key: 'network', update: () => { if (Date.now() - last > 15000 && !document.hidden) { last = Date.now(); load(); } } };
 }
+
+// ------------------------------------------------------------------ a VM's permissions
+
+// vmAccessPanel: who may use the VM (access control on), as Proxmox's
+// VM → Permissions: its owner and the users it is shared with.
+export function vmAccessPanel(id, vmByID, me) {
+  const g = grid('Permissions', [{ label: 'User' }, { label: 'Role on this VM' }, { label: 'Actions' }]);
+  const user = text({ class: 'dl-field dl-field--mid', required: true, pattern: '[a-z][a-z0-9._\\-]{0,31}', placeholder: 'user name', 'aria-label': 'User to share with', autocapitalize: 'none' });
+  const role = select([['operator', 'operator: uses it'], ['viewer', 'viewer: looks only']], { 'aria-label': 'Role on this VM' });
+  const add = el('button', { class: 'dl-btn' }, icon('start'), 'Share');
+  const form = el('form', { class: 'dl-toolbar' }, el('span', { text: 'Share with' }), user, role, add);
+  const owner = text({ class: 'dl-field dl-field--mid', pattern: '[a-z][a-z0-9._\\-]{0,31}', 'aria-label': 'Owner', autocapitalize: 'none' });
+  const give = el('button', { class: 'dl-btn' }, 'Give');
+  const ownerForm = el('form', { class: 'dl-toolbar' }, el('span', { text: 'Owner' }), owner, give);
+  const note = hint('');
+  const call = async (args, done) => {
+    try { await callTool('vm_access', { vm_id: id, ...args }); message('info', done); } catch (e) { message('error', e.message); }
+    load();
+  };
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const u = user.value.trim();
+    call({ shares: { [u]: role.value } }, `Shared with ${u} (${role.value}).`).then(() => { user.value = ''; });
+  });
+  ownerForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    call({ owner: owner.value.trim() }, owner.value.trim() ? `The VM is ${owner.value.trim()}'s.` : 'The VM has no owner.');
+  });
+  const load = async () => {
+    let a;
+    try { a = await callTool('vm_access', { vm_id: id }); } catch (e) {
+      g.tbody.replaceChildren(emptyRow(g, e.message));
+      form.hidden = ownerForm.hidden = true;
+      return;
+    }
+    const mine = me.role === 'admin' || a.owner === me.user;
+    form.hidden = !mine;
+    ownerForm.hidden = me.role !== 'admin';
+    owner.value = a.owner ?? '';
+    const rows = [el('tr', {}, cell('User', el('strong', { text: a.owner || '(none)' })), cell('Role on this VM', status('owner', 'blue')), cell('Actions', ''))];
+    for (const [u, r] of Object.entries(a.shares ?? {}).sort()) {
+      const un = btn('trash', 'Unshare', { disabled: !mine });
+      un.addEventListener('click', () => call({ shares: { [u]: '' } }, `${u} no longer has the VM.`));
+      rows.push(el('tr', {}, cell('User', u), cell('Role on this VM', status(r, r === 'operator' ? 'green' : 'gray')), cell('Actions', un)));
+    }
+    g.tbody.replaceChildren(...rows);
+    note.textContent = 'A VM belongs to the user who made it. Operators and viewers see and use only their VMs and those shared with them (a share gives at most the user\'s own role); admins, and users set to every VM, all of them.';
+  };
+  return { root: el('div', {}, note, g.wrap, form, ownerForm), load };
+}

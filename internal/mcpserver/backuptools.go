@@ -2,10 +2,12 @@ package mcpserver
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"qfa/internal/auth"
 	"qfa/internal/vmm"
 )
 
@@ -90,6 +92,14 @@ func (s *Server) registerBackupTools() {
 			VMID string `json:"vm_id,omitempty" jsonschema:"only this VM's backups (also a destroyed VM's id)"`
 		}) (*mcp.CallToolResult, backupListOut, error) {
 			list, err := s.mgr.Backups(in.VMID)
+			if id := auth.From(ctx); id != nil && !id.Everything() {
+				list = slices.DeleteFunc(list, func(b vmm.BackupInfo) bool {
+					if b.VMExists {
+						return !s.sees(ctx, b.VM)
+					}
+					return id.VMRole(b.Meta.Owner, b.Meta.Shares) == ""
+				})
+			}
 			return nil, backupListOut{Backups: list}, err
 		})
 	addTool(s, &mcp.Tool{Name: "backup_delete", Description: "Delete a backup.",
@@ -134,7 +144,7 @@ func (s *Server) registerBackupTools() {
 			if in.Limit <= 0 {
 				in.Limit = 50
 			}
-			return nil, taskListOut{Tasks: s.mgr.Tasks(in.VMID, in.Running, in.Limit)}, nil
+			return nil, taskListOut{Tasks: s.VisibleTasks(ctx, in.VMID, in.Running, in.Limit)}, nil
 		})
 	addTool(s, &mcp.Tool{Name: "task_info", Description: "A task with its whole log and result; wait=N waits up to N seconds for it to end.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},

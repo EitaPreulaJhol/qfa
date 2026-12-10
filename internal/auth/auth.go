@@ -88,6 +88,34 @@ type Identity struct {
 	// or none (access control is off).
 	Via   string `json:"via"`
 	Token string `json:"token,omitempty"` // the API token's id
+	// AllVMs: the user works on every VM (within the role), not only on
+	// the VMs it owns or that are shared with it.
+	AllVMs bool `json:"all_vms,omitempty"`
+}
+
+// Everything reports whether the identity sees and acts on every VM.
+func (id *Identity) Everything() bool {
+	return id == nil || id.Role == Admin || id.AllVMs
+}
+
+// VMRole is what the identity may do on a VM with this owner and these
+// shares (user: operator or viewer): its own role on what it owns or on
+// every VM (admins, all_vms), at most the share's on a shared VM, none
+// otherwise. A nil identity (access control off) may do everything.
+func (id *Identity) VMRole(owner string, shares map[string]string) Role {
+	switch {
+	case id == nil:
+		return Admin
+	case id.Everything(), owner != "" && owner == id.User:
+		return id.Role
+	}
+	if r := Role(shares[id.User]); r.Valid() {
+		if id.Role.AtLeast(r) {
+			return r
+		}
+		return id.Role
+	}
+	return ""
 }
 
 // Token is an API token (its secret is shown once, when created).
@@ -107,6 +135,7 @@ type User struct {
 	Role      Role       `json:"role"`
 	Password  string     `json:"password"` // pbkdf2-sha256$<iterations>$<salt>$<hash>
 	Disabled  bool       `json:"disabled,omitempty"`
+	AllVMs    bool       `json:"all_vms,omitempty"`
 	Created   time.Time  `json:"created"`
 	LastLogin *time.Time `json:"last_login,omitempty"`
 	Tokens    []Token    `json:"tokens,omitempty"`
@@ -117,6 +146,7 @@ type UserInfo struct {
 	Name      string      `json:"name"`
 	Role      Role        `json:"role"`
 	Disabled  bool        `json:"disabled,omitempty"`
+	AllVMs    bool        `json:"all_vms,omitempty"`
 	Created   time.Time   `json:"created"`
 	LastLogin *time.Time  `json:"last_login,omitempty"`
 	Tokens    []TokenInfo `json:"tokens"`
@@ -390,7 +420,7 @@ func (s *Store) Login(name, password, addr string) (string, *Identity, error) {
 	u.LastLogin = &t
 	_ = s.save()
 	sid := randomString(32)
-	id := Identity{User: u.Name, Role: u.Role, Via: "session"}
+	id := Identity{User: u.Name, Role: u.Role, Via: "session", AllVMs: u.AllVMs}
 	s.sessions[hashToken(sid)] = &session{id: id, created: now, seen: now}
 	s.saveSessions()
 	return sid, &id, nil
@@ -426,7 +456,7 @@ func (s *Store) Session(sid string) *Identity {
 		s.saveSessions()
 	}
 	id := se.id
-	id.Role = u.Role
+	id.Role, id.AllVMs = u.Role, u.AllVMs
 	return &id
 }
 
@@ -488,7 +518,7 @@ func (s *Store) Verify(tok string) *Identity {
 					_ = s.save()
 				}
 			}
-			return &Identity{User: u.Name, Role: role, Via: "token", Token: t.ID}
+			return &Identity{User: u.Name, Role: role, Via: "token", Token: t.ID, AllVMs: u.AllVMs}
 		}
 	}
 	return nil
@@ -554,7 +584,7 @@ func tokenInfo(t Token) TokenInfo {
 }
 
 func info(u *User) UserInfo {
-	ui := UserInfo{Name: u.Name, Role: u.Role, Disabled: u.Disabled, Created: u.Created, LastLogin: u.LastLogin, Tokens: []TokenInfo{}}
+	ui := UserInfo{Name: u.Name, Role: u.Role, Disabled: u.Disabled, AllVMs: u.AllVMs, Created: u.Created, LastLogin: u.LastLogin, Tokens: []TokenInfo{}}
 	for _, t := range u.Tokens {
 		ui.Tokens = append(ui.Tokens, tokenInfo(t))
 	}
@@ -657,6 +687,25 @@ func (s *Store) Update(name string, role *Role, password *string, disabled *bool
 		}
 	}
 	return s.save()
+}
+
+// SetAllVMs sets whether a user works on every VM.
+func (s *Store) SetAllVMs(name string, all bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u := s.users[name]
+	if u == nil {
+		return fmt.Errorf("no user %q", name)
+	}
+	u.AllVMs = all
+	return s.save()
+}
+
+// Exists reports whether a user exists.
+func (s *Store) Exists(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.users[name] != nil
 }
 
 // DeleteUser removes a user, its tokens and sessions.

@@ -12,6 +12,7 @@ import { $, el, icon, api, fmtDur, fmtDateTime, fmtBytes, pretty, status, messag
 // The choice is remembered per store key for the session.
 let tabSeq = 0;
 export function tabs(store, items, { vertical } = {}) {
+  items = items.filter(Boolean);
   const seq = ++tabSeq;
   const list = el('div', { class: 'dl-tabs__list', role: 'tablist', 'aria-orientation': vertical ? 'vertical' : null });
   const root = el('div', { class: `dl-tabs${vertical ? ' dl-tabs--vertical' : ''}` }, list);

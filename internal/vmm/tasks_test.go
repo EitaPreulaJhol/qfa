@@ -32,7 +32,7 @@ func TestTasks(t *testing.T) {
 	}
 	// cancelled while running
 	started := make(chan struct{})
-	bg := m.StartTask("test", "", "slow", func(ctx context.Context, _ *TaskRun) (any, error) {
+	bg := m.StartTask(context.Background(), "test", "", "slow", func(ctx context.Context, _ *TaskRun) (any, error) {
 		close(started)
 		<-ctx.Done()
 		return nil, ctx.Err()

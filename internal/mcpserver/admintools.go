@@ -3,9 +3,11 @@ package mcpserver
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"qfa/internal/auth"
 	"qfa/internal/vmm"
 )
 
@@ -92,7 +94,7 @@ func (s *Server) registerAdminTools() {
 					return nil, s.mgr.CopyImage(ctx, in.Name, in.To)
 				}
 				if in.Background {
-					out.Task = s.mgr.StartTask("image_copy", "", title, fn)
+					out.Task = s.mgr.StartTask(ctx, "image_copy", "", title, fn)
 				} else {
 					_, err = s.mgr.RunTask(ctx, "image_copy", "", title, fn)
 				}
@@ -113,7 +115,13 @@ func (s *Server) registerAdminTools() {
 	addTool(s, &mcp.Tool{Name: "storage_status", Description: "QFA_ROOT's disk: total, free and qfa's reserve, what each kind of content takes (images, ISOs, VM disks, builds, artifacts, caches, workspaces) and each VM's disks. Measured at most every 30 s.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
 		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, *vmm.Storage, error) {
-			return nil, s.mgr.Storage(), nil
+			st := s.mgr.Storage()
+			if id := auth.From(ctx); id != nil && !id.Everything() {
+				c := *st
+				c.VMs = slices.DeleteFunc(slices.Clone(st.VMs), func(u vmm.StorageUse) bool { return !s.sees(ctx, u.Path) })
+				st = &c
+			}
+			return nil, st, nil
 		})
 	addTool(s, &mcp.Tool{Name: "vm_disk", Description: "Change a stopped VM's disks: add_gib adds an extra disk (virtio or sata; stealth VMs sata), remove deletes one (by id, from vm_status disks), resize_gib grows the VM's own disk (resize=0) or an extra one. Disks only grow; the guest extends its partitions. Snapshots taken before may not restore."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in diskIn) (*mcp.CallToolResult, vmm.Meta, error) {
@@ -168,7 +176,7 @@ func (s *Server) registerAdminTools() {
 				if _, err := s.mgr.Get(in.VMID); err != nil {
 					return nil, out, err
 				}
-				return nil, cloneOut{Task: s.mgr.StartTask("clone", in.VMID, "Clone of "+in.VMID, fn)}, nil
+				return nil, cloneOut{Task: s.mgr.StartTask(ctx, "clone", in.VMID, "Clone of "+in.VMID, fn)}, nil
 			}
 			_, err = s.mgr.RunTask(ctx, "clone", in.VMID, "Clone of "+in.VMID, fn)
 			return nil, out, err

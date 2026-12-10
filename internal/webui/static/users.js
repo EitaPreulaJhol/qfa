@@ -110,7 +110,7 @@ function accountSection(me, reload) {
 
 function usersSection(me, reload) {
   const s = section('Users', { flush: true });
-  const g = grid('Users', [{ label: 'User' }, { label: 'Role' }, { label: 'State' }, { label: 'Created' }, { label: 'Last sign-in' }, { label: 'Tokens', cls: 'num' }, { label: 'Actions' }], { tall: true });
+  const g = grid('Users', [{ label: 'User' }, { label: 'Role' }, { label: 'VMs' }, { label: 'State' }, { label: 'Created' }, { label: 'Last sign-in' }, { label: 'Tokens', cls: 'num' }, { label: 'Actions' }], { tall: true });
   const detail = el('div');
   let selected = null;
   const name = text({ class: 'dl-field dl-field--mid', required: true, pattern: '[a-z][a-z0-9._\\-]{0,31}', maxLength: 32, placeholder: 'user name', 'aria-label': 'User name', autocapitalize: 'none' });
@@ -161,6 +161,9 @@ function usersSection(me, reload) {
       roleSel.value = u.role;
       roleSel.addEventListener('change', () => update(u, { role: roleSel.value }, `role ${roleSel.value}`));
       const self = u.name === me.user;
+      const scope = select([['own', 'own and shared'], ['all', 'every VM']], { 'aria-label': `VMs of ${u.name}`, class: 'dl-field dl-field--small', disabled: u.role === 'admin' });
+      scope.value = u.role === 'admin' || u.all_vms ? 'all' : 'own';
+      scope.addEventListener('change', () => update(u, { all_vms: scope.value === 'all' }, scope.value === 'all' ? 'works on every VM' : 'works on its own and shared VMs'));
       const tokens = btn('edit', 'Tokens');
       tokens.addEventListener('click', () => showDetail(u));
       const reset = btn('edit', 'Password…');
@@ -180,6 +183,7 @@ function usersSection(me, reload) {
       return el('tr', { class: selected === u.name ? 'is-selected' : null },
         cell('User', el('strong', { text: u.name }), self ? el('span', { class: 'dl-note', text: ' (you)' }) : null),
         cell('Role', roleSel),
+        cell('VMs', scope),
         cell('State', u.disabled ? status('disabled', 'gray') : status('enabled', 'green')),
         cell('Created', when(u.created)), cell('Last sign-in', when(u.last_login)),
         cell('Tokens', String(u.tokens.length), 'num'),
@@ -189,7 +193,7 @@ function usersSection(me, reload) {
     if (selected) showDetail(users.find((u) => u.name === selected));
   };
   s.body.append(el('div', { class: 'dl-panelbar' },
-    el('span', { class: 'dl-note', text: 'admin: everything, users included · operator: every tool but users · viewer: read-only tools; no VM actions, console or uploads. A role change applies at once.' })),
+    el('span', { class: 'dl-note', text: 'admin: everything, users included · operator: every tool but users · viewer: read-only tools; no VM actions, console or uploads. A role change applies at once. VMs: operators and viewers work on the VMs they made and those shared with them (a VM\'s Permissions tab), or on every VM.' })),
   g.wrap, g.foot, f, el('div', { class: 'dl-pad' }, detail));
   return { root: s.root, load };
 }

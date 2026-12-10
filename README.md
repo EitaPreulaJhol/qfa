@@ -459,8 +459,9 @@ may do everything. With `QFA_AUTH=users` in `deploy/.env`, qfa has users:
   - `viewer`: the read-only tools. A viewer also cannot do VM actions, use
     the console, upload or clean up from the UI.
 - The web UI asks for a user name and password. The session cookie is
-  HttpOnly and SameSite=Strict. Sessions end after 12 hours idle, 7 days at
-  most, or when qfa-server restarts.
+  HttpOnly and SameSite=Strict. Sessions end after 12 hours idle or 7 days
+  at most; they survive a restart of qfa-server (kept by hash in
+  `$QFA_ROOT/auth/sessions.json`).
 - After 5 failed sign-ins, the user name and the address are locked out for
   a while, longer after each further failure.
 - MCP clients send an API token as `Authorization: Bearer <token>`; qfa's
@@ -468,10 +469,21 @@ may do everything. With `QFA_AUTH=users` in `deploy/.env`, qfa has users:
   user's role, and may expire. `QFA_TOKEN` itself stays an admin token.
 - Disabling a user, changing their password or deleting them signs them
   out at once. A role change also applies at once.
+- **Per VM**, as Proxmox's VM permissions: a VM belongs to the user who
+  made it (also through a restore, a clone, a fork or an ISO deploy).
+  Operators and viewers see and use only their VMs and the VMs shared with
+  them; a share is `operator` or `viewer` and gives at most the user's own
+  role. Admins, and users set to work on every VM (`all_vms`), see all.
+  Other users' VMs are missing from every list (VMs, network, storage,
+  backups, tasks), and calls naming them are refused. The VM's
+  *Permissions* tab in the web UI shares it.
+- The activity feed shows each user their own calls and the calls on the
+  VMs they own; admins and `all_vms` users see everything.
 
 | Tool | What it does |
 |---|---|
-| `user_manage` | Admins: list, add, update (role, password, disabled), delete users; create and revoke their tokens. The last admin cannot be removed or demoted. |
+| `user_manage` | Admins: list, add, update (role, password, disabled, `all_vms`), delete users; create and revoke their tokens. The last admin cannot be removed or demoted. |
+| `vm_access` | A VM's owner and shares: shows them; the owner or an admin shares (`shares {user: operator\|viewer\|""}`); admins give the VM to another user (`owner`). |
 | `account` | Your own account: who you are, your password, your API tokens. |
 
 Users live in `$QFA_ROOT/auth/users.json`, with passwords as PBKDF2-SHA256
@@ -488,7 +500,7 @@ manages users and tokens, and the top bar shows who is signed in, with
 
 | Tool | What it does |
 |---|---|
-| `backup_create` | Backs a VM up into `QFA_ROOT/backups/<vm>/<time>/`: its disks flattened (independent of the base image) and compressed, its firmware variables and settings. A running VM keeps running by default (`mode=live`): QEMU copies its disks as they were when the backup started (`blockdev-backup`, all disks at one point in time) while the guest keeps writing. Alternatives: paused while its disk files are copied (`mode=suspend`), or shut down and started again (`mode=stop`, the only clean one; the others are crash-consistent, like a power cut). The compression runs afterwards. |
+| `backup_create` | Backs a VM up into `QFA_ROOT/backups/<vm>/<time>/`: its disks flattened (independent of the base image) and compressed, its firmware variables and settings. A running VM keeps running by default (`mode=live`): QEMU copies its disks as they were when the backup started (`blockdev-backup`, all disks at one point in time) while the guest keeps writing. With a guest agent, the guest's file systems are frozen (`guest-fsfreeze`; VSS on Windows) for that instant only, under a second, so the copy is consistent (`fs_frozen` in `backup_list`). Alternatives: paused while its disk files are copied (`mode=suspend`, crash-consistent, like a power cut), or shut down and started again (`mode=stop`). The compression runs afterwards. |
 | `backup_restore` | Makes a new VM from a backup (the backed-up VM, if it still exists, is left alone), with a new identity, or the old one (`same_identity`) once that VM is gone. Works when the base image is gone. |
 | `backup_list`, `backup_delete` | The backups, also of destroyed VMs. |
 | `backup_schedule` | Backs a VM up every `every` (e.g. `24h`), keeping its `keep` newest scheduled backups. |
@@ -537,7 +549,9 @@ as a CD, also when it is hybrid (qfa's `QFA_ISO_CDROM`).
 With `deploy`, once the guest powers off, the disk is saved as
 `deploy.image` (`image_create_from_vm`; its `parent` is `iso:<name>`), a VM
 is created from it if `deploy.target` says so, and the ISO VM is
-destroyed. `auto` waits for the power-off, and only finishes if the
+destroyed. The target takes `vm_create`'s `ports`, `firewall` and
+`cloud_init` (checked when the install starts); cloud-init needs it in the
+installed system (Ubuntu Server has it, Debian's netinst does not). `auto` waits for the power-off, and only finishes if the
 install looks complete (dockurr's marker of a finished Windows install,
 or a disk with an OS's worth of data); otherwise the deploy is `failed`
 and the VM stays. `deploy_finish` saves it by hand at any time (an

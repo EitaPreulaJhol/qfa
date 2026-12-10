@@ -231,8 +231,9 @@ function wizard(overview, go) {
     row('Commands', c.runcmd, null, { adv: true }),
     check('Install the guest agent (guest_exec, the guest\'s addresses)', c.agent, null, { adv: true }),
   ];
+  const ciNote = hint('');
   const ciStep = el('div', { class: 'dl-form dl-form--compact' },
-    check('Configure the first boot with cloud-init', c.on, 'The image is a cloud image: its first boot creates the user, installs the keys and runs what is asked.'), ...ciRows);
+    check('Configure the first boot with cloud-init', c.on, null), ciNote, ...ciRows);
 
   // ---------------------------------------------------------------- Confirm
   const summary = el('dl', { class: 'wz-summary' });
@@ -280,7 +281,10 @@ function wizard(overview, go) {
   const iso = () => isos.find((i) => i.name === isoPick);
   const prof = () => profiles.find((p) => p.name === g.profile.value);
   const isWin = () => (source() === 'iso' ? o.os.value === 'windows' : source() === 'profile' ? prof()?.os === 'windows' : img()?.os === 'windows');
-  const cloud = () => source() === 'image' && img()?.os === 'linux' && img()?.cloud_init && !s.stealth.checked;
+  // Cloud-init: for cloud images; after an ISO install (advanced), when the
+  // installed system has cloud-init (Ubuntu Server does, Debian's netinst not).
+  const cloud = () => (source() === 'image' ? img()?.os === 'linux' && img()?.cloud_init && !s.stealth.checked
+    : source() === 'iso' && o.os.value === 'linux' && o.target.checked && adv.checked);
 
   // sync shows what applies to the current choices.
   const sync = () => {
@@ -305,7 +309,11 @@ function wizard(overview, go) {
     if (im?.stealth) { s.stealth.checked = true; s.stealth.disabled = true; } else s.stealth.disabled = false;
     for (const r of stealthRows) r.hidden = !s.stealth.checked;
     const off = n.mode.value === 'none';
-    for (const r of netRows) r.hidden = off;
+    // After an install, ports and the firewall are the final VM's.
+    for (const r of netRows) r.hidden = off || (sr === 'iso' && !o.target.checked);
+    ciNote.textContent = sr === 'iso'
+      ? 'For the VM made after the install. The installed system needs cloud-init (Ubuntu Server has it; Debian\'s netinst does not): it then creates the user, installs the keys and runs what is asked at its first boot.'
+      : 'The image is a cloud image: its first boot creates the user, installs the keys and runs what is asked.';
     installNetRow.hidden = sr !== 'iso';
     for (const r of ciRows) r.hidden = !c.on.checked;
     imgInfo.replaceChildren(...(im ? [
@@ -329,8 +337,10 @@ function wizard(overview, go) {
       h.cpus.value = String(sg.cpus || 2);
       h.disk.value = String(sg.disk_gib || 32);
       n.installNet.value = sg.network || 'isolated';
+      c.on.checked = false;
       return;
     }
+    c.on.checked = true;
     const im = img();
     const win = im?.os === 'windows';
     const stealth = s.stealth.checked;
@@ -403,15 +413,20 @@ function wizard(overview, go) {
   adv.addEventListener('change', () => {
     root.classList.toggle('is-advanced', adv.checked);
     try { localStorage.setItem(ADV_KEY, adv.checked ? '1' : '0'); } catch { /* this page only */ }
+    sync();
   });
   // Changing what the VM is made from starts the later steps over.
   const restart = () => { reached = Math.min(reached, idx(current)); sync(); };
   for (const r of [src.image, src.iso, src.profile]) r.input.addEventListener('change', () => { defaults(); restart(); });
   o.image.addEventListener('change', () => { defaults(); restart(); });
   s.stealth.addEventListener('change', () => { defaults(); sync(); });
-  for (const x of [g.profile, o.os, n.mode, c.on]) x.addEventListener('change', sync);
+  for (const x of [g.profile, o.os, n.mode, c.on, o.target]) x.addEventListener('change', sync);
 
   // ---------------------------------------------------------------- the call
+  const ciArgs = () => (cloud() && c.on.checked ? {
+    user: c.user.value.trim() || undefined, password: c.password.value || undefined, ssh_keys: lines(c.keys.value),
+    ...(adv.checked ? { hostname: c.hostname.value.trim() || undefined, packages: c.packages.value.split(/[\s,]+/).filter(Boolean), runcmd: lines(c.runcmd.value), agent: c.agent.checked } : {}),
+  } : undefined);
   const ttlArgs = () => (g.ttl.value === 'keep' ? { pinned: true } : g.ttl.value ? { ttl: g.ttl.value } : {});
   const args = () => {
     const sr = source();
@@ -432,7 +447,7 @@ function wizard(overview, go) {
         password: win ? o.password.value || undefined : undefined,
         deploy: {
           image, auto: true,
-          target: o.target.checked ? { name: name ?? image, network: net, ram: hw.ram, cpus: hw.cpus, ...(g.ttl.value === 'keep' ? { pinned: true } : g.ttl.value ? { ttl: g.ttl.value } : {}) } : undefined,
+          target: o.target.checked ? { name: name ?? image, network: net, ram: hw.ram, cpus: hw.cpus, ...extras, cloud_init: ciArgs(), ...ttlArgs() } : undefined,
         },
       };
     }
@@ -448,12 +463,7 @@ function wizard(overview, go) {
     }
     if (adv.checked && im.os === 'windows') { a.vbs = s.vbs.checked || undefined; a.no_hyperv = s.nohv.checked || undefined; }
     if (adv.checked && im.os !== 'windows') a.kernel = s.kernel.value || undefined;
-    if (cloud() && c.on.checked) {
-      a.cloud_init = {
-        user: c.user.value.trim() || undefined, password: c.password.value || undefined, ssh_keys: lines(c.keys.value),
-        ...(adv.checked ? { hostname: c.hostname.value.trim() || undefined, packages: c.packages.value.split(/[\s,]+/).filter(Boolean), runcmd: lines(c.runcmd.value), agent: c.agent.checked } : {}),
-      };
-    }
+    a.cloud_init = ciArgs();
     return a;
   };
   const renderConfirm = () => {
@@ -474,24 +484,27 @@ function wizard(overview, go) {
       add('Memory', a.ram ?? 'the machine\'s');
       add('Disk', a.disk_gib ? `${a.disk_gib} GiB` : 'the image\'s size');
       add('Network', sr === 'iso' ? `${n.mode.value} (install: ${a.network})` : a.network);
-      if (a.firewall) add('Firewall', 'on: incoming traffic blocked');
-      if (a.ports) add('Forwarded ports', a.ports.map((p) => `${p.host_port} → ${p.guest_port}`).join(', '));
+      const t = sr === 'iso' ? a.deploy.target ?? {} : a;
+      if (t.firewall) add('Firewall', 'on: incoming traffic blocked');
+      if (t.ports) add('Forwarded ports', t.ports.map((p) => `${p.host_port} → ${p.guest_port}`).join(', '));
     }
+    const ci = sr === 'iso' ? a.deploy?.target?.cloud_init : a.cloud_init;
     if (a.stealth) add('Stealth', `yes${a.cpu ? `, CPU ${a.cpu}` : ''}`);
     if (a.vbs) add('VBS', 'yes');
     if (a.no_hyperv) add('Hyper-V enlightenments', 'off');
     if (a.kernel) add('Kernel', a.kernel);
     if (a.qemu_build) add('QEMU build', a.qemu_build);
-    if (a.cloud_init) {
-      add('Cloud-init user', `${a.cloud_init.user}${a.cloud_init.password ? ', with a password' : ''}${a.cloud_init.ssh_keys.length ? `, ${a.cloud_init.ssh_keys.length} SSH key(s)` : ''}`);
-      add('Packages', a.cloud_init.packages?.join(' '));
-      add('Commands', a.cloud_init.runcmd?.length ? `${a.cloud_init.runcmd.length}` : '');
+    if (ci) {
+      add('Cloud-init user', `${ci.user}${ci.password ? ', with a password' : ''}${ci.ssh_keys.length ? `, ${ci.ssh_keys.length} SSH key(s)` : ''}`);
+      add('Packages', ci.packages?.join(' '));
+      add('Commands', ci.runcmd?.length ? `${ci.runcmd.length}` : '');
     }
     add('Lifetime', g.ttl.selectedOptions[0]?.textContent);
     summary.replaceChildren(...items);
     const shown = JSON.parse(JSON.stringify(a));
     if (shown.password) shown.password = '…';
     if (shown.cloud_init?.password) shown.cloud_init.password = '…';
+    if (shown.deploy?.target?.cloud_init?.password) shown.deploy.target.cloud_init.password = '…';
     callView.textContent = JSON.stringify(shown, null, 2);
     confirmStep.querySelector('.wz-after').textContent = sr === 'iso'
       ? (o.os.value === 'windows' ? 'Windows installs unattended in 20 to 60 minutes; the install VM\'s page follows it.' : 'The install VM boots the ISO: install through its display, then power the guest off.')

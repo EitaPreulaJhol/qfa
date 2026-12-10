@@ -83,6 +83,11 @@ type DeployTarget struct {
 	Network string `json:"network,omitempty"`
 	TTL     string `json:"ttl,omitempty"`
 	Pinned  bool   `json:"pinned,omitempty"`
+	// Ports, Firewall and CloudInit (Linux: the installed system needs
+	// cloud-init) as vm_create's.
+	Ports     []PortMap  `json:"ports,omitempty"`
+	Firewall  *Firewall  `json:"firewall,omitempty"`
+	CloudInit *CloudInit `json:"cloud_init,omitempty"`
 }
 
 // ISO is an installation ISO in Root/isos, with what was detected in it
@@ -655,9 +660,29 @@ func (m *Manager) isoImage(o *CreateOptions) (*Image, error) {
 		if _, err := os.Stat(filepath.Join(m.cfg.Root, "images", o.Deploy.Image+".qcow2")); err == nil {
 			return nil, fmt.Errorf("image %q already exists", o.Deploy.Image)
 		}
-		if t := o.Deploy.Target; t != nil && t.TTL != "" {
-			if _, err := time.ParseDuration(t.TTL); err != nil {
-				return nil, fmt.Errorf("deploy ttl: %w", err)
+		if t := o.Deploy.Target; t != nil {
+			if t.TTL != "" && t.TTL != "none" {
+				if _, err := ParseDuration(t.TTL); err != nil {
+					return nil, fmt.Errorf("deploy ttl: %w", err)
+				}
+			}
+			if err := normalizePorts(t.Ports); err != nil {
+				return nil, fmt.Errorf("deploy ports: %w", err)
+			}
+			if err := m.portsFree("", t.Ports); err != nil {
+				return nil, fmt.Errorf("deploy ports: %w", err)
+			}
+			if t.Network == "none" && (len(t.Ports) > 0 || t.Firewall != nil) {
+				return nil, errors.New("deploy: ports and a firewall need a network")
+			}
+			if t.Firewall != nil {
+				if err := t.Firewall.normalize(); err != nil {
+					return nil, fmt.Errorf("deploy firewall: %w", err)
+				}
+			}
+			// Hashes the password now: the deploy is kept in the VM's meta.
+			if err := validateCloudInit(t.CloudInit, img, false); err != nil {
+				return nil, fmt.Errorf("deploy cloud-init: %w", err)
 			}
 		}
 		o.Deploy.State, o.Deploy.Error, o.Deploy.VM = "installing", "", ""
@@ -929,9 +954,16 @@ func (m *Manager) FinishDeploy(ctx context.Context, id string) (*Deploy, error) 
 	}
 	if t := d.Target; t != nil {
 		vm.setDeploy(func(d *Deploy) { d.State = "creating" })
-		co := CreateOptions{Image: d.Image, Name: t.Name, RAM: t.RAM, CPUs: t.CPUs, Network: t.Network, Pinned: t.Pinned}
-		if t.TTL != "" {
-			co.TTL, _ = time.ParseDuration(t.TTL)
+		co := CreateOptions{Image: d.Image, Name: t.Name, RAM: t.RAM, CPUs: t.CPUs, Network: t.Network, Pinned: t.Pinned,
+			Owner: vm.Owner, Firewall: t.Firewall, CloudInit: t.CloudInit}
+		if t.TTL != "" && t.TTL != "none" {
+			co.TTL, _ = ParseDuration(t.TTL)
+		}
+		// Ports another VM took meanwhile are left out.
+		if err := m.portsFree(vm.ID, t.Ports); err != nil {
+			m.cfg.Log.Warn("deploy: no forwarded ports", "vm", id, "err", err)
+		} else {
+			co.Ports = t.Ports
 		}
 		nvm, err := m.Create(ctx, co)
 		if err != nil {
@@ -974,7 +1006,7 @@ func (m *Manager) followDeploy(vm *VM) {
 		return
 	}
 	title := fmt.Sprintf("Install of %s as image %s", vm.ISO, d.Image)
-	m.StartTask("iso_deploy", vm.ID, title, func(ctx context.Context, t *TaskRun) (any, error) {
+	m.StartTask(withOwner(context.Background(), vm.Owner), "iso_deploy", vm.ID, title, func(ctx context.Context, t *TaskRun) (any, error) {
 		how := "through the VM's display; power the guest off when done (or deploy_finish)"
 		if vm.OS == "windows" {
 			how = "unattended (20 to 60 minutes)"

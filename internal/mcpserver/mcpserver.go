@@ -170,6 +170,7 @@ func New(mgr *vmm.Manager, bld *build.Builder, bis *bisect.Bisector, al *audit.L
 	s.registerBackupTools()
 	s.registerNetTools()
 	s.registerAuthTools()
+	s.registerAccess()
 	s.registerProfiles()
 	s.registerPageWalk()
 	s.registerGuide()
@@ -191,8 +192,12 @@ func addTool[In, Out any](s *Server, t *mcp.Tool, h mcp.ToolHandlerFor[In, Out])
 			}
 		}
 		id, err := s.identity(req)
-		if err == nil && id != nil && !auth.Allowed(id.Role, t.Name, t.Annotations != nil && t.Annotations.ReadOnlyHint) {
+		readOnly := t.Annotations != nil && t.Annotations.ReadOnlyHint
+		if err == nil && id != nil && !auth.Allowed(id.Role, t.Name, readOnly) {
 			err = fmt.Errorf("%w: %s (%s) may not call %s", auth.ErrDenied, id.User, id.Role, t.Name)
+		}
+		if err == nil && id != nil {
+			err = s.checkVMs(id, t.Name, readOnly, args)
 		}
 		user := ""
 		if id != nil {
@@ -212,7 +217,7 @@ func addTool[In, Out any](s *Server, t *mcp.Tool, h mcp.ToolHandlerFor[In, Out])
 			if m, ok := args.(map[string]any); ok {
 				vmID, _ = m["vm_id"].(string)
 			}
-			callID = s.Activity.Start(t.Name, session, vmID, args)
+			callID = s.Activity.Start(t.Name, session, user, vmID, args)
 		}
 		res, out, err := h(ctx, req, in)
 		if s.Activity != nil {
@@ -248,8 +253,9 @@ func (s *Server) identity(req *mcp.CallToolRequest) (*auth.Identity, error) {
 			if m, ok := req.Params.GetMeta()[UIUserMeta].(map[string]any); ok {
 				name, _ := m["user"].(string)
 				role, _ := m["role"].(string)
+				all, _ := m["all_vms"].(bool)
 				if name != "" && auth.Role(role).Valid() {
-					return &auth.Identity{User: name, Role: auth.Role(role), Via: "session"}, nil
+					return &auth.Identity{User: name, Role: auth.Role(role), Via: "session", AllVMs: all}, nil
 				}
 			}
 		}
@@ -829,7 +835,7 @@ func (s *Server) register() {
 	addTool(s, &mcp.Tool{Name: "vm_list", Description: "List VMs managed by qfa.", Annotations: ro},
 		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, vmListOut, error) {
 			out := vmListOut{VMs: []vmm.Meta{}}
-			for _, vm := range s.mgr.List() {
+			for _, vm := range s.visibleVMs(ctx) {
 				out.VMs = append(out.VMs, vm.Meta)
 			}
 			return nil, out, nil

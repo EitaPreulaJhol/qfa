@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"qfa/internal/auth"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -71,6 +72,53 @@ type Config struct {
 	System func() any
 	// Tools, if set, runs the MCP tools from the UI (mcpserver's UITools).
 	Tools Tools
+	// Access, if set, decides who uses which VM (mcpserver's per-VM access).
+	Access Access
+}
+
+// Access is per-VM access control (the identity is in ctx).
+type Access interface {
+	MayUse(ctx context.Context, vmID string, need auth.Role) error
+	TaskVisible(ctx context.Context, t *vmm.Task) bool
+}
+
+// mayUse checks the signed-in user may look at the VM (GET) or act on it
+// (anything else, and the VNC display, which takes the keyboard).
+func (u *ui) mayUse(w http.ResponseWriter, r *http.Request, id string) bool {
+	if u.cfg.Access == nil {
+		return true
+	}
+	need := auth.Viewer
+	if r.Method != http.MethodGet || r.Header.Get("Upgrade") != "" {
+		need = auth.Operator
+	}
+	if err := u.cfg.Access.MayUse(r.Context(), id, need); err != nil {
+		code := http.StatusForbidden
+		if !errors.Is(err, auth.ErrDenied) {
+			code = http.StatusNotFound
+		}
+		http.Error(w, err.Error(), code)
+		return false
+	}
+	return true
+}
+
+// mine reports whether an activity entry is the signed-in user's: its own
+// call, or one on a VM it owns. Admins and all_vms users see all.
+func (u *ui) mine(ctx context.Context, c activity.Call) bool {
+	id := auth.From(ctx)
+	if id == nil || id.Everything() || c.User == id.User {
+		return true
+	}
+	if c.VMID == "" {
+		return false
+	}
+	vm, err := u.cfg.Manager.Get(c.VMID)
+	if err != nil {
+		return false
+	}
+	owner, _ := vm.Access()
+	return owner == id.User
 }
 
 // Tools lists and calls the MCP tools in process.
@@ -292,7 +340,7 @@ func remoteAddr(r *http.Request) string {
 func (u *ui) me(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"access_control": u.cfg.Auth.Enabled()}
 	if id := auth.From(r.Context()); id != nil {
-		out["user"], out["role"], out["via"] = id.User, id.Role, id.Via
+		out["user"], out["role"], out["via"], out["all_vms"] = id.User, id.Role, id.Via, id.AllVMs
 	}
 	writeJSON(w, out)
 }
@@ -398,6 +446,9 @@ func (u *ui) overview(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	vms := u.cfg.Manager.List()
+	if u.cfg.Access != nil {
+		vms = slices.DeleteFunc(vms, func(vm *vmm.VM) bool { return u.cfg.Access.MayUse(r.Context(), vm.ID, auth.Viewer) != nil })
+	}
 	out := overviewOut{Time: time.Now().UTC(), Host: hostInfo(u.cfg.Root), VMs: make([]vmView, len(vms))}
 	if u.cfg.System != nil {
 		out.System = u.cfg.System()
@@ -418,7 +469,11 @@ func (u *ui) overview(w http.ResponseWriter, r *http.Request) {
 		builds[i].LogTail = ""
 	}
 	out.Builds = builds[:min(len(builds), 15)]
-	out.Tasks = u.cfg.Manager.Tasks("", false, 12)
+	out.Tasks = u.cfg.Manager.Tasks("", false, 0)
+	if u.cfg.Access != nil {
+		out.Tasks = slices.DeleteFunc(out.Tasks, func(t vmm.Task) bool { return !u.cfg.Access.TaskVisible(r.Context(), &t) })
+	}
+	out.Tasks = out.Tasks[:min(len(out.Tasks), 12)]
 	writeJSON(w, out)
 }
 
@@ -582,7 +637,9 @@ func (u *ui) activityStream(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if send("backlog", u.cfg.Activity.Recent(200)) != nil {
+	ctx := r.Context()
+	backlog := slices.DeleteFunc(u.cfg.Activity.Recent(200), func(c activity.Call) bool { return !u.mine(ctx, c) })
+	if send("backlog", backlog) != nil {
 		return
 	}
 	tick := time.NewTicker(keepalive)
@@ -592,6 +649,9 @@ func (u *ui) activityStream(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case c := <-ch:
+			if !u.mine(ctx, c) {
+				continue
+			}
 			if send("call", c) != nil {
 				return
 			}
@@ -638,6 +698,9 @@ func (u *ui) timeline(w http.ResponseWriter, r *http.Request) {
 }
 
 func (u *ui) getVM(w http.ResponseWriter, r *http.Request) *vmm.VM {
+	if !u.mayUse(w, r, r.PathValue("id")) {
+		return nil
+	}
 	vm, err := u.cfg.Manager.Get(r.PathValue("id"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
@@ -715,7 +778,7 @@ func (u *ui) serialSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err = con.Write([]byte(in.Text))
-	u.record("serial_send", vm.ID, map[string]any{"text": in.Text}, err)
+	u.record(r.Context(), "serial_send", vm.ID, map[string]any{"text": in.Text}, err)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -757,6 +820,9 @@ func (u *ui) eventStream(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------- actions
 
 func (u *ui) screen(w http.ResponseWriter, r *http.Request) {
+	if !u.mayUse(w, r, r.PathValue("id")) {
+		return
+	}
 	png, err := u.cfg.Manager.Screenshot(r.Context(), r.PathValue("id"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
@@ -769,16 +835,23 @@ func (u *ui) screen(w http.ResponseWriter, r *http.Request) {
 
 // record puts something a person did in the UI into the activity feed,
 // next to the agents' tool calls (session "web-ui").
-func (u *ui) record(what, vmID string, args any, err error) {
+func (u *ui) record(ctx context.Context, what, vmID string, args any, err error) {
 	if u.cfg.Activity == nil {
 		return
 	}
-	id := u.cfg.Activity.Start("ui:"+what, "web-ui", vmID, args)
+	user := ""
+	if who := auth.From(ctx); who != nil {
+		user = who.User
+	}
+	id := u.cfg.Activity.Start("ui:"+what, "web-ui", user, vmID, args)
 	u.cfg.Activity.Finish(id, "", err)
 }
 
 func (u *ui) action(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !u.mayUse(w, r, id) {
+		return
+	}
 	var in struct {
 		Action string `json:"action"`
 		TTL    string `json:"ttl,omitempty"` // action "ttl": e.g. 24h, 3d, none
@@ -788,7 +861,7 @@ func (u *ui) action(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var err error
-	defer func() { u.record(in.Action, id, nil, err) }()
+	defer func() { u.record(r.Context(), in.Action, id, nil, err) }()
 	switch in.Action {
 	case "pin", "unpin", "ttl":
 		var ttl *time.Duration
@@ -885,7 +958,7 @@ func (u *ui) gcRun(w http.ResponseWriter, r *http.Request) {
 	dry := r.Method != http.MethodPost
 	rep, err := u.cfg.GC.Run(r.Context(), gc.Options{OlderThan: age, DryRun: dry})
 	if !dry {
-		u.record("gc", "", map[string]any{"older_than": age.String()}, err)
+		u.record(r.Context(), "gc", "", map[string]any{"older_than": age.String()}, err)
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -910,7 +983,7 @@ func (u *ui) leftovers(w http.ResponseWriter, r *http.Request) {
 func (u *ui) removeLeftover(w http.ResponseWriter, r *http.Request) {
 	kind, id := r.PathValue("kind"), r.PathValue("id")
 	err := u.cfg.Manager.RemoveLeftover(r.Context(), kind, id)
-	u.record("prune-"+kind, id, nil, err)
+	u.record(r.Context(), "prune-"+kind, id, nil, err)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return

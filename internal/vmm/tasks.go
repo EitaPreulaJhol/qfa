@@ -27,6 +27,7 @@ type Task struct {
 	ID       string     `json:"id"`
 	Kind     string     `json:"kind"`
 	VM       string     `json:"vm,omitempty"`
+	User     string     `json:"user,omitempty"` // who started it (access control on)
 	Title    string     `json:"title"`
 	State    string     `json:"state"` // queued, running, done, failed, cancelled
 	Progress float64    `json:"progress"`
@@ -156,9 +157,10 @@ func (m *Manager) persistTasks() {
 }
 
 // StartTask runs fn as a task in the background and returns it at once.
-func (m *Manager) StartTask(kind, vm, title string, fn func(ctx context.Context, t *TaskRun) (any, error)) *Task {
-	t := m.newTask(kind, vm, title)
-	go m.runTask(context.Background(), t, fn)
+// ctx gives who starts it; the task outlives it.
+func (m *Manager) StartTask(ctx context.Context, kind, vm, title string, fn func(ctx context.Context, t *TaskRun) (any, error)) *Task {
+	t := m.newTask(kind, vm, title, ownerOf(ctx))
+	go m.runTask(context.WithoutCancel(ctx), t, fn)
 	v := t.view(0)
 	return &v
 }
@@ -166,7 +168,7 @@ func (m *Manager) StartTask(kind, vm, title string, fn func(ctx context.Context,
 // RunTask runs fn as a task and waits for it (the caller's ctx cancels it
 // too): the operation shows in the task list while the caller waits.
 func (m *Manager) RunTask(ctx context.Context, kind, vm, title string, fn func(ctx context.Context, t *TaskRun) (any, error)) (any, error) {
-	t := m.newTask(kind, vm, title)
+	t := m.newTask(kind, vm, title, ownerOf(ctx))
 	m.runTask(ctx, t, fn)
 	v := t.view(0)
 	if v.State != "done" {
@@ -175,8 +177,8 @@ func (m *Manager) RunTask(ctx context.Context, kind, vm, title string, fn func(c
 	return v.Result, nil
 }
 
-func (m *Manager) newTask(kind, vm, title string) *TaskRun {
-	t := &TaskRun{Task: Task{ID: newID(), Kind: kind, VM: vm, Title: title, State: "running", Started: time.Now().UTC()}, done: make(chan struct{})}
+func (m *Manager) newTask(kind, vm, title, user string) *TaskRun {
+	t := &TaskRun{Task: Task{ID: newID(), Kind: kind, VM: vm, User: user, Title: title, State: "running", Started: time.Now().UTC()}, done: make(chan struct{})}
 	b := &m.tasks
 	b.mu.Lock()
 	m.loadTasks()

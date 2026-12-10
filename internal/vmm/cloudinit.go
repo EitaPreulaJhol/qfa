@@ -271,7 +271,7 @@ func (m *Manager) ImportImage(ctx context.Context, o ImportOptions) (*Task, erro
 	if _, err := os.Stat(m.imagePath(o.Name, ".qcow2")); err == nil {
 		return nil, fmt.Errorf("image %q already exists", o.Name)
 	}
-	return m.StartTask("image_import", "", "Import of image "+o.Name, func(ctx context.Context, t *TaskRun) (any, error) {
+	return m.StartTask(ctx, "image_import", "", "Import of image "+o.Name, func(ctx context.Context, t *TaskRun) (any, error) {
 		return m.importImage(ctx, t, o)
 	}), nil
 }

@@ -88,7 +88,7 @@ func (u *UITools) Call(ctx context.Context, name string, args json.RawMessage) (
 	p := &mcp.CallToolParams{Name: name, Arguments: a}
 	// The signed-in user (webui puts it in ctx): the tools check its role.
 	if id := auth.From(ctx); id != nil {
-		p.Meta = mcp.Meta{UIUserMeta: map[string]any{"user": id.User, "role": string(id.Role)}}
+		p.Meta = mcp.Meta{UIUserMeta: map[string]any{"user": id.User, "role": string(id.Role), "all_vms": id.AllVMs}}
 	}
 	return cs.CallTool(ctx, p)
 }

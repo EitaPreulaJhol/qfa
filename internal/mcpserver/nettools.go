@@ -124,7 +124,7 @@ func (s *Server) registerNetTools() {
 	addTool(s, &mcp.Tool{Name: "network_status", Description: "Every VM's network: mode (none, nat, isolated), the container's address, the NICs with MACs and the guest's addresses (from its guest agent), forwarded ports and the firewall's state.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
 		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, networkOut, error) {
-			vms := s.mgr.List()
+			vms := s.visibleVMs(ctx)
 			out := networkOut{VMs: make([]netVM, len(vms))}
 			var wg sync.WaitGroup
 			for i, vm := range vms {

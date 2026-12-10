@@ -14,6 +14,7 @@ type Call struct {
 	Time       time.Time `json:"time"`
 	Tool       string    `json:"tool"`
 	Session    string    `json:"session,omitempty"`
+	User       string    `json:"user,omitempty"` // access control on: who called
 	VMID       string    `json:"vm_id,omitempty"`
 	Args       any       `json:"args,omitempty"`
 	State      string    `json:"state"`
@@ -35,10 +36,10 @@ type Log struct {
 func New(max int) *Log { return &Log{max: max, subs: map[chan Call]struct{}{}} }
 
 // Start records a call that has just begun and returns its id.
-func (l *Log) Start(tool, session, vmID string, args any) int64 {
+func (l *Log) Start(tool, session, user, vmID string, args any) int64 {
 	l.mu.Lock()
 	l.seq++
-	c := Call{ID: l.seq, Time: time.Now().UTC(), Tool: tool, Session: session, VMID: vmID, Args: args, State: "running"}
+	c := Call{ID: l.seq, Time: time.Now().UTC(), Tool: tool, Session: session, User: user, VMID: vmID, Args: args, State: "running"}
 	l.calls = append(l.calls, c)
 	if len(l.calls) > l.max {
 		l.calls = append([]Call(nil), l.calls[len(l.calls)-l.max:]...)

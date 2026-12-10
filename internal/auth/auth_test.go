@@ -115,3 +115,26 @@ func TestAllowed(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func TestVMRole(t *testing.T) {
+	op := &Identity{User: "ops", Role: Operator}
+	vw := &Identity{User: "vic", Role: Viewer}
+	shares := map[string]string{"vic": "operator", "ops": "viewer"}
+	for _, c := range []struct {
+		id    *Identity
+		owner string
+		want  Role
+	}{
+		{nil, "x", Admin},
+		{&Identity{User: "root", Role: Admin}, "x", Admin},
+		{op, "ops", Operator},
+		{op, "x", Viewer}, // shared as viewer
+		{vw, "x", Viewer}, // shared as operator, but a viewer
+		{&Identity{User: "z", Role: Operator}, "x", ""},
+		{&Identity{User: "z", Role: Operator, AllVMs: true}, "x", Operator},
+	} {
+		if got := c.id.VMRole(c.owner, shares); got != c.want {
+			t.Errorf("%+v on %s: %q, want %q", c.id, c.owner, got, c.want)
+		}
+	}
+}

@@ -11,7 +11,7 @@ import { vmNetPanel, deployBar } from './manage.js';
 import { newVMPage } from './wizard.js';
 import { storagePage, vmHardwarePanel, vmOptionsPanel } from './admin.js';
 import { tasksPage, vmBackupPanel, metricsPanel } from './ops.js';
-import { networkPage, vmPortsPanel, vmFirewallPanel, vmCloudInitPanel } from './net.js';
+import { networkPage, vmPortsPanel, vmFirewallPanel, vmCloudInitPanel, vmAccessPanel } from './net.js';
 import { usersPage } from './users.js';
 
 // A VM whose container is not running is "stopped", whatever QEMU last said.
@@ -444,7 +444,8 @@ function overviewPage(box) {
       });
       return el('tr', { class: selected.has(v.id) ? 'is-selected' : null },
         cell('Select', pick, 'hpsm-grid-check'),
-        cell('Name', el('a', { href: hashFor(`vm:${v.id}`), text: v.name || v.id })),
+        cell('Name', el('a', { href: hashFor(`vm:${v.id}`), text: v.name || v.id }),
+          state.me.access_control && v.owner && v.owner !== state.me.user ? el('span', { class: 'dl-note', text: ` · ${v.owner}`, title: `Owner: ${v.owner}` }) : null),
         cell('ID', v.id, 'mono'),
         cell('Image', v.image),
         cell('Status', status(vmState(v))),
@@ -739,6 +740,7 @@ function vmPage(box, id) {
   const ci = vmCloudInitPanel(id, vmByID, refresh);
   const graphs = metricsPanel(id, () => vmByID(id)?.network);
   cleanups.push(graphs.hide);
+  const acl = state.me.access_control ? vmAccessPanel(id, vmByID, state.me) : null;
 
   const tb = tabs('vm', [
     { id: 'console', label: 'Display and console', content: [disp.root, ser.root] },
@@ -753,6 +755,7 @@ function vmPage(box, id) {
     { id: 'firewall', label: 'Firewall', pad: true, content: fw.root, onShow: fw.load },
     { id: 'cloudinit', label: 'Cloud-Init', pad: true, content: ci.root, onShow: ci.load },
     { id: 'options', label: 'Options', pad: true, content: opts.root, onShow: opts.load },
+    acl && { id: 'permissions', label: 'Permissions', pad: true, content: acl.root, onShow: acl.load },
     { id: 'tools', label: 'Tools', pad: true, render: (p) => p.append(vmToolsPanel(id)) },
   ]);
   box.append(head.root, toolbar, summary, notice, dep.root, tb.root);
@@ -1079,7 +1082,8 @@ async function loadMe() {
 }
 
 openActivity();
-loadMe();
+// Who is signed in first: pages depend on it (a VM's Permissions tab).
+await loadMe();
 refresh();
 setInterval(() => { if (!document.hidden) refresh(); }, 3000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
