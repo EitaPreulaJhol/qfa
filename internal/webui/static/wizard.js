@@ -558,7 +558,7 @@ function wizard(overview, go) {
         ? (d.error ? status(`download failed: ${d.error}`, 'red') : status(`downloading ${d.total ? Math.floor((100 * d.bytes) / d.total) : '…'}%`, 'blue'))
         : status(it.distro || it.os, it.os === 'windows' ? 'blue' : it.os === 'linux' ? 'green' : 'gray');
       return el('tr', { class: isoPick === it.name ? 'is-selected' : null },
-        cell('Use', pick), cell('Name', it.name, 'mono'), cell('Detected', detected),
+        cell('Use', pick), cell('Name', [el('span', { class: 'mono', text: it.name }), it.owner ? el('span', { class: 'dl-note', text: ` · ${it.owner}`, title: `Owner: ${it.owner}` }) : null]), cell('Detected', detected),
         cell('Size', fmtBytes(d ? d.bytes : it.size_bytes), 'num'), cell('Actions', del));
     }) : [emptyRow(ig, 'No ISOs yet: upload one or download it from a URL.')]));
     ig.foot.replaceChildren(el('span', { text: showing(isos.length) }));

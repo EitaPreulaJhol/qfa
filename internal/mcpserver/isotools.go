@@ -61,13 +61,20 @@ func (s *Server) registerISOTools() {
 		})
 	addTool(s, &mcp.Tool{Name: "iso_fetch", Description: "Download an installation ISO into qfa's store in the background; iso_list shows the progress, then the ISO."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in isoFetchIn) (*mcp.CallToolResult, okOut, error) {
-			if err := s.mgr.FetchISO(in.URL, in.Name); err != nil {
+			if err := s.mgr.FetchISO(ctx, in.URL, in.Name); err != nil {
 				return nil, okOut{}, err
 			}
 			return nil, okOut{OK: true}, nil
 		})
 	addTool(s, &mcp.Tool{Name: "iso_delete", Description: "Delete an ISO from qfa's store (not one a VM boots).", Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)}},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in isoRef) (*mcp.CallToolResult, okOut, error) {
+			iso, err := s.mgr.ISOInfo(in.Name)
+			if err != nil {
+				return nil, okOut{}, err
+			}
+			if err := mayChange(ctx, "ISO", in.Name, iso.Owner); err != nil {
+				return nil, okOut{}, err
+			}
 			if err := s.mgr.DeleteISO(in.Name); err != nil {
 				return nil, okOut{}, err
 			}

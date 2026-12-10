@@ -103,6 +103,15 @@ func (u *ui) mayUse(w http.ResponseWriter, r *http.Request, id string) bool {
 	return true
 }
 
+// admin refuses host-wide cleanups to all but admins (access control on).
+func (u *ui) admin(w http.ResponseWriter, r *http.Request, what string) bool {
+	if id := auth.From(r.Context()); id != nil && id.Role != auth.Admin {
+		http.Error(w, "permission denied: only admins "+what, http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
 // mine reports whether an activity entry is the signed-in user's: its own
 // call, or one on a VM it owns. Admins and all_vms users see all.
 func (u *ui) mine(ctx context.Context, c activity.Call) bool {
@@ -939,6 +948,9 @@ func (u *ui) action(w http.ResponseWriter, r *http.Request) {
 // gcRun previews (GET) or runs (POST) a cleanup of old builds and
 // bisections; ?older_than= overrides the server's age.
 func (u *ui) gcRun(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && !u.admin(w, r, "clean up") {
+		return
+	}
 	if u.cfg.GC == nil {
 		http.Error(w, "gc is not configured", http.StatusNotFound)
 		return
@@ -981,6 +993,9 @@ func (u *ui) leftovers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (u *ui) removeLeftover(w http.ResponseWriter, r *http.Request) {
+	if !u.admin(w, r, "remove leftovers") {
+		return
+	}
 	kind, id := r.PathValue("kind"), r.PathValue("id")
 	err := u.cfg.Manager.RemoveLeftover(r.Context(), kind, id)
 	u.record(r.Context(), "prune-"+kind, id, nil, err)
@@ -1127,7 +1142,7 @@ func (u *ui) toolCall(w http.ResponseWriter, r *http.Request) {
 // isoUpload stores an installation ISO sent as the request body (the
 // browser's File, streamed: no size limit but the disk's).
 func (u *ui) isoUpload(w http.ResponseWriter, r *http.Request) {
-	iso, err := u.cfg.Manager.SaveISO(r.PathValue("name"), r.Body, r.ContentLength)
+	iso, err := u.cfg.Manager.SaveISO(r.Context(), r.PathValue("name"), r.Body, r.ContentLength)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, vmm.ErrQuota) {

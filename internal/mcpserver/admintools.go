@@ -84,10 +84,25 @@ func (s *Server) registerAdminTools() {
 				if out.Images == nil {
 					out.Images = []vmm.ImageInfo{}
 				}
-			case "delete":
-				err = s.mgr.DeleteImage(in.Name)
-			case "rename":
-				err = s.mgr.RenameImage(in.Name, in.To)
+				for i := range out.Images {
+					out.Images[i].UsedBy = slices.DeleteFunc(out.Images[i].UsedBy, func(v string) bool { return !s.sees(ctx, v) })
+				}
+			case "delete", "rename", "update":
+				var owner string
+				if owner, err = s.mgr.ImageOwner(ctx, in.Name); err == nil {
+					err = mayChange(ctx, "image", in.Name, owner)
+				}
+				if err != nil {
+					break
+				}
+				switch in.Action {
+				case "delete":
+					err = s.mgr.DeleteImage(in.Name)
+				case "rename":
+					err = s.mgr.RenameImage(in.Name, in.To)
+				default:
+					out.Image, err = s.mgr.UpdateImage(ctx, in.Name, vmm.ImageUpdate{Description: in.Description, CloudInit: in.CloudInit})
+				}
 			case "copy":
 				title := "Copy of image " + in.Name + " to " + in.To
 				fn := func(ctx context.Context, _ *vmm.TaskRun) (any, error) {
@@ -104,8 +119,6 @@ func (s *Server) registerAdminTools() {
 					desc = *in.Description
 				}
 				out.Task, err = s.mgr.ImportImage(ctx, vmm.ImportOptions{URL: in.URL, Name: in.Name, OS: in.OS, Description: desc})
-			case "update":
-				out.Image, err = s.mgr.UpdateImage(ctx, in.Name, vmm.ImageUpdate{Description: in.Description, CloudInit: in.CloudInit})
 			default:
 				err = errors.New("action must be list, delete, rename, copy, update or import")
 			}

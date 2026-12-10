@@ -153,6 +153,10 @@ func (m *Manager) CopyImage(ctx context.Context, name, to string) error {
 		var meta map[string]any
 		if json.Unmarshal(b, &meta) == nil {
 			meta["name"], meta["file"] = to, to+".qcow2"
+			delete(meta, "owner")
+			if o := ownerOf(ctx); o != "" {
+				meta["owner"] = o
+			}
 			if b, err = json.MarshalIndent(meta, "", "  "); err == nil {
 				_ = os.WriteFile(m.imagePath(to, ".json"), append(b, '\n'), 0o644)
 			}

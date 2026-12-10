@@ -114,7 +114,7 @@ export function storagePage(box0, { go }) {
         run(`Image ${im.name} deleted.`, () => callTool('image_manage', { action: 'delete', name: im.name }));
       });
       return el('tr', {},
-        cell('Name', im.name, 'mono'),
+        cell('Name', [el('span', { class: 'mono', text: im.name }), im.owner ? el('span', { class: 'dl-note', text: ` · ${im.owner}`, title: `Owner: ${im.owner}` }) : null]),
         cell('OS', [im.os, im.stealth ? 'stealth' : null, im.boot_mode && im.boot_mode !== im.os ? `boots ${im.boot_mode}` : null].filter(Boolean).join(', ')),
         cell('Virtual size', fmtBytes(im.virtual_size_bytes), 'num'),
         cell('On disk', fmtBytes(im.file_bytes), 'num'),
@@ -149,7 +149,7 @@ export function storagePage(box0, { go }) {
       });
       const dl = s.download;
       return el('tr', {},
-        cell('Name', s.name, 'mono'),
+        cell('Name', [el('span', { class: 'mono', text: s.name }), s.owner ? el('span', { class: 'dl-note', text: ` · ${s.owner}`, title: `Owner: ${s.owner}` }) : null]),
         cell('Detected', dl ? status(`downloading ${dl.total ? Math.round((100 * dl.done) / dl.total) : '?'}%`, 'blue') : status(s.distro || s.os, s.os === 'other' ? 'gray' : 'green')),
         cell('Label', s.label || '—', 'mono'),
         cell('Size', fmtBytes(s.size_bytes), 'num'),

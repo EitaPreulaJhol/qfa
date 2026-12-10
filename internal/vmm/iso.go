@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -107,6 +108,9 @@ type ISO struct {
 	Suggest ISOSuggestion `json:"suggest"`
 	// Download: an ISO still being fetched (FetchISO).
 	Download *ISODownload `json:"download,omitempty"`
+	// Owner: who uploaded or fetched it (access control on); only the
+	// owner and admins delete it.
+	Owner string `json:"owner,omitempty"`
 }
 
 // ISOSuggestion is what an install of the ISO gets by default.
@@ -182,6 +186,10 @@ func (m *Manager) ISOs() ([]ISO, error) {
 		}
 	}
 	isoMu.Unlock()
+	owners := m.isoOwners()
+	for i := range out {
+		out[i].Owner = owners[out[i].Name]
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Modified.After(out[j].Modified) })
 	return out, nil
 }
@@ -197,6 +205,7 @@ func (m *Manager) ISOInfo(name string) (*ISO, error) {
 		return nil, fmt.Errorf("ISO %q not found", name)
 	}
 	iso, err := m.inspectISO(name, fi)
+	iso.Owner = m.isoOwners()[name]
 	return &iso, err
 }
 
@@ -229,7 +238,7 @@ func (m *Manager) inspectISO(name string, fi os.FileInfo) (ISO, error) {
 }
 
 // SaveISO stores an uploaded ISO (r, size bytes when known) under name.
-func (m *Manager) SaveISO(name string, r io.Reader, size int64) (*ISO, error) {
+func (m *Manager) SaveISO(ctx context.Context, name string, r io.Reader, size int64) (*ISO, error) {
 	p, err := m.ISOPath(name)
 	if err != nil {
 		return nil, err
@@ -265,12 +274,13 @@ func (m *Manager) SaveISO(name string, r io.Reader, size int64) (*ISO, error) {
 	if err := os.Rename(tmp, p); err != nil {
 		return nil, err
 	}
+	m.setISOOwner(name, ownerOf(ctx))
 	return m.ISOInfo(name)
 }
 
 // FetchISO downloads url into the store as name, in the background
 // (ISOs shows the progress).
-func (m *Manager) FetchISO(url, name string) error {
+func (m *Manager) FetchISO(ctx context.Context, url, name string) error {
 	if !strings.HasPrefix(url, "https://") && !strings.HasPrefix(url, "http://") {
 		return errors.New("url must be http(s)")
 	}
@@ -296,7 +306,7 @@ func (m *Manager) FetchISO(url, name string) error {
 	isoDownloads[name] = d
 	isoMu.Unlock()
 	go func() {
-		err := m.fetchISO(url, name, d)
+		err := m.fetchISO(context.WithoutCancel(ctx), url, name, d)
 		isoMu.Lock()
 		if err != nil {
 			d.Error = err.Error()
@@ -312,7 +322,7 @@ func (m *Manager) FetchISO(url, name string) error {
 	return nil
 }
 
-func (m *Manager) fetchISO(url, name string, d *ISODownload) error {
+func (m *Manager) fetchISO(ctx context.Context, url, name string, d *ISODownload) error {
 	resp, err := http.Get(url)
 	if err != nil {
 		return err
@@ -324,7 +334,7 @@ func (m *Manager) fetchISO(url, name string, d *ISODownload) error {
 	isoMu.Lock()
 	d.Total = resp.ContentLength
 	isoMu.Unlock()
-	_, err = m.SaveISO(name, &countingReader{r: resp.Body, d: d}, resp.ContentLength)
+	_, err = m.SaveISO(ctx, name, &countingReader{r: resp.Body, d: d}, resp.ContentLength)
 	return err
 }
 
@@ -356,7 +366,11 @@ func (m *Manager) DeleteISO(name string) error {
 	delete(isoDownloads, name)
 	delete(isoCache, name)
 	isoMu.Unlock()
-	return os.Remove(p)
+	if err := os.Remove(p); err != nil {
+		return err
+	}
+	m.setISOOwner(name, "")
+	return nil
 }
 
 // ------------------------------------------------------------ detection
@@ -898,11 +912,37 @@ func (vm *VM) installed() error {
 		}
 		return nil
 	}
-	fi, err := os.Stat(filepath.Join(disk, "data.qcow2"))
-	if err != nil || fi.Size() < 64<<20 {
+	src := filepath.Join(disk, "data.qcow2")
+	fi, err := os.Stat(src)
+	if err != nil || fi.Size() < 4<<20 {
 		return errors.New("the guest powered off with a nearly empty disk: nothing seems installed")
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if ok, err := bootable(ctx, src); err == nil && !ok {
+		return errors.New("the guest powered off with no partition table or boot sector on its disk: nothing seems installed")
+	}
 	return nil
+}
+
+// bootable reports whether a qcow2 disk starts with a partition table or
+// boot sector: an MBR's 0x55AA signature, or a GPT header.
+func bootable(ctx context.Context, qcow2 string) (bool, error) {
+	f, err := os.CreateTemp(filepath.Dir(qcow2), ".head-*")
+	if err != nil {
+		return false, err
+	}
+	tmp := f.Name()
+	f.Close()
+	defer os.Remove(tmp)
+	if out, err := exec.CommandContext(ctx, "qemu-img", "dd", "-f", "qcow2", "-O", "raw", "bs=512", "count=2", "if="+qcow2, "of="+tmp).CombinedOutput(); err != nil {
+		return false, fmt.Errorf("qemu-img dd: %v: %s", err, out)
+	}
+	b, err := os.ReadFile(tmp)
+	if err != nil || len(b) < 1024 {
+		return false, fmt.Errorf("the disk's first sectors: %v", err)
+	}
+	return b[510] == 0x55 && b[511] == 0xAA || string(b[512:520]) == "EFI PART", nil
 }
 
 func (vm *VM) deploy() *Deploy {

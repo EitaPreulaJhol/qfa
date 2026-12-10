@@ -80,6 +80,9 @@ type Image struct {
 	// CloudInit: a cloud image, whose first boot cloud-init configures
 	// (vm_cloudinit); images imported by URL are.
 	CloudInit bool `json:"cloud_init,omitempty"`
+	// Owner: the user who made the image (access control on); only the
+	// owner and admins change or delete it. None: admins only.
+	Owner string `json:"owner,omitempty"`
 }
 
 // Meta is the persisted description of a VM.

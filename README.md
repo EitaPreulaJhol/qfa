@@ -479,6 +479,14 @@ may do everything. With `QFA_AUTH=users` in `deploy/.env`, qfa has users:
   *Permissions* tab in the web UI shares it.
 - The activity feed shows each user their own calls and the calls on the
   VMs they own; admins and `all_vms` users see everything.
+- Images and ISOs belong to who made them (a copy, an import, a VM saved
+  as an image, an ISO deploy; an upload or download). Everyone sees and
+  uses them; only the owner or an admin renames, changes or deletes one,
+  and only admins those made before owners. Cleanups (`gc` other than a
+  dry run, removing leftovers) are for admins.
+- VMs made before VMs had owners show *no owner* to admins, and only
+  admins and `all_vms` users see them until an admin gives them to a user
+  (`vm_access owner=`, or the VM's *Permissions* tab).
 
 | Tool | What it does |
 |---|---|
@@ -553,7 +561,7 @@ destroyed. The target takes `vm_create`'s `ports`, `firewall` and
 `cloud_init` (checked when the install starts); cloud-init needs it in the
 installed system (Ubuntu Server has it, Debian's netinst does not). `auto` waits for the power-off, and only finishes if the
 install looks complete (dockurr's marker of a finished Windows install,
-or a disk with an OS's worth of data); otherwise the deploy is `failed`
+or a disk with a partition table or boot sector); otherwise the deploy is `failed`
 and the VM stays. `deploy_finish` saves it by hand at any time (an
 installer that reboots instead of powering off) and retries a failed
 deploy. Images made this way keep their virtio drivers: they are not

@@ -444,8 +444,10 @@ function overviewPage(box) {
       });
       return el('tr', { class: selected.has(v.id) ? 'is-selected' : null },
         cell('Select', pick, 'hpsm-grid-check'),
-        cell('Name', el('a', { href: hashFor(`vm:${v.id}`), text: v.name || v.id }),
-          state.me.access_control && v.owner && v.owner !== state.me.user ? el('span', { class: 'dl-note', text: ` · ${v.owner}`, title: `Owner: ${v.owner}` }) : null),
+        cell('Name', [el('a', { href: hashFor(`vm:${v.id}`), text: v.name || v.id }),
+          !state.me.access_control ? null
+            : v.owner ? (v.owner !== state.me.user ? el('span', { class: 'dl-note', text: ` · ${v.owner}`, title: `Owner: ${v.owner}` }) : null)
+              : el('span', { class: 'dl-note', text: ' · no owner', title: 'Made before VMs had owners: give it to a user in its Permissions tab' })]),
         cell('ID', v.id, 'mono'),
         cell('Image', v.image),
         cell('Status', status(vmState(v))),

@@ -91,6 +91,7 @@ func (m *Manager) CommitImage(ctx context.Context, id string, o CommitOptions) (
 		meta.Parent = "iso:" + vm.ISO
 	}
 	meta.Stealth = meta.Stealth || o.Stealth
+	meta.Owner = firstNonEmpty(ownerOf(ctx), vm.Owner)
 	if o.Agent != "" {
 		meta.Agent = o.Agent
 	}

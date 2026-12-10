@@ -196,3 +196,25 @@ func (s *Server) VisibleTasks(ctx context.Context, vm string, running bool, limi
 	}
 	return out
 }
+
+// mayChange checks the caller of ctx may change or delete an image or ISO:
+// admins, or its owner. One without an owner (made before owners, or
+// with access control off) only admins.
+func mayChange(ctx context.Context, kind, name, owner string) error {
+	id := auth.From(ctx)
+	switch {
+	case id == nil || id.Role == auth.Admin || owner != "" && owner == id.User:
+		return nil
+	case owner == "":
+		return fmt.Errorf("%w: %s %s has no owner: only admins change it", auth.ErrDenied, kind, name)
+	}
+	return fmt.Errorf("%w: %s %s is %s's: only they or an admin change it", auth.ErrDenied, kind, name, owner)
+}
+
+// adminOnly refuses host-wide cleanups to all but admins.
+func adminOnly(ctx context.Context, what string) error {
+	if id := auth.From(ctx); id != nil && id.Role != auth.Admin {
+		return fmt.Errorf("%w: only admins %s", auth.ErrDenied, what)
+	}
+	return nil
+}

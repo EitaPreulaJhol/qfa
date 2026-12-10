@@ -279,7 +279,7 @@ func (m *Manager) FirewallInfo(id string) (*FirewallState, error) {
 	case !vm.running():
 		st.Note = "applied when the VM starts"
 	case !hook:
-		st.Note = "the VM's container predates the firewall: stop the VM and save the firewall again"
+		st.Note = "the VM's container predates the firewall: saving it makes the container again (a running VM restarts)"
 	default:
 		want := (&f).rules(false)
 		sum := sha256.Sum256([]byte(want))
@@ -313,14 +313,28 @@ func (m *Manager) SetFirewall(ctx context.Context, id string, f Firewall) (*Fire
 		return nil, fmt.Errorf("a %s VM cannot be changed", vm.RR)
 	}
 	if !vm.NetHook {
-		// An older container: make it again, with the firewall hook.
+		// An older container: make it again, with the firewall hook. A
+		// running VM is shut down (ACPI) for that and started again.
+		restart := vm.running()
+		if restart {
+			vm.Events.Publish(events.Event{Class: events.ClassInfo, Type: "firewall", Source: "qfa", Detail: "the container predates the firewall: shutting the VM down to make it again"})
+			if err := m.Stop(ctx, id, false); err != nil {
+				return nil, fmt.Errorf("shut the VM down for its new container: %w", err)
+			}
+		}
 		v, release, err := m.stoppedVM(ctx, id, "the firewall")
 		if err != nil {
-			return nil, fmt.Errorf("%w (the VM's container predates the firewall: stop it first)", err)
-		}
-		defer release()
-		if err := m.rebuild(ctx, v, func(o *CreateOptions) { o.Firewall = &f }); err != nil {
 			return nil, err
+		}
+		err = m.rebuild(ctx, v, func(o *CreateOptions) { o.Firewall = &f })
+		release()
+		if err != nil {
+			return nil, err
+		}
+		if restart {
+			if err := m.Start(ctx, id); err != nil {
+				return nil, fmt.Errorf("firewall set, but the VM did not start again: %w", err)
+			}
 		}
 	} else {
 		vm.mu.Lock()

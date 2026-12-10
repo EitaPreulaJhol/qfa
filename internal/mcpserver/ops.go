@@ -109,6 +109,11 @@ func (s *Server) registerOps() {
 				age = 7 * 24 * time.Hour
 			}
 			dry := in.DryRun == nil || *in.DryRun
+			if !dry {
+				if err := adminOnly(ctx, "clean up (a dry run shows what would go)"); err != nil {
+					return nil, nil, err
+				}
+			}
 			r, err := s.GC.Run(ctx, gc.Options{OlderThan: age, DryRun: dry})
 			return nil, r, err
 		})

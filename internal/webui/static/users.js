@@ -181,7 +181,7 @@ function usersSection(me, reload) {
         reload();
       });
       return el('tr', { class: selected === u.name ? 'is-selected' : null },
-        cell('User', el('strong', { text: u.name }), self ? el('span', { class: 'dl-note', text: ' (you)' }) : null),
+        cell('User', [el('strong', { text: u.name }), self ? el('span', { class: 'dl-note', text: ' (you)' }) : null]),
         cell('Role', roleSel),
         cell('VMs', scope),
         cell('State', u.disabled ? status('disabled', 'gray') : status('enabled', 'green')),

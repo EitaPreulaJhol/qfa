@@ -1,12 +1,14 @@
 package vmm
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"qfa/internal/events"
 )
@@ -85,4 +87,48 @@ func (m *Manager) FormerAccess(vm string) (owner string, shares map[string]strin
 		return "", nil, false
 	}
 	return list[0].Meta.Owner, list[0].Meta.Shares, true
+}
+
+// isoOwners is who uploaded or fetched each ISO (isos/.owners.json).
+func (m *Manager) isoOwners() map[string]string {
+	out := map[string]string{}
+	if b, err := os.ReadFile(filepath.Join(m.cfg.Root, isoDir, ".owners.json")); err == nil {
+		_ = json.Unmarshal(b, &out)
+	}
+	return out
+}
+
+var isoOwnersMu sync.Mutex
+
+// setISOOwner records an ISO's owner ("": forgets it).
+func (m *Manager) setISOOwner(name, owner string) {
+	isoOwnersMu.Lock()
+	defer isoOwnersMu.Unlock()
+	o := m.isoOwners()
+	if owner == "" {
+		if _, ok := o[name]; !ok {
+			return
+		}
+		delete(o, name)
+	} else {
+		o[name] = owner
+	}
+	path := filepath.Join(m.cfg.Root, isoDir, ".owners.json")
+	if len(o) == 0 {
+		_ = os.Remove(path)
+		return
+	}
+	b, _ := json.MarshalIndent(o, "", "  ")
+	if err := os.WriteFile(path, append(b, '\n'), 0o644); err != nil {
+		m.cfg.Log.Warn("iso owners", "err", err)
+	}
+}
+
+// ImageOwner is an image's owner ("" none).
+func (m *Manager) ImageOwner(ctx context.Context, name string) (string, error) {
+	img, err := m.image(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	return img.Owner, nil
 }

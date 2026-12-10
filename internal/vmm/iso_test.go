@@ -2,7 +2,11 @@ package vmm
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -152,5 +156,37 @@ func TestISOEnvSerial(t *testing.T) {
 	isoEnv(env, "", CreateOptions{ISO: "l.iso", Install: InstallOptions{OS: "linux"}})
 	if env["SERIAL"] != "unix:/run/qfa/serial.sock,server=on,wait=off" || env["ARGUMENTS"] != "" {
 		t.Errorf("linux install env: %v", env)
+	}
+}
+
+func TestBootable(t *testing.T) {
+	if _, err := exec.LookPath("qemu-img"); err != nil {
+		t.Skip("no qemu-img")
+	}
+	dir := t.TempDir()
+	raw := filepath.Join(dir, "d.raw")
+	q := filepath.Join(dir, "d.qcow2")
+	for _, c := range []struct {
+		name string
+		head func(b []byte)
+		want bool
+	}{
+		{"blank", func([]byte) {}, false},
+		{"mbr", func(b []byte) { b[510], b[511] = 0x55, 0xAA }, true},
+		{"gpt", func(b []byte) { copy(b[512:], "EFI PART") }, true},
+	} {
+		b := make([]byte, 1<<20)
+		c.head(b)
+		if err := os.WriteFile(raw, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		os.Remove(q)
+		if out, err := exec.Command("qemu-img", "convert", "-f", "raw", "-O", "qcow2", raw, q).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		got, err := bootable(context.Background(), q)
+		if err != nil || got != c.want {
+			t.Errorf("%s: %v, %v; want %v", c.name, got, err, c.want)
+		}
 	}
 }
