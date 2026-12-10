@@ -34,7 +34,7 @@ COPY --from=crash /out-crash /usr/local/bin/crash
 COPY --from=crash /out-kcov /usr/local/lib/qfa/qfa-kcov
 ARG VOLATILITY_VERSION=2.28.2
 RUN apt-get update \
- && apt-get install -y --no-install-recommends qemu-utils gdb binutils ca-certificates python3-drgn python3-venv \
+ && apt-get install -y --no-install-recommends qemu-utils gdb binutils ca-certificates python3-drgn python3-venv xorriso xz-utils \
       libncursesw6 zlib1g liblzo2-2 libsnappy1v5 libzstd1 libgmp10 libmpfr6 \
  && python3 -m venv /opt/volatility3 \
  && /opt/volatility3/bin/pip install --no-cache-dir volatility3==${VOLATILITY_VERSION} capstone pycryptodome \

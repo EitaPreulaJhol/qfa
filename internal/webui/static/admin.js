@@ -7,7 +7,7 @@
 import { el, icon, fmtBytes, fmtDateTime, status, message, pageHead, grid, cell, emptyRow, showing, confirmDialog, promptDialog } from './kit.js';
 import { tabs, callTool } from './tools.js';
 import { row, check, text, num, select, box, fill } from './manage.js';
-import { backupsTab } from './ops.js';
+import { backupsTab, taskLog } from './ops.js';
 
 const running = (v) => ['running', 'restarting'].includes(v?.container_state);
 const label = (v) => (v ? `VM ${v.name || v.id}` : 'the VM');
@@ -16,7 +16,7 @@ const IMAGE_NAME = '[A-Za-z0-9][A-Za-z0-9._\\-]*';
 
 // whileStopped runs fn on a stopped VM: a running one is stopped first
 // (after a confirmation) and started again afterwards, whatever fn did.
-async function whileStopped(v, what, fn) {
+export async function whileStopped(v, what, fn) {
   const up = running(v);
   if (up && !(await confirmDialog(what, `Stop ${label(v)} (the guest is shut down, killed after 30 s), ${what.toLowerCase()} and start it again?`, 'Stop and change'))) return false;
   if (up) {
@@ -58,8 +58,23 @@ export function storagePage(box0, { go }) {
   const ig = grid('Images', [{ label: 'Name' }, { label: 'OS' }, { label: 'Virtual size', cls: 'num' }, { label: 'On disk', cls: 'num' },
     { label: 'Changed' }, { label: 'Used by' }, { label: 'Description' }, { label: 'Actions' }]);
   const iRefresh = btn('refresh', 'Refresh');
+  const importBtn = btn('cd', 'Import from URL…', { title: 'A disk image to download, e.g. a Linux cloud image (qcow2, raw .img): its VMs take cloud-init' });
+  importBtn.addEventListener('click', async () => {
+    const url = await promptDialog('Import image', 'URL of a disk image (a Linux cloud image: qcow2, raw .img or .xz), e.g. Debian\'s genericcloud qcow2:',
+      { ok: 'Next', pattern: 'https?://.+', placeholder: 'https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2', hint: 'Downloaded and converted by qfa, as a task.' });
+    if (!url) return;
+    const guess = (url.split('?')[0].split('/').pop() || '').toLowerCase().replace(/\.(xz|qcow2|img|raw)$/g, '').replace(/\.(qcow2|img|raw)$/, '').replace(/[^a-z0-9._-]+/g, '-');
+    const name = await promptDialog('Import image', 'Name of the new image:', { value: guess, ok: 'Import', pattern: IMAGE_NAME, hint: 'Letters, digits, . _ -' });
+    if (!name) return;
+    try {
+      const r = await callTool('image_manage', { action: 'import', url, name });
+      message('info', `Importing ${name}: see Tasks.`);
+      taskLog(r.task.id);
+    } catch (e) { message('error', `Import: ${e.message}`); }
+  });
   const iBar = el('div', { class: 'dl-panelbar' }, iRefresh,
     el('a', { class: 'dl-btn dl-btn--small', href: '#new', onclick: () => sessionStorage.setItem('qfa.tab.new', 'iso') }, icon('start'), 'Deploy from ISO…'),
+    importBtn,
     el('span', { class: 'dl-note', text: 'An image VMs are made from cannot be deleted or renamed: their disks are its overlays. Copy it to change it. VM → Options → Save as image makes one from a VM.' }));
   const run = runner(() => [iRefresh, ...ig.tbody.querySelectorAll('button')], () => loadImages());
   const loadImages = async () => {

@@ -72,6 +72,8 @@ Typical loop:
  image (Windows unattended), and a VM of it.
  vm_disk / vm_cdrom add disks and a CD drive, vm_options sets notes, tags, autostart and
  protection, vm_clone copies a stopped VM; image_manage and storage_status manage images and disk.
+ vm_ports forwards host ports to a guest, vm_firewall filters its traffic (live), network_status shows
+ every VM's network; image_manage action=import + vm_cloudinit make VMs of Linux cloud images.
  backup_create / backup_restore / backup_schedule back VMs up; long operations are tasks (task_info
  wait=...); vm_metrics is a VM's (or the host's) usage history.
  session_timeline exports a VM's session (calls, events, crashes) for a human.
@@ -163,6 +165,7 @@ func New(mgr *vmm.Manager, bld *build.Builder, bis *bisect.Bisector, al *audit.L
 	s.registerISOTools()
 	s.registerAdminTools()
 	s.registerBackupTools()
+	s.registerNetTools()
 	s.registerProfiles()
 	s.registerPageWalk()
 	s.registerGuide()
@@ -315,6 +318,8 @@ type createIn struct {
 	ISO          string              `json:"iso,omitempty" jsonschema:"instead of image: boot an installation ISO from iso_list onto a blank disk (disk_gib, default 64 for Windows, 32 otherwise; network default isolated). Windows ISOs install unattended (dockurr/windows); others through the VM's display (web UI). iso_list suggests every setting. The VM returns at once and installs meanwhile"`
 	Install      *vmm.InstallOptions `json:"install,omitempty" jsonschema:"ISO VMs: os (windows, linux or other; default detected) and, for Windows, agent (virtio guest tools + guest agent), debug (test signing, kd on COM2, kernel dumps), debuggers (kd.exe; needs network), user"`
 	Password     string              `json:"password,omitempty" jsonschema:"ISO VMs (Windows): the local admin's password (default admin)"`
+	CloudInit    *vmm.CloudInit      `json:"cloud_init,omitempty" jsonschema:"Linux cloud images: first-boot configuration (vm_cloudinit): user, password, ssh_keys, hostname, packages, runcmd"`
+	Ports        []vmm.PortMap       `json:"ports,omitempty" jsonschema:"host ports forwarded to the guest (vm_ports)"`
 	Deploy       *vmm.Deploy         `json:"deploy,omitempty" jsonschema:"ISO VMs: once installed, save the disk as image (deploy.image, a new image name) and optionally create deploy.target (name, ram, cpus, network, ttl, pinned) from it, destroying the ISO VM. auto: when the guest powers off (Windows installs power off when done); else deploy_finish"`
 }
 
@@ -716,7 +721,7 @@ func (s *Server) register() {
 			if err != nil {
 				return nil, createOut{}, err
 			}
-			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{TTL: ttl, Pinned: in.Pinned, Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, VBS: in.VBS, Stealth: in.Stealth, CPU: in.CPU, SecureBoot: in.SecureBoot, Record: in.Record, QemuBuild: in.QemuBuild, HotplugPorts: in.HotplugPorts, ISO: in.ISO, Install: installOf(in), Deploy: in.Deploy})
+			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{TTL: ttl, Pinned: in.Pinned, Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, VBS: in.VBS, Stealth: in.Stealth, CPU: in.CPU, SecureBoot: in.SecureBoot, Record: in.Record, QemuBuild: in.QemuBuild, HotplugPorts: in.HotplugPorts, ISO: in.ISO, Install: installOf(in), Deploy: in.Deploy, CloudInit: in.CloudInit, Ports: in.Ports})
 			if err != nil {
 				return nil, createOut{}, err
 			}

@@ -27,21 +27,20 @@ const taskState = (t) => {
 const taskDur = (t) => fmtDur((t.ended ? new Date(t.ended) : new Date()) - new Date(t.started));
 
 // taskLog shows a task's whole log in a dialog, following it while it runs.
-async function taskLog(id) {
+export async function taskLog(id) {
   const pre = el('pre', { class: 'dl-tasklog', tabIndex: 0 });
   const head = el('p', { class: 'dl-note' });
   const close = el('button', { type: 'button', class: 'dl-btn', text: 'Close' });
-  const dlg = el('dialog', { class: 'hpsm-modal' },
-    el('div', { class: 'hpsm-modal__box hpsm-modal__box--wide' },
-      el('div', { class: 'hpsm-modal__title', text: 'Task log' }),
-      el('div', { class: 'hpsm-modal__body hpsm-modal__body--stack' }, head, pre),
-      el('div', { class: 'hpsm-modal__actions' }, close)));
+  const dlg = el('dialog', { class: 'hpsm-modal__box hpsm-modal__box--wide', 'aria-label': 'Task log' },
+    el('h1', { class: 'hpsm-modal__head', text: 'Task log' }),
+    el('div', { class: 'hpsm-modal__body hpsm-modal__body--stack' }, head, pre),
+    el('div', { class: 'hpsm-modal__actions' }, close));
   let timer = null;
   const load = async () => {
     let t;
     try { t = await callTool('task_info', { task_id: id }); } catch (e) { pre.textContent = e.message; return; }
-    head.replaceChildren(el('strong', { text: t.title }), ' · ', taskState(t), ` · started ${fmtDateTime(t.started)} · ${taskDur(t)}`,
-      t.error ? el('span', { class: 'dl-error-text', text: ` · ${t.error}` }) : null);
+    head.replaceChildren(...[el('strong', { text: t.title }), ' · ', taskState(t), ` · started ${fmtDateTime(t.started)} · ${taskDur(t)}`,
+      t.error ? el('span', { class: 'dl-error-text', text: ` · ${t.error}` }) : null].filter((x) => x != null));
     const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
     pre.textContent = (t.log ?? []).join('\n');
     if (atEnd) pre.scrollTop = pre.scrollHeight;

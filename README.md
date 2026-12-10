@@ -300,7 +300,7 @@ above the free-space floor (HTTP 503 and the failing check otherwise).
 the agents working with them are doing. It follows DeepLook's visual model
 (the HP Service Manager look): a blue top bar with host usage and a "Go to"
 field (Ctrl+K), a flat navigator (Overview, New VM or ISO deploy, Storage,
-Tasks, Agent activity, Tools, Builds: no folders; the VMs and builds are listed in their
+Network, Tasks, Agent activity, Tools, Builds: no folders; the VMs and builds are listed in their
 pages, and a VM's page opens in a tab of its own), document tabs for the open pages, and record pages whose
 parts sit in tabs (arrow keys move between them; each page remembers its
 tab for the session). It follows the system's light or dark
@@ -310,6 +310,8 @@ back to the system's returns to following it. The pages:
 - **Storage:** *Images* (new VM, copy, rename, describe, delete; which
   VMs use each), *ISOs*, *Backups* (restore, delete; also of destroyed
   VMs) and *Usage* (what each kind of content takes).
+- **Network:** every VM's mode, addresses, MACs, forwarded ports and
+  firewall state.
 - **Tasks:** long operations with their progress and logs (stop a running
   one), and the host's usage graphs.
 - **Overview:** tabs *Virtual machines* (with **New VM…**, **Deploy from
@@ -329,7 +331,8 @@ back to the system's returns to following it. The pages:
   *Snapshots*, *Backup* (back up now, schedule, restore), *Hardware* (CPU profile, RAM, vCPUs; disks: grow, add,
   remove; the CD drive: insert and eject while running, boot order;
   hot-plugged test devices), *Network* (NICs, addresses, cable, traffic
-  capture, network mode), *Options* (name, notes, tags, autostart,
+  capture, network mode, forwarded ports), *Firewall* (policies and
+  rules, applied live), *Cloud-Init* (user, keys, packages, commands), *Options* (name, notes, tags, autostart,
   protection, lifetime, clone, save as image) and *Tools*. Changes that
   need the VM stopped stop and restart it after asking. An ISO VM shows its deploy's state, with *Finish
   deploy now*.
@@ -418,6 +421,20 @@ running VM, changes it and starts it again after asking. Extra disks and
 the CD drive go to QEMU through `QFA_ARGS_FILE` (qfa's QEMU container: not
 a Windows ISO install in `dockurr/windows`). A template, in Proxmox's
 sense, is an image: *Options → Save as image* (`image_create_from_vm`).
+
+### Ports, firewall and cloud-init
+
+| Tool | What it does |
+|---|---|
+| `vm_ports` | Forwards host ports to a stopped VM's guest ports (network `nat` or `isolated`), e.g. host 2222 to guest 22; bound to `127.0.0.1` unless `bind` says otherwise (`0.0.0.0`: reachable from the network). Docker publishes the VM container's port; the container forwards it to the guest. |
+| `vm_firewall` | Filters what reaches the guest (`in`: forwarded ports, other containers) and what it sends (`out`): rules in order, the first match decides (`accept`, `drop`, `reject`; protocol, port, remote network), the rest follows the `in`/`out` policy; replies always pass. iptables in the VM container; changes apply at once, also while the VM runs. |
+| `network_status` | Every VM's network: mode, container address, NICs and the guest's addresses, forwarded ports, the firewall's state. |
+| `image_manage action=import` | Makes an image of a disk image by URL (a Linux cloud image: qcow2, raw `.img`, `.xz`), as a task. |
+| `vm_cloudinit` | cloud-init for a cloud image's VM (also `vm_create cloud_init=…`): a user with sudo, password, SSH keys, hostname, packages, commands; installs `qemu-guest-agent` unless `agent=false`. A NoCloud seed (ISO 9660, label `cidata`) on a read-only virtio disk; a changed configuration applies again at the next boot. |
+
+In the web UI: the *Network* page, a VM's *Network* tab (forwarded ports),
+its *Firewall* and *Cloud-Init* tabs, and *Storage → Images → Import from
+URL*.
 
 ### Backups, tasks and usage graphs
 

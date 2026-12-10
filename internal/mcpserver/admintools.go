@@ -13,7 +13,9 @@ import (
 // by hand: hardware, options, clones, the storage view).
 
 type imageManageIn struct {
-	Action      string  `json:"action" jsonschema:"list, delete, rename, copy or update"`
+	Action      string  `json:"action" jsonschema:"list, delete, rename, copy, update or import"`
+	URL         string  `json:"url,omitempty" jsonschema:"import: a disk image to download (a Linux cloud image: qcow2, raw .img, .xz); runs as a task"`
+	OS          string  `json:"os,omitempty" jsonschema:"import: linux (default) or windows"`
 	Name        string  `json:"name,omitempty" jsonschema:"the image (all but list)"`
 	To          string  `json:"to,omitempty" jsonschema:"rename, copy: the new name"`
 	Description *string `json:"description,omitempty" jsonschema:"update: the image's description"`
@@ -22,6 +24,7 @@ type imageManageIn struct {
 type imageManageOut struct {
 	Images []vmm.ImageInfo `json:"images,omitempty"`
 	Image  *vmm.Image      `json:"image,omitempty"`
+	Task   *vmm.Task       `json:"task,omitempty"`
 	OK     bool            `json:"ok"`
 }
 
@@ -59,7 +62,7 @@ type cloneIn struct {
 }
 
 func (s *Server) registerAdminTools() {
-	addTool(s, &mcp.Tool{Name: "image_manage", Description: "Manage base images: list (with file size on disk, last change and the VMs made from each), delete, rename, copy (to=new name) or update (description). An image VMs are made from cannot be deleted or renamed (their disks are its overlays); copy it instead. image_create_from_vm makes images from VMs; vm_create iso=... deploy=... from ISOs.",
+	addTool(s, &mcp.Tool{Name: "image_manage", Description: "Manage base images: list (with file size on disk, last change and the VMs made from each), delete, rename, copy (to=new name), update (description) or import (url: a disk image such as a Linux cloud image, downloaded and converted as a task; name defaults from the file name). An image VMs are made from cannot be deleted or renamed (their disks are its overlays); copy it instead. image_create_from_vm makes images from VMs; vm_create iso=... deploy=... from ISOs.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)}},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in imageManageIn) (*mcp.CallToolResult, imageManageOut, error) {
 			var err error
@@ -78,10 +81,16 @@ func (s *Server) registerAdminTools() {
 				_, err = s.mgr.RunTask(ctx, "image_copy", "", "Copy of image "+in.Name+" to "+in.To, func(ctx context.Context, _ *vmm.TaskRun) (any, error) {
 					return nil, s.mgr.CopyImage(ctx, in.Name, in.To)
 				})
+			case "import":
+				desc := ""
+				if in.Description != nil {
+					desc = *in.Description
+				}
+				out.Task, err = s.mgr.ImportImage(ctx, vmm.ImportOptions{URL: in.URL, Name: in.Name, OS: in.OS, Description: desc})
 			case "update":
 				out.Image, err = s.mgr.UpdateImage(ctx, in.Name, vmm.ImageUpdate{Description: in.Description})
 			default:
-				err = errors.New("action must be list, delete, rename, copy or update")
+				err = errors.New("action must be list, delete, rename, copy, update or import")
 			}
 			out.OK = err == nil
 			return nil, out, err

@@ -376,6 +376,7 @@ func (m *Manager) rebuild(ctx context.Context, vm *VM, change func(o *CreateOpti
 	vm.mu.Lock()
 	vm.ContainerID, vm.RAM, vm.CPUs, vm.Network, vm.SecureBoot = cid, o.RAM, o.CPUs, o.Network, secureBoot
 	vm.CPU, vm.DiskGiB, vm.Disks, vm.CDROM = o.CPU, o.DiskGiB, o.Disks, o.CDROM
+	vm.Ports, vm.Firewall, vm.NetHook, vm.CloudInit = o.Ports, o.Firewall, o.Network != "none", o.CloudInit
 	vm.links = nil
 	vm.mu.Unlock()
 	return vm.saveMeta()
@@ -393,6 +394,16 @@ func optionsFromMeta(meta Meta) CreateOptions {
 	if meta.CDROM != nil {
 		c := *meta.CDROM
 		o.CDROM = &c
+	}
+	o.Ports = append([]PortMap(nil), meta.Ports...)
+	if meta.CloudInit != nil {
+		c := *meta.CloudInit
+		o.CloudInit = &c
+	}
+	if meta.Firewall != nil {
+		f := *meta.Firewall
+		f.Rules = append([]FirewallRule(nil), meta.Firewall.Rules...)
+		o.Firewall = &f
 	}
 	if o.HotplugPorts == 0 {
 		o.HotplugPorts = -1 // Meta keeps none as 0

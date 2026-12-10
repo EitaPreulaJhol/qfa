@@ -10,6 +10,7 @@ import { tabs, toolsPage, vmToolsPanel, debugPanel, snapshotsPanel, updateVMList
 import { newVMPage, vmNetPanel, deployBar } from './manage.js';
 import { storagePage, vmHardwarePanel, vmOptionsPanel } from './admin.js';
 import { tasksPage, vmBackupPanel, metricsPanel } from './ops.js';
+import { networkPage, vmPortsPanel, vmFirewallPanel, vmCloudInitPanel } from './net.js';
 
 // A VM whose container is not running is "stopped", whatever QEMU last said.
 const vmStopped = (v) => Boolean(v.container_state) && !['running', 'restarting'].includes(v.container_state);
@@ -112,7 +113,7 @@ const keyFromHash = () => {
   const h = location.hash.slice(1);
   const vm = new URLSearchParams(h).get('vm');
   if (vm) return `vm:${vm}`;
-  return ['activity', 'builds', 'tools', 'home', 'new', 'storage', 'tasks'].includes(h) ? h : 'home';
+  return ['activity', 'builds', 'tools', 'home', 'new', 'storage', 'tasks', 'network'].includes(h) ? h : 'home';
 };
 const hashFor = (key) => (key.startsWith('vm:') ? `#vm=${encodeURIComponent(key.slice(3))}` : `#${key}`);
 const vmByID = (id) => state.overview?.vms.find((v) => v.id === id);
@@ -124,6 +125,7 @@ const titleFor = (key) => {
   if (key === 'new') return 'New VM';
   if (key === 'storage') return 'Storage';
   if (key === 'tasks') return 'Tasks';
+  if (key === 'network') return 'Network';
   const v = vmByID(key.slice(3));
   return v ? `VM ${v.name || v.id}` : `VM ${key.slice(3)}`;
 };
@@ -154,6 +156,7 @@ function renderTree() {
     overview,
     treeLink('new', 'New VM or ISO deploy', { img: 'computer' }),
     treeLink('storage', 'Storage', { img: 'disk' }),
+    treeLink('network', 'Network', { img: 'network' }),
     treeLink('tasks', 'Tasks', { img: 'history', count: tasksUp ? `${tasksUp} running` : null }),
     treeLink('activity', 'Agent activity', { img: 'history' }),
     treeLink('tools', 'Tools', { img: 'tools' }),
@@ -227,6 +230,7 @@ function route() {
           : key === 'new' ? newVMPage(box, { overview: () => state.overview, go: (k) => { location.hash = hashFor(k); } })
           : key === 'storage' ? storagePage(box, { go: (k) => { location.hash = hashFor(k); } })
           : key === 'tasks' ? tasksPage(box)
+          : key === 'network' ? networkPage(box)
           : vmPage(box, key.slice(3));
     $('#sidebar').classList.remove('is-open');
     $('#backdrop').classList.remove('is-open');
@@ -724,6 +728,9 @@ function vmPage(box, id) {
   const opts = vmOptionsPanel(id, vmByID, refresh, (k) => { location.hash = hashFor(k); });
   const dep = deployBar(id, vmByID, refresh);
   const bak = vmBackupPanel(id, vmByID, refresh);
+  const ports = vmPortsPanel(id, vmByID, refresh);
+  const fw = vmFirewallPanel(id, vmByID);
+  const ci = vmCloudInitPanel(id, vmByID, refresh);
   const graphs = metricsPanel(id);
   cleanups.push(graphs.hide);
 
@@ -736,7 +743,9 @@ function vmPage(box, id) {
     { id: 'snapshots', label: 'Snapshots', content: snaps.root, onShow: snaps.load },
     { id: 'backup', label: 'Backup', pad: true, content: bak.root, onShow: bak.load },
     { id: 'hardware', label: 'Hardware', pad: true, content: hw.root, onShow: hw.load },
-    { id: 'network', label: 'Network', pad: true, content: net.root, onShow: net.load },
+    { id: 'network', label: 'Network', pad: true, content: [net.root, ports.root], onShow: () => { net.load(); ports.load(); } },
+    { id: 'firewall', label: 'Firewall', pad: true, content: fw.root, onShow: fw.load },
+    { id: 'cloudinit', label: 'Cloud-Init', pad: true, content: ci.root, onShow: ci.load },
     { id: 'options', label: 'Options', pad: true, content: opts.root, onShow: opts.load },
     { id: 'tools', label: 'Tools', pad: true, render: (p) => p.append(vmToolsPanel(id)) },
   ]);

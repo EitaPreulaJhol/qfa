@@ -120,6 +120,14 @@ type Meta struct {
 	// Disks and CDROM: extra disks and a CD drive (hardware.go).
 	Disks []Disk `json:"disks,omitempty"`
 	CDROM *CDROM `json:"cdrom,omitempty"`
+	// Ports, Firewall: forwarded ports and the firewall (firewall.go);
+	// NetHook: the container runs qfa's network script (netScript), so its
+	// firewall changes while it runs.
+	Ports    []PortMap `json:"ports,omitempty"`
+	Firewall *Firewall `json:"firewall,omitempty"`
+	NetHook  bool      `json:"net_hook,omitempty"`
+	// CloudInit: the first-boot configuration of a cloud image (cloudinit.go).
+	CloudInit *CloudInit `json:"cloud_init,omitempty"`
 	// Options (vmadmin.go): notes and tags for people, Autostart (qfa
 	// starts the VM when it starts), Protected (no destroy, by hand or
 	// by expiry).
@@ -337,6 +345,10 @@ type CreateOptions struct {
 	// Disks and CDROM: extra disks and a CD drive (hardware.go).
 	Disks []Disk
 	CDROM *CDROM
+	// Ports and Firewall (firewall.go); CloudInit (cloudinit.go).
+	Ports     []PortMap
+	Firewall  *Firewall
+	CloudInit *CloudInit
 
 	kernelCmdline string      // full kernel command line (clones repeat their source's)
 	macOf         string      // the VM id NIC MACs and the stealth identity derive from (Reconfigure)
@@ -521,10 +533,14 @@ func (m *Manager) containerSpec(ctx context.Context, id, dir string, img *Image,
 	switch o.Network {
 	case "none":
 		env["NETWORK"] = "N"
-	case "isolated":
-		// The container's firewall cuts the guest off from the host and
-		// private networks before qemux sets up the guest's NAT.
-		entry = isolatedEntrypoint()
+	default:
+		// On "isolated" the container's firewall cuts the guest off from
+		// the host and private networks before qemux sets up the guest's
+		// NAT; on every network it runs the VM's firewall.
+		entry = netEntrypoint(o.Network == "isolated")
+		if _, err := writeFirewall(dir, o.Firewall); err != nil {
+			return spec, false, "", fmt.Errorf("firewall: %w", err)
+		}
 	}
 	if o.HotplugPorts == 0 {
 		o.HotplugPorts = 4
@@ -641,6 +657,12 @@ func (m *Manager) containerSpec(ctx context.Context, id, dir string, img *Image,
 		env["ARGUMENTS"] += " -readconfig " + runInGuest + "/machine.cfg"
 	}
 	hw := hardwareArgs(o.Disks, o.CDROM)
+	if err := writeSeed(ctx, dir, id, o.Name, o.CloudInit); err != nil {
+		return spec, false, "", fmt.Errorf("cloud-init: %w", err)
+	}
+	if o.CloudInit != nil {
+		hw = append(hw, seedArgs()...)
+	}
 	if o.Stealth {
 		ramMiB, _ := ParseRAM(o.RAM)
 		args, blobs := stealthSMBIOS(ident, runInGuest, min(max(o.HotplugPorts, 0), 6), o.Network != "none", ramMiB)
@@ -689,12 +711,17 @@ func (m *Manager) containerSpec(ctx context.Context, id, dir string, img *Image,
 	if rrMode != "" {
 		entry = rrCommand(rrMode, o)
 	}
+	exposed, published := portBindings(o.Ports)
+	if o.Network == "none" {
+		exposed, published = nil, nil
+	}
 	spec = dockerapi.ContainerSpec{
-		Image:       cimg,
-		Entrypoint:  entry,
-		Env:         envList,
-		Labels:      map[string]string{labelVM: id, labelImage: img.Name},
-		StopTimeout: &stop,
+		ExposedPorts: exposed,
+		Image:        cimg,
+		Entrypoint:   entry,
+		Env:          envList,
+		Labels:       map[string]string{labelVM: id, labelImage: img.Name},
+		StopTimeout:  &stop,
 		HostConfig: dockerapi.HostConfig{
 			Binds: append([]string{
 				filepath.Join(m.cfg.Root, "images") + ":/base:ro",
@@ -706,7 +733,8 @@ func (m *Manager) containerSpec(ctx context.Context, id, dir string, img *Image,
 				{PathOnHost: "/dev/kvm", PathInContainer: "/dev/kvm", CgroupPermissions: "rwm"},
 				{PathOnHost: "/dev/net/tun", PathInContainer: "/dev/net/tun", CgroupPermissions: "rwm"},
 			},
-			CapAdd: []string{"NET_ADMIN"},
+			CapAdd:       []string{"NET_ADMIN"},
+			PortBindings: published,
 		},
 	}
 	return spec, secureBoot, appendLine, nil
@@ -726,9 +754,23 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := validateCloudInit(o.CloudInit, img, o.Stealth); err != nil {
+		return nil, fmt.Errorf("cloud-init: %w", err)
+	}
 	id := newID()
 	if o.HotplugPorts == 0 {
 		o.HotplugPorts = 4 // Meta keeps the count, 0 being none
+	}
+	if err := normalizePorts(o.Ports); err != nil {
+		return nil, err
+	}
+	if err := m.portsFree("", o.Ports); err != nil {
+		return nil, err
+	}
+	if o.Firewall != nil {
+		if err := o.Firewall.normalize(); err != nil {
+			return nil, fmt.Errorf("firewall: %w", err)
+		}
 	}
 	if err := validateHardware(o.Disks, o.CDROM, o.Stealth); err != nil {
 		return nil, err
@@ -830,6 +872,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 			RAM: o.RAM, CPUs: o.CPUs, Network: o.Network, DiskGiB: o.DiskGiB, CreatedAt: time.Now().UTC(),
 			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg, VBS: o.VBS, Stealth: o.Stealth, CPU: o.CPU, SecureBoot: secureBoot, Agent: img.Agent, Profile: o.Profile, QemuBuild: o.QemuBuild, HotplugPorts: max(o.HotplugPorts, 0),
 			Disks: o.Disks, CDROM: o.CDROM, BaseImage: o.baseImage,
+			Ports: o.Ports, Firewall: o.Firewall, CloudInit: o.CloudInit, NetHook: o.Network != "none" && rrMode == "",
 			RR: rrMode, ReplayOf: replayOf(o), Pinned: o.Pinned,
 			ISO: o.ISO, Install: installMeta(o), Deploy: o.Deploy,
 		},

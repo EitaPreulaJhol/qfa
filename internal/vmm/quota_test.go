@@ -94,13 +94,16 @@ func TestReapNoExpiry(t *testing.T) {
 }
 
 func TestIsolatedScript(t *testing.T) {
-	s := isolatedScript()
+	s := netScript(true)
 	for _, want := range []string{"192.168.0.0/16", "172.16.0.0/12", "fc00::/7", "--dport 53", "-j REJECT --reject-with", "icmp-admin-prohibited", "exec /run/entry.sh", "set -eu"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("script lacks %q", want)
 		}
 	}
-	if e := isolatedEntrypoint(); e[0] != "/usr/bin/tini" || e[len(e)-1] != s {
+	if !strings.Contains(netScript(false), "QFA_FW_IN") || strings.Contains(netScript(false), "QFA_ISOLATE") {
+		t.Error("plain network script")
+	}
+	if e := netEntrypoint(true); e[0] != "/usr/bin/tini" || e[len(e)-1] != s {
 		t.Errorf("entrypoint = %v", e[:4])
 	}
 }

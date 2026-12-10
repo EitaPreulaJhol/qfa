@@ -422,6 +422,10 @@ func (m *Manager) Restore(ctx context.Context, id string, r RestoreOptions) (*Ta
 			o.baseImage = &img
 			t.Logf("image %s is gone: the restored VM keeps its description (the disks do not need it)", o.Image)
 		}
+		if err := m.portsFree("", o.Ports); err != nil {
+			t.Logf("no forwarded ports: %v", err)
+			o.Ports = nil
+		}
 		o.clone = &cloneSpec{of: "backup " + id, dir: dir}
 		t.Logf("restoring %s", strings.Join(info.Disks, ", "))
 		t.SetProgress(0.05)

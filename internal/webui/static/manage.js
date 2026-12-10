@@ -432,7 +432,7 @@ export function vmNetPanel(id, vmByID, refresh) {
   // network mode (RAM, vCPUs and the rest: the Hardware tab)
   const f = { network: select(NETWORKS) };
   const apply = el('button', { class: 'dl-btn dl-btn--primary' }, icon('refresh'), 'Apply');
-  const hw = el('form', { class: 'dl-form' },
+  const hw = el('form', { class: 'dl-form dl-form--compact' },
     row('Network', f.network),
     el('div', { class: 'dl-form__row' }, el('span'), el('div', {}, apply,
       el('span', { class: 'dl-form__hint', text: ' A running VM is stopped (ACPI shutdown), changed and started again: a cold boot. Snapshots taken with other hardware may not restore.' }))));

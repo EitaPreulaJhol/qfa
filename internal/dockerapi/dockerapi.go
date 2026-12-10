@@ -137,6 +137,14 @@ type HostConfig struct {
 	CapAdd      []string `json:"CapAdd,omitempty"`
 	NetworkMode string   `json:"NetworkMode,omitempty"`
 	Init        *bool    `json:"Init,omitempty"`
+	// PortBindings publishes container ports ("80/tcp") on the host.
+	PortBindings map[string][]PortBinding `json:"PortBindings,omitempty"`
+}
+
+// PortBinding is a host address and port a container port is published on.
+type PortBinding struct {
+	HostIP   string `json:"HostIp,omitempty"`
+	HostPort string `json:"HostPort"`
 }
 
 // ContainerSpec is the body of a create request.
@@ -148,7 +156,9 @@ type ContainerSpec struct {
 	Env         []string          `json:"Env,omitempty"`
 	Labels      map[string]string `json:"Labels,omitempty"`
 	StopTimeout *int              `json:"StopTimeout,omitempty"`
-	HostConfig  HostConfig        `json:"HostConfig"`
+	// ExposedPorts: the container ports PortBindings publish ("80/tcp").
+	ExposedPorts map[string]struct{} `json:"ExposedPorts,omitempty"`
+	HostConfig   HostConfig          `json:"HostConfig"`
 }
 
 // Create creates a container and returns its ID.
@@ -246,6 +256,8 @@ type State struct {
 	StartedAt  time.Time `json:"StartedAt"`
 	FinishedAt time.Time `json:"FinishedAt"`
 	Image      string    `json:"-"` // the container's image (Config.Image)
+	// IP: the container's address on its Docker network.
+	IP string `json:"-"`
 }
 
 // Inspect returns a container's state.
@@ -255,11 +267,23 @@ func (c *Client) Inspect(ctx context.Context, id string) (*State, error) {
 		Config struct {
 			Image string `json:"Image"`
 		} `json:"Config"`
+		Net struct {
+			IP       string `json:"IPAddress"`
+			Networks map[string]struct {
+				IP string `json:"IPAddress"`
+			} `json:"Networks"`
+		} `json:"NetworkSettings"`
 	}
 	if err := c.do(ctx, http.MethodGet, "/containers/"+id+"/json", nil, &out); err != nil {
 		return nil, err
 	}
 	out.State.Image = out.Config.Image
+	out.State.IP = out.Net.IP
+	for _, n := range out.Net.Networks {
+		if out.State.IP == "" {
+			out.State.IP = n.IP
+		}
+	}
 	return &out.State, nil
 }
 

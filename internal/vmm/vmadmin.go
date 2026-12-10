@@ -158,6 +158,7 @@ func (m *Manager) Clone(ctx context.Context, id string, c CloneOptions) (*VM, er
 	meta := src.Meta
 	src.mu.Unlock()
 	o := optionsFromMeta(meta)
+	o.Ports = nil // the source keeps its host ports
 	o.Name, o.TTL, o.Pinned, o.macOf = c.Name, c.TTL, c.Pinned, ""
 	if o.Name == "" {
 		o.Name = firstNonEmpty(meta.Name, meta.ID) + "-clone"

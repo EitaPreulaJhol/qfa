@@ -709,7 +709,8 @@ textarea.hpsm-modal__field { min-block-size: 9rem; }
 .dl-form__label { padding-block-start: 0.2rem; text-align: end; overflow-wrap: anywhere; }
 .dl-form__req { color: var(--dl-status-red); }
 .dl-form__hint { color: var(--dl-text-muted); font-size: 0.6875rem; max-inline-size: 90ch; }
-.dl-form--compact .dl-form__row > div > :is(select, .dl-field--num) { justify-self: start; }
+.dl-form--compact .dl-form__row > div > :is(select, .dl-field--num, .dl-field--mid, .dl-btn) { justify-self: start; }
+.dl-field--mid { inline-size: min(100%, 18rem); }
 .dl-form__actions { display: flex; align-items: center; gap: 0.75rem; padding-inline-start: calc(min(13rem, 30%) + 0.75rem); }
 @media (max-width: 52rem) {
   .dl-form__row { grid-template-columns: minmax(0, 1fr); }
