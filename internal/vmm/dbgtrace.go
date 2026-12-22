@@ -54,6 +54,8 @@ type DebugTraceOptions struct {
 	Shell    string // runs in the guest while tracing; the trace ends with it
 	Records  int    // hits returned with the result
 	Note     string
+
+	noSymbols bool // gdb cannot read the kernel build's
 }
 
 // TraceHit is one hit, a line of the trace.
@@ -170,7 +172,7 @@ func (m *Manager) trace(ctx context.Context, vm *VM, o DebugTraceOptions, t *Tas
 
 	// Without vmlinux gdb knows no names: resolve them before it halts the
 	// guest, whose agent has to answer.
-	symbols := vm.Kernel != "" || o.KernelBuild != ""
+	symbols := !o.noSymbols && (vm.Kernel != "" || o.KernelBuild != "")
 	names := &guestNames{m: m, vm: vm}
 	where := make([]string, len(o.Points))
 	for i, p := range o.Points {
@@ -203,6 +205,16 @@ func (m *Manager) trace(ctx context.Context, vm *VM, o DebugTraceOptions, t *Tas
 		}
 	}
 	defer detach()
+	dbg, err := vm.debugger()
+	if err != nil {
+		return nil, err
+	}
+	if symbols && dbg.Symbols == "" {
+		detach()
+		o.noSymbols = true
+		t.Logf("gdb cannot read the kernel build's vmlinux: names come from the guest")
+		return m.trace(ctx, vm, o, t)
+	}
 	points := map[string]int{} // gdb's breakpoint number -> point
 	for i, p := range o.Points {
 		b, err := m.DebugBreak(ctx, vm.ID, where[i], len(o.Points) <= traceHWPoints, false, p.Cond)
@@ -217,11 +229,6 @@ func (m *Manager) trace(ctx context.Context, vm *VM, o DebugTraceOptions, t *Tas
 		}
 		res.Points = append(res.Points, c)
 	}
-	dbg, err := vm.debugger()
-	if err != nil {
-		return nil, err
-	}
-
 	raw := filepath.Join(vm.RunDir(), "trace-"+t.ID+".jsonl")
 	f, err := os.OpenFile(raw, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {

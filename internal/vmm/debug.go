@@ -206,9 +206,17 @@ func (m *Manager) DebugAttach(ctx context.Context, id string, o AttachOptions) (
 		if err := run("add-auto-load-safe-path "+kdir, true); err != nil {
 			return fail(err)
 		}
-		if err := run("-file-exec-and-symbols "+gdbmi.Quote(filepath.Join(kdir, "vmlinux")), false); err != nil {
+		var ge *gdbmi.Error
+		if err := run("-file-exec-and-symbols "+gdbmi.Quote(filepath.Join(kdir, "vmlinux")), false); errors.As(err, &ge) {
+			// A gdb built without ELF (MacPorts'): still good for registers,
+			// memory and addresses.
+			msgs.WriteString("warning: no symbols, this gdb cannot read the kernel's vmlinux: " + ge.Msg + "\n")
+			kdir = ""
+		} else if err != nil {
 			return fail(err)
 		}
+	}
+	if kdir != "" {
 		dbg.Symbols = filepath.Join(kdir, "vmlinux")
 		if _, err := os.Stat(filepath.Join(kdir, "vmlinux-gdb.py")); err == nil {
 			if err := run("source "+filepath.Join(kdir, "vmlinux-gdb.py"), true); err != nil {

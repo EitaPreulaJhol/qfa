@@ -173,6 +173,40 @@ Coverage of module init code is resolved only while the module's init
 sections exist (a module whose init fails or crashes); after a successful
 load they are freed and those points count as `unresolved_points`.
 
+## Fuzzing: fuzz_run
+
+`fuzz_run` forks a VM and fuzzes in the clones; the VM itself is not touched.
+Get it ready first: a kernel with preset `fuzz` (KASAN, KCOV), the module
+loaded, the test program in place. The target is a device, whose `ioctls` it
+calls, writes and reads, or a command that takes the input as a file (`@@`)
+or on stdin:
+
+```sh
+bin/qfa call fuzz_run '{"vm_id":"<id>","device":"/dev/qfa_fuzz","ioctls":["0x40407101","0x7102"],
+  "cover":"\\[qfa_fuzz\\]","seconds":600,"module_builds":["<mod>"]}'
+bin/qfa call fuzz_run '{"vm_id":"<id>","command":["/root/parse","@@"],"cover":"^ext4_","seconds":600}'
+bin/qfa call task_info '{"task_id":"<task>","wait":600}'
+```
+
+Inputs that reach new code are kept and mutated further; values the kernel
+compares with are tried in their place, which gets through magic numbers.
+`cover` says which functions count (as in `/proc/kallsyms`).
+
+The first sign of trouble (oops, KASAN report, WARNING, soft lockup) stops
+the clone's kernel. qfa takes the input out of its memory, names the bug with
+`crash_report`'s signature, goes back to the snapshot and runs the input again
+by itself (`reproducible`). A bug that needs what earlier inputs left behind
+does not reproduce that way. A device's input is also given as `calls`. The
+corpus is an artifact: pass its `artifact_id` to go on from it.
+
+- Coverage is of the calling thread only, not of workqueues or of processes a
+  command forks.
+- Without KCOV (distro kernels) inputs mutate blindly: give `seeds` and
+  `dict`.
+- Known bugs that crash early hide what is behind them: fix or avoid them.
+
+`examples/linux/qfa_fuzz` is a driver with two bugs to try it on.
+
 ## Kernel bisection
 
 `kernel_bisect` finds the commit that introduced a bug, like

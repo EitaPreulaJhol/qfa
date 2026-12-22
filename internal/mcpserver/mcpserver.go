@@ -92,6 +92,8 @@ Typical loop:
  vm_create record=true + vm_replay: deterministic re-execution of a recorded run, with
  reverse debugging in gdb (dbg_command reverse-continue / reverse-stepi).
  cov_run: kernel code coverage (KCOV) of one command; needs a kernel built with preset fuzz.
+ fuzz_run: coverage-guided fuzzing of a device or a command in clones of a VM; distinct crashes with
+ the input that causes each.
 
 Kernel/driver development:
  - build_linux_kernel builds a tree from a host workspace (debug baseline: DWARF5 debug info,
@@ -182,6 +184,7 @@ func New(mgr *vmm.Manager, bld *build.Builder, bis *bisect.Bisector, al *audit.L
 	s.registerBackupTools()
 	s.registerCollect()
 	s.registerTrace()
+	s.registerFuzz()
 	s.registerNetTools()
 	s.registerAuthTools()
 	s.registerAccess()

@@ -91,7 +91,7 @@ qfa is licensed under the [Apache License 2.0](LICENSE), except:
   (`patches/ovmf`). They are under the license of the upstream files they
   change: for QEMU mostly GPL-2.0-or-later, for edk2 BSD-2-Clause-Patent.
 - Files that name another license in their header, such as
-  `examples/linux/qfa_hello/qfa_hello.c` (GPL-2.0).
+  the drivers in `examples/linux` (GPL-2.0).
 - The icons, see [Credits](#credits).
 
 Windows, the distributions' images, QEMU, noVNC and the other software qfa

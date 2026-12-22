@@ -1,8 +1,9 @@
-// Command qfa-linhelper runs in Linux guests (proc_dump), needing nothing
+// Command qfa-linhelper runs in Linux guests (proc_dump, fuzz_run), needing nothing
 // from them:
 //
 //	qfa-linhelper dump -pid N | -name NAME -out FILE [-mini]
 //	qfa-linhelper core DIR PID NAME < core   (kernel.core_pattern's handler)
+//	qfa-linhelper fuzz DIR                   (fuzz_run)
 package main
 
 import (
@@ -25,6 +26,12 @@ func main() {
 		err = dumpMain(os.Args[2:])
 	case len(os.Args) == 5 && os.Args[1] == "core":
 		err = coreMain(os.Args[2], os.Args[3], os.Args[4])
+	case len(os.Args) == 3 && os.Args[1] == "fuzz":
+		err = fuzzMain(os.Args[2])
+	case len(os.Args) == 4 && os.Args[1] == "cover":
+		err = coverMain(os.Args[2], os.Args[3])
+	case len(os.Args) > 3 && os.Args[1] == "kcov-exec":
+		err = kcovExec(os.Args[2], os.Args[3:])
 	default:
 		err = errors.New("usage: qfa-linhelper dump -pid N | -name NAME -out FILE [-mini]")
 	}

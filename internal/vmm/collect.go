@@ -39,7 +39,7 @@ type Artifact struct {
 	ID      string    `json:"id"`
 	VM      string    `json:"vm"`
 	VMName  string    `json:"vm_name,omitempty"`
-	Kind    string    `json:"kind"` // file, dump, capture, process, crash, trace
+	Kind    string    `json:"kind"` // file, dump, capture, process, crash, trace, corpus, fuzz-input
 	Name    string    `json:"name"`
 	Source  string    `json:"source"` // the guest path, or the file in the VM's run dir
 	Offset  int64     `json:"offset,omitempty"`
