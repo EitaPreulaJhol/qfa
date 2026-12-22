@@ -12,6 +12,7 @@ import { newVMPage } from './wizard.js';
 import { createPage, handoffDialog } from './create.js';
 import { storagePage, vmHardwarePanel, vmOptionsPanel } from './admin.js';
 import { tasksPage, vmBackupPanel, metricsPanel } from './ops.js';
+import { vmFilesPanel } from './files.js';
 import { networkPage, vmPortsPanel, vmFirewallPanel, vmCloudInitPanel, vmAccessPanel } from './net.js';
 import { usersPage } from './users.js';
 
@@ -755,6 +756,7 @@ function vmPage(box, id) {
   const ports = vmPortsPanel(id, vmByID, refresh);
   const fw = vmFirewallPanel(id, vmByID);
   const ci = vmCloudInitPanel(id, vmByID, refresh);
+  const files = vmFilesPanel(id);
   const graphs = metricsPanel(id, () => vmByID(id)?.network);
   cleanups.push(graphs.hide);
   const acl = state.me.access_control ? vmAccessPanel(id, vmByID, state.me) : null;
@@ -766,6 +768,7 @@ function vmPage(box, id) {
     { id: 'debug', label: 'Debug', pad: true, content: dbg.root },
     { id: 'graphs', label: 'Graphs', pad: true, content: graphs.root, onShow: graphs.show },
     { id: 'snapshots', label: 'Snapshots', content: snaps.root, onShow: snaps.load },
+    { id: 'files', label: 'Files', pad: true, content: files.root, onShow: files.load },
     { id: 'backup', label: 'Backup', pad: true, content: bak.root, onShow: bak.load },
     { id: 'hardware', label: 'Hardware', pad: true, content: hw.root, onShow: hw.load },
     { id: 'network', label: 'Network', pad: true, content: [net.root, ports.root], onShow: () => { net.load(); ports.load(); } },

@@ -1061,6 +1061,7 @@ func (m *Manager) attach(ctx context.Context, vm *VM, timeout time.Duration) err
 
 // Recover reattaches to VM containers left running by a previous server.
 func (m *Manager) Recover(ctx context.Context) {
+	m.cleanCollected()
 	list, err := m.cfg.Runtime.ListByLabel(ctx, labelVM)
 	if err != nil {
 		m.cfg.Log.Warn("recover: list containers", "err", err)

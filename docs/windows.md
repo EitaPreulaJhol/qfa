@@ -164,7 +164,8 @@ kd's default symbol path is `srv*C:\qfa\sym*@SYMSRV@`: `@SYMSRV@` is an HTTP
 symbol server that qfa-winhelper runs on 127.0.0.1 in the debugger VM,
 forwarding over the file port to qfa-server, which keeps everything in
 `$QFA_ROOT/symcache` and fetches misses from `QFA_SYM_UPSTREAM` (Microsoft's
-server by default; `off` for offline use). Symbols therefore survive debugger
+server by default; `off` for offline use). The files are readable by every
+user of the host, for use with other tools. Symbols therefore survive debugger
 VMs, and those VMs need no network. `kd_symbols` shows the cache.
 
 ## Windows Secure Kernel (VBS, VTL1)

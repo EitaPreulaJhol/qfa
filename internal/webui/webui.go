@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"path/filepath"
 	"qfa/internal/auth"
 	"qfa/internal/hostinfo"
@@ -80,6 +81,7 @@ type Config struct {
 type Access interface {
 	MayUse(ctx context.Context, vmID string, need auth.Role) error
 	TaskVisible(ctx context.Context, t *vmm.Task) bool
+	MayUseArtifact(ctx context.Context, a *vmm.Artifact, need auth.Role) error
 }
 
 // mayUse checks the signed-in user may look at the VM (GET) or act on it
@@ -160,6 +162,7 @@ func Handler(cfg Config) http.Handler {
 	mux.HandleFunc("GET /ui/api/vms/{id}/events", u.eventStream)
 	mux.HandleFunc("GET /ui/api/vms/{id}/timeline", u.timeline)
 	mux.HandleFunc("POST /ui/api/vms/{id}/action", u.action)
+	mux.HandleFunc("GET /ui/api/artifacts/{id}", u.artifact)
 	mux.HandleFunc("GET /ui/api/leftovers", u.leftovers)
 	mux.HandleFunc("GET /ui/api/gc", u.gcRun)
 	mux.HandleFunc("POST /ui/api/gc", u.gcRun)
@@ -670,6 +673,31 @@ func (u *ui) timeline(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "format must be html, md or json", http.StatusBadRequest)
 	}
+}
+
+// artifact downloads a file collected from a VM. Its content is the
+// guest's: always a download, never shown as a page of this origin.
+func (u *ui) artifact(w http.ResponseWriter, r *http.Request) {
+	a, err := u.cfg.Manager.Artifact(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	if u.cfg.Access != nil {
+		if err := u.cfg.Access.MayUseArtifact(r.Context(), a, auth.Viewer); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+	}
+	f, err := os.Open(a.Path)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+a.Name+`"`)
+	http.ServeContent(w, r, a.Name, a.Created, f)
 }
 
 func (u *ui) getVM(w http.ResponseWriter, r *http.Request) *vmm.VM {

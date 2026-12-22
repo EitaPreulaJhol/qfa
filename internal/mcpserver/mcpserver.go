@@ -132,6 +132,8 @@ Kernel/driver development:
    win_securekernel (kd attached) finds securekernel.exe and resolves its symbols; break in VTL1
    with dbg_attach + dbg_break location=*ADDR hardware=true.
  - image_create_from_vm turns a prepared VM (packages installed, configured) into a new base image.
+ - guest_file_pull copies guest files of any size (dumps, drivers, logs) to the host as artifacts, which
+   outlive the VM; artifact_save keeps a memory dump or capture. guest_exec background=true runs long commands.
 
 Outputs are capped; use cursors (serial_read) and max_bytes to page through long output.`
 
@@ -173,6 +175,7 @@ func New(mgr *vmm.Manager, bld *build.Builder, bis *bisect.Bisector, al *audit.L
 	s.registerISOTools()
 	s.registerAdminTools()
 	s.registerBackupTools()
+	s.registerCollect()
 	s.registerNetTools()
 	s.registerAuthTools()
 	s.registerAccess()
@@ -690,13 +693,16 @@ type execIn struct {
 	Path     string   `json:"path,omitempty" jsonschema:"executable to run directly (instead of shell)"`
 	Args     []string `json:"args,omitempty" jsonschema:"arguments for path"`
 	Stdin    string   `json:"stdin,omitempty" jsonschema:"data sent to stdin"`
-	Timeout  int      `json:"timeout_s,omitempty" jsonschema:"default 60, max 1800"`
+	Timeout  int      `json:"timeout_s,omitempty" jsonschema:"default 60, max 1800; with background default 3600, max 86400"`
 	MaxBytes int      `json:"max_bytes,omitempty" jsonschema:"cap per stream (default 32768); the tail is kept"`
+	// Background: return the task at once (task_info wait=N follows it).
+	Background bool `json:"background,omitempty" jsonschema:"return at once with a task: task_info task_id wait=N waits for it and gives exit code and output, task_cancel kills the command, and so does the timeout"`
 }
 
 type fileReadIn struct {
 	VMID     string `json:"vm_id" jsonschema:"VM id"`
 	Path     string `json:"path" jsonschema:"absolute guest path"`
+	Offset   int64  `json:"offset,omitempty" jsonschema:"start at this byte, to page through a file"`
 	MaxBytes int    `json:"max_bytes,omitempty" jsonschema:"default 65536, max 1048576"`
 }
 
@@ -1152,7 +1158,7 @@ func (s *Server) register() {
 			return nil, out, nil
 		})
 
-	addTool(s, &mcp.Tool{Name: "guest_exec", Description: "Run a command in the guest through the QEMU guest agent (no network needed) and return exit code, stdout and stderr. Requires qemu-guest-agent in the image."},
+	addTool(s, &mcp.Tool{Name: "guest_exec", Description: "Run a command in the guest through the QEMU guest agent (no network needed) and return exit code, stdout and stderr. A command that outlives timeout_s keeps running in the guest; for long ones (or a client that gives up on long calls) use background=true. Requires qemu-guest-agent in the image."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in execIn) (*mcp.CallToolResult, any, error) {
 			vm, err := s.mgr.Get(in.VMID)
 			if err != nil {
@@ -1169,6 +1175,18 @@ func (s *Server) register() {
 			if path == "" {
 				return nil, nil, fmt.Errorf("give shell or path")
 			}
+			if in.Background {
+				title := in.Shell
+				if title == "" {
+					title = strings.Join(append([]string{path}, args...), " ")
+				}
+				t, err := s.mgr.ExecTask(ctx, in.VMID, vmm.ExecOptions{Path: path, Args: args, Stdin: []byte(in.Stdin), Title: title,
+					Timeout: time.Duration(capInt(in.Timeout, 3600, 86400)) * time.Second, MaxBytes: capInt(in.MaxBytes, 32<<10, 1<<20)})
+				if err != nil {
+					return nil, nil, fmt.Errorf("guest agent: %w (is qemu-guest-agent installed and running in the guest?)", err)
+				}
+				return nil, t, nil
+			}
 			ectx, cancel := context.WithTimeout(ctx, time.Duration(capInt(in.Timeout, 60, 1800))*time.Second)
 			defer cancel()
 			res, err := vm.QGA().Exec(ectx, path, args, []byte(in.Stdin), capInt(in.MaxBytes, 32<<10, 1<<20))
@@ -1178,13 +1196,13 @@ func (s *Server) register() {
 			return nil, res, nil
 		})
 
-	addTool(s, &mcp.Tool{Name: "guest_file_read", Description: "Read a file from the guest via the guest agent.", Annotations: ro},
+	addTool(s, &mcp.Tool{Name: "guest_file_read", Description: "Read a file, or a part of it, from the guest via the guest agent. For big or binary files, guest_file_pull keeps a copy on the host.", Annotations: ro},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in fileReadIn) (*mcp.CallToolResult, fileReadOut, error) {
 			vm, err := s.mgr.Get(in.VMID)
 			if err != nil {
 				return nil, fileReadOut{}, err
 			}
-			data, eof, err := vm.QGA().ReadFile(ctx, in.Path, capInt(in.MaxBytes, 64<<10, 1<<20))
+			data, eof, err := vm.QGA().ReadFile(ctx, in.Path, in.Offset, capInt(in.MaxBytes, 64<<10, 1<<20))
 			if err != nil {
 				return nil, fileReadOut{}, err
 			}

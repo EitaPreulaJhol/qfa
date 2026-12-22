@@ -57,6 +57,35 @@ the CD drive go to QEMU through `QFA_ARGS_FILE` (qfa's QEMU container: not
 a Windows ISO install in `dockurr/windows`). A template is
 an image: *Options → Save as image* (`image_create_from_vm`).
 
+## Commands and files
+
+`guest_exec` runs a command through the guest agent and waits for it. With
+`background=true` it returns a task at once, for commands longer than an MCP
+client waits: `task_info wait=N` waits for the exit code and output (which
+the agent hands over only when the command ends), `task_cancel` and the
+timeout (default 1 h, at most 24 h) kill it with its children. While a
+debugger holds the VM paused, the task waits. A server restart loses track
+of it; the command goes on in the guest.
+
+| Tool | What it does |
+|---|---|
+| `guest_file_read` | Returns up to 1 MiB of a guest file, from `offset`. |
+| `guest_file_pull` | Copies guest files of any size to the host, as a task. `*` and `?` match several (at most 64); `offset` and `max_bytes` take a part. |
+| `artifact_save` | Keeps the VM's latest memory dump (`what=dump`; the next dump replaces it otherwise) or packet captures (`what=capture`). |
+| `artifact_list` | The collected files: source, size, SHA-256, note, host path and `crash_seq`, the VM's latest crash event when the file was collected. |
+| `artifact_delete` | Deletes one. |
+
+```sh
+bin/qfa call guest_file_pull '{"vm_id":"<id>","path":"C:\\Windows\\Minidump\\*.dmp","note":"0xD1 in mydrv"}'
+bin/qfa call guest_exec '{"vm_id":"<id>","shell":"make -C /root/tests","background":true}'
+```
+
+Collected files are in `QFA_ROOT/collected/<vm>/<artifact>/` and stay when
+the VM is destroyed; only `artifact_delete` removes them. A VM's *Files* tab
+in the web UI collects, downloads and deletes them
+(`GET /ui/api/artifacts/<id>`). With access control on, whoever may see the
+VM may download them; once it is gone, its last owner and shares count.
+
 ## Hot-plug: device_add / device_del
 
 Probe and remove paths without a reboot: `device_add` plugs any QEMU device

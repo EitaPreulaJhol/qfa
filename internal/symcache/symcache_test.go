@@ -5,9 +5,29 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 )
+
+func TestFilesAreReadable(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "PDB") }))
+	defer up.Close()
+	dir := t.TempDir()
+	old := filepath.Join(dir, "old.pdb")
+	if err := os.WriteFile(old, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := New(dir, up.URL)
+	_, _, body := c.Get(context.Background(), "a.pdb/1/a.pdb")
+	body.Close()
+	for _, f := range []string{old, filepath.Join(dir, "a.pdb/1/a.pdb")} {
+		if st, err := os.Stat(f); err != nil || st.Mode().Perm() != 0o644 {
+			t.Errorf("%s: %v %v", f, st.Mode(), err)
+		}
+	}
+}
 
 func TestCache(t *testing.T) {
 	var calls atomic.Int32

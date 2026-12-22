@@ -80,13 +80,16 @@ func (m *Manager) BackupAccess(id string) (owner string, shares map[string]strin
 }
 
 // FormerAccess is the owner and shares a destroyed VM had, from its
-// newest backup (ok false: no backup of it).
+// newest backup or collected file (ok false: it left neither).
 func (m *Manager) FormerAccess(vm string) (owner string, shares map[string]string, ok bool) {
 	list, err := m.Backups(vm)
-	if err != nil || len(list) == 0 {
-		return "", nil, false
+	if err == nil && len(list) > 0 {
+		return list[0].Meta.Owner, list[0].Meta.Shares, true
 	}
-	return list[0].Meta.Owner, list[0].Meta.Shares, true
+	if files, err := m.Artifacts(vm); err == nil && len(files) > 0 {
+		return files[0].Owner, files[0].Shares, true
+	}
+	return "", nil, false
 }
 
 // isoOwners is who uploaded or fetched each ISO (isos/.owners.json).

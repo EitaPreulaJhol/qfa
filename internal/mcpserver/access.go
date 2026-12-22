@@ -45,7 +45,7 @@ func (s *Server) mayUse(id *auth.Identity, vmID string, need auth.Role) error {
 	return nil
 }
 
-// checkVMs checks the VMs, backups and tasks a call names.
+// checkVMs checks the VMs, backups, collected files and tasks a call names.
 func (s *Server) checkVMs(id *auth.Identity, tool string, readOnly bool, args any) error {
 	if id.Everything() {
 		return nil
@@ -70,6 +70,15 @@ func (s *Server) checkVMs(id *auth.Identity, tool string, readOnly bool, args an
 		}
 		if r := id.VMRole(owner, shares); !r.AtLeast(need) || r == "" {
 			return fmt.Errorf("%w: %s may not use backup %s", auth.ErrDenied, id.User, b)
+		}
+	}
+	if a := str("artifact_id"); a != "" {
+		art, err := s.mgr.Artifact(a)
+		if err != nil {
+			return err
+		}
+		if err := s.mayUseArtifact(id, art, need); err != nil {
+			return err
 		}
 	}
 	if t := str("task_id"); t != "" {

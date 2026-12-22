@@ -43,7 +43,8 @@ back to the system's returns to following it. The pages:
 - **VM:** actions and a summary line, then tabs *Display and console*,
   *Events*, *Agent activity* (the VM's own tool calls), *Debug*,
   *Graphs* (CPU, memory, network, disk; last hour, day or week),
-  *Snapshots*, *Backup* (back up now, schedule, restore), *Hardware* (CPU profile, RAM, vCPUs; disks: grow, add,
+  *Snapshots*, *Files* (collect guest files, keep dumps and captures,
+  download them), *Backup* (back up now, schedule, restore), *Hardware* (CPU profile, RAM, vCPUs; disks: grow, add,
   remove; the CD drive: insert and eject while running, boot order;
   hot-plugged test devices), *Network* (NICs, addresses, cable, traffic
   capture, network mode, forwarded ports), *Firewall* (policies and

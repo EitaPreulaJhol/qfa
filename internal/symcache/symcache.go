@@ -39,11 +39,27 @@ type Cache struct {
 }
 
 func New(dir, upstream string) *Cache {
+	readable(dir)
 	return &Cache{Dir: dir, Upstream: strings.TrimRight(upstream, "/"),
 		Client:  &http.Client{Timeout: 10 * time.Minute},
 		misses:  map[string]time.Time{},
 		pending: map[string]*sync.Mutex{},
 	}
+}
+
+// readable opens files that earlier versions left as os.CreateTemp makes
+// them (0600) to other users: the symbols are public, and people use them
+// with their own tools.
+func readable(dir string) {
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() || strings.HasPrefix(d.Name(), ".fetch-") {
+			return nil
+		}
+		if info, err := d.Info(); err == nil && info.Mode().Perm()&0o044 != 0o044 {
+			_ = os.Chmod(p, 0o644)
+		}
+		return nil
+	})
 }
 
 // Get returns a symbol file, from the cache or fetched from upstream and
@@ -137,6 +153,9 @@ func (c *Cache) fetch(ctx context.Context, p, file string) (int, error) {
 		return 502, err
 	}
 	_, err = io.Copy(tmp, resp.Body)
+	if cerr := tmp.Chmod(0o644); err == nil {
+		err = cerr
+	}
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}

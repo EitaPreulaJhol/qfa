@@ -271,39 +271,17 @@ func (c *Client) Exec(ctx context.Context, path string, args []string, input []b
 			}
 		}
 	}
-	req := map[string]any{"path": path, "arg": args, "capture-output": true}
-	if len(input) > 0 {
-		req["input-data"] = base64.StdEncoding.EncodeToString(input)
-	}
-	var started struct {
-		PID int `json:"pid"`
-	}
-	if err := c.Call(ctx, "guest-exec", req, &started); err != nil {
+	pid, err := c.Start(ctx, path, args, input)
+	if err != nil {
 		return nil, err
 	}
-	res := &ExecResult{PID: started.PID}
 	delay := 50 * time.Millisecond
 	for {
-		var st struct {
-			Exited   bool   `json:"exited"`
-			ExitCode *int   `json:"exitcode"`
-			Signal   *int   `json:"signal"`
-			OutData  string `json:"out-data"`
-			ErrData  string `json:"err-data"`
-			OutTrunc bool   `json:"out-truncated"`
-			ErrTrunc bool   `json:"err-truncated"`
-		}
 		pollCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		err := c.Call(pollCtx, "guest-exec-status", map[string]any{"pid": started.PID}, &st)
+		res, err := c.ExecStatus(pollCtx, pid, maxOut)
 		cancel()
-		if err != nil {
+		if err != nil || res.Exited {
 			return res, err
-		}
-		if st.Exited {
-			res.Exited, res.ExitCode, res.Signal = true, st.ExitCode, st.Signal
-			res.Stdout, res.StdoutTruncated = decodeCapped(st.OutData, maxOut, st.OutTrunc)
-			res.Stderr, res.StderrTruncated = decodeCapped(st.ErrData, maxOut, st.ErrTrunc)
-			return res, nil
 		}
 		select {
 		case <-ctx.Done():
@@ -315,6 +293,47 @@ func (c *Client) Exec(ctx context.Context, path string, args []string, input []b
 			delay *= 2
 		}
 	}
+}
+
+// Start runs path with args in the guest and returns its PID at once;
+// ExecStatus follows it.
+func (c *Client) Start(ctx context.Context, path string, args []string, input []byte) (int, error) {
+	if args == nil {
+		args = []string{} // the agent rejects "arg": null
+	}
+	req := map[string]any{"path": path, "arg": args, "capture-output": true}
+	if len(input) > 0 {
+		req["input-data"] = base64.StdEncoding.EncodeToString(input)
+	}
+	var started struct {
+		PID int `json:"pid"`
+	}
+	err := c.Call(ctx, "guest-exec", req, &started)
+	return started.PID, err
+}
+
+// ExecStatus reports on a command begun with Start. The agent gives its
+// output only once it has exited, and only once: it then forgets the PID.
+func (c *Client) ExecStatus(ctx context.Context, pid, maxOut int) (*ExecResult, error) {
+	res := &ExecResult{PID: pid}
+	var st struct {
+		Exited   bool   `json:"exited"`
+		ExitCode *int   `json:"exitcode"`
+		Signal   *int   `json:"signal"`
+		OutData  string `json:"out-data"`
+		ErrData  string `json:"err-data"`
+		OutTrunc bool   `json:"out-truncated"`
+		ErrTrunc bool   `json:"err-truncated"`
+	}
+	if err := c.Call(ctx, "guest-exec-status", map[string]any{"pid": pid}, &st); err != nil {
+		return res, err
+	}
+	if st.Exited {
+		res.Exited, res.ExitCode, res.Signal = true, st.ExitCode, st.Signal
+		res.Stdout, res.StdoutTruncated = decodeCapped(st.OutData, maxOut, st.OutTrunc)
+		res.Stderr, res.StderrTruncated = decodeCapped(st.ErrData, maxOut, st.ErrTrunc)
+	}
+	return res, nil
 }
 
 func decodeCapped(b64 string, max int, trunc bool) (string, bool) {
@@ -329,36 +348,85 @@ func decodeCapped(b64 string, max int, trunc bool) (string, bool) {
 	return string(b), trunc
 }
 
-// ReadFile reads up to max bytes of a guest file.
-func (c *Client) ReadFile(ctx context.Context, path string, max int) (data []byte, eof bool, err error) {
+// ReadFile reads up to max bytes of a guest file, from offset off.
+func (c *Client) ReadFile(ctx context.Context, path string, off int64, max int) (data []byte, eof bool, err error) {
+	var buf bytes.Buffer
+	eof, err = c.CopyFile(ctx, path, off, int64(max), &buf, nil)
+	return buf.Bytes(), eof, err
+}
+
+// CopyFile writes up to max bytes of a guest file, from offset off, to w.
+// progress, if set, is told before the first read and after each one what
+// was copied and the file's size (-1: unknown, as in /proc); its error
+// ends the copy. eof: the file ended before max.
+func (c *Client) CopyFile(ctx context.Context, path string, off, max int64, w io.Writer, progress func(done, size int64) error) (eof bool, err error) {
+	if off < 0 {
+		return false, errors.New("offset must not be negative")
+	}
 	var h int
 	if err := c.Call(ctx, "guest-file-open", map[string]any{"path": path, "mode": "rb"}, &h); err != nil {
-		return nil, false, err
+		return false, err
 	}
 	defer c.closeFile(ctx, h)
-	for len(data) < max {
-		n := max - len(data)
-		if n > 1<<20 {
-			n = 1 << 20
+	seek := func(off int64, whence string) (int64, error) {
+		var r struct {
+			Position int64 `json:"position"`
+		}
+		err := c.Call(ctx, "guest-file-seek", map[string]any{"handle": h, "offset": off, "whence": whence}, &r)
+		return r.Position, err
+	}
+	size := int64(-1)
+	if progress != nil {
+		if n, err := seek(0, "end"); err == nil {
+			if n > 0 { // files in /proc and /sys say 0
+				size = n
+			}
+			if _, err := seek(off, "set"); err != nil {
+				return false, err
+			}
+		} else if off > 0 {
+			if _, err := seek(off, "set"); err != nil {
+				return false, err
+			}
+		}
+		if err := progress(0, size); err != nil {
+			return false, err
+		}
+	} else if off > 0 {
+		if _, err := seek(off, "set"); err != nil {
+			return false, err
+		}
+	}
+	for done := int64(0); done < max; {
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
 		var r struct {
 			Count int    `json:"count"`
 			Buf   string `json:"buf-b64"`
 			EOF   bool   `json:"eof"`
 		}
-		if err := c.Call(ctx, "guest-file-read", map[string]any{"handle": h, "count": n}, &r); err != nil {
-			return data, false, err
+		if err := c.Call(ctx, "guest-file-read", map[string]any{"handle": h, "count": min(max-done, 1<<20)}, &r); err != nil {
+			return false, err
 		}
 		b, err := base64.StdEncoding.DecodeString(r.Buf)
 		if err != nil {
-			return data, false, err
+			return false, err
 		}
-		data = append(data, b...)
+		if _, err := w.Write(b); err != nil {
+			return false, err
+		}
+		done += int64(len(b))
+		if progress != nil {
+			if err := progress(done, size); err != nil {
+				return false, err
+			}
+		}
 		if r.EOF || r.Count == 0 {
-			return data, true, nil
+			return true, nil
 		}
 	}
-	return data, false, nil
+	return false, nil
 }
 
 // psScript finds the script of a PowerShell command line (-Command <script>

@@ -231,6 +231,7 @@ var storageKinds = []struct{ kind, dir, note string }{
 	{"ISOs", isoDir, "installation ISOs (iso_list)"},
 	{"VM disks", "vms", "VMs' overlays, extra disks, snapshots and firmware"},
 	{"Backups", backupsDir, "VM backups (backup_list), compressed"},
+	{"Collected files", collectedDir, "files taken out of VMs (artifact_list); they outlive the VM"},
 	{"Builds", "build", "kernel, module and driver build trees (gc frees old ones)"},
 	{"Artifacts", "artifacts", "build outputs: kernels, modules, QEMU builds"},
 	{"Download cache", "cache", "installers fetched for ISO deploys"},
