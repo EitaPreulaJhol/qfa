@@ -158,6 +158,25 @@ network namespace for it.
 | `net` (KDNET, e1000e) | `no_hyperv` | ~66 s | yes |
 | `syndbg` (KDNET, hv-syndbg) | `hv_syndbg` | ~60 s | **no** |
 
+## Talking to a driver: ioctl_send
+
+`ioctl_send` calls DeviceIoControl, ReadFile and WriteFile on a device without a
+test program ([all of it](linux.md#talking-to-a-driver-ioctl_send)):
+
+```sh
+bin/qfa call ioctl_send '{"vm_id":"<id>","device":"MyDrv","calls":[
+  {"code":"0x222004","data":"05000000 07000000","out_len":8}]}'
+```
+
+- `device`: a name (`MyDrv`, `\\.\MyDrv`), a kernel path (`\Device\MyDrv`) or the
+  `{GUID}` of a device interface, for PnP drivers.
+- `data` is the input buffer; the output buffer is separate and has `out_len`
+  bytes. The NTSTATUS is the driver's own, not the Win32 error it becomes. A
+  warning such as `STATUS_BUFFER_OVERFLOW` counts as an `error`, with its output.
+- The calls are made as SYSTEM. A request still pending after `timeout_ms` is
+  cancelled; if the driver does not let go of it either, it is a `hang`.
+- There is no coverage or kernel log. After a bugcheck, `kd_dump` has the stack.
+
 ## Debugging a Windows process: dbg_user
 
 `dbg_user` runs `cdb.exe` in the guest on one process, by `pid` or `name`, or

@@ -92,6 +92,7 @@ Typical loop:
  vm_create record=true + vm_replay: deterministic re-execution of a recorded run, with
  reverse debugging in gdb (dbg_command reverse-continue / reverse-stepi).
  cov_run: kernel code coverage (KCOV) of one command; needs a kernel built with preset fuzz.
+ ioctl_send: ioctls, reads and writes on a driver's device (Linux and Windows): status, output, crash.
  fuzz_run: coverage-guided fuzzing of a device or a command in clones of a VM; distinct crashes with
  the input that causes each.
 
@@ -187,6 +188,7 @@ func New(mgr *vmm.Manager, bld *build.Builder, bis *bisect.Bisector, al *audit.L
 	s.registerCollect()
 	s.registerTrace()
 	s.registerFuzz()
+	s.registerIoctl()
 	s.registerNetTools()
 	s.registerAuthTools()
 	s.registerAccess()

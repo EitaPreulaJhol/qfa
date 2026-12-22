@@ -188,23 +188,38 @@ func (f *fuzzer) share() ([]uint64, error) {
 }
 
 func (f *fuzzer) openKCOV() error {
-	const file = "/sys/kernel/debug/kcov"
+	k, err := openKCOV()
+	if err != nil {
+		return err
+	}
+	if f.cover, err = mapKCOV(k); err != nil {
+		return err
+	}
+	f.kcov = k
+	return nil
+}
+
+func openKCOV() (*os.File, error) {
 	if _, err := os.Stat("/sys/kernel/debug/tracing"); err != nil {
 		_ = syscall.Mount("none", "/sys/kernel/debug", "debugfs", 0, "")
 	}
-	k, err := os.OpenFile(file, os.O_RDWR, 0)
+	k, err := os.OpenFile("/sys/kernel/debug/kcov", os.O_RDWR, 0)
 	if err != nil {
-		return errors.New("the kernel has no KCOV (qfa kernel preset fuzz)")
+		return nil, errors.New("the kernel has no KCOV (qfa kernel preset fuzz)")
 	}
+	return k, nil
+}
+
+// mapKCOV is k's buffer: a count, then what it counts.
+func mapKCOV(k *os.File) ([]uint64, error) {
 	if err := ioctl(k.Fd(), kcovInit, kcovWords); err != nil {
-		return fmt.Errorf("KCOV: %w", err)
+		return nil, fmt.Errorf("KCOV: %w", err)
 	}
 	b, err := syscall.Mmap(int(k.Fd()), 0, kcovWords*8, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
 	if err != nil {
-		return fmt.Errorf("KCOV: %w", err)
+		return nil, fmt.Errorf("KCOV: %w", err)
 	}
-	f.kcov, f.cover = k, unsafe.Slice((*uint64)(unsafe.Pointer(&b[0])), kcovWords)
-	return nil
+	return unsafe.Slice((*uint64)(unsafe.Pointer(&b[0])), kcovWords), nil
 }
 
 // coverMain writes the code of the functions that match to a file, once per

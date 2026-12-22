@@ -315,17 +315,9 @@ type covIn struct {
 func (s *Server) registerCoverage() {
 	addTool(s, &mcp.Tool{Name: "cov_run", Description: "Kernel code coverage of one command (KCOV): run a program in a Linux guest and get the kernel functions it reached and, per source file, the lines covered (module files with an annotated listing, '>' = covered). Use it to see which paths of a driver a test exercises, or whether a fix is reached. Needs a kernel built with preset fuzz; module builds against it are instrumented too."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in covIn) (*mcp.CallToolResult, *vmm.CovResult, error) {
-			var dirs, srcs []string
-			for _, id := range in.ModuleBuilds {
-				st, err := s.bld.Get(id)
-				if err != nil {
-					return nil, nil, err
-				}
-				if st.Kind != "module" {
-					return nil, nil, fmt.Errorf("build %s is not a module build", id)
-				}
-				dirs = append(dirs, st.ArtifactDir)
-				srcs = append(srcs, st.Src)
+			dirs, srcs, err := s.moduleBuilds(in.ModuleBuilds)
+			if err != nil {
+				return nil, nil, err
 			}
 			res, err := s.mgr.Coverage(ctx, in.VMID, vmm.CovOptions{
 				Argv: in.Command, KernelBuild: in.KernelBuild, ModuleDirs: dirs, ModuleSrcs: srcs,

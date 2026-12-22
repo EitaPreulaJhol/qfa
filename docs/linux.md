@@ -200,6 +200,41 @@ Coverage of module init code is resolved only while the module's init
 sections exist (a module whose init fails or crashes); after a successful
 load they are freed and those points count as `unresolved_points`.
 
+## Talking to a driver: ioctl_send
+
+`ioctl_send` makes ioctls, reads and writes on a device, in order on one open
+handle, without a test program. It works on Linux and Windows guests:
+
+```sh
+bin/qfa call ioctl_send '{"vm_id":"<id>","device":"/dev/mydrv","calls":[
+  {"code":"0xc0107401","data":"05000000 07000000"},
+  {"code":"0x40107402","data":"0000000000000000 05000000","pointers":[{"at":0,"len":64}]},
+  {"op":"write","text":"go!"},{"op":"read","out_len":128}]}'
+```
+
+- Each call returns its status (errno or NTSTATUS), the return value, what the
+  driver left in the buffer, and the number decoded (`_IOWR('t', 1, 16 bytes)`).
+- A Linux ioctl has one buffer for input and output, as big as `data`,
+  `out_len` or the size in its number, whichever is larger. `arg` passes a plain
+  number instead.
+- `pointers`: memory that a structure points to. qfa allocates it, puts its
+  address at offset `at` of `data`, and shows what the driver wrote there.
+- `past_end`: how many bytes the driver wrote after the end of a buffer.
+- `kernel_log` is what the kernel printed meanwhile (Linux). `uid` makes the
+  calls as another user, to test the driver's permissions.
+- `coverage` reports the functions and lines that the calls reached, as `cov_run`
+  does; it needs a kernel with preset `fuzz`.
+
+When the guest crashes, the call that did it is marked `crash` and `crash_report`'s
+result comes along. If the whole guest went down, qfa finds that call in its
+memory, but the results of the earlier ones are lost. A call that takes longer
+than `timeout_ms` is a `hang`, with the kernel stack it hangs in (Linux), and the
+ones after it are not made.
+
+The calls run in the VM itself, which stays as they leave it: `snapshot_save`
+first to be able to try again. KASAN reports only the first bug of each boot.
+For many inputs, use `fuzz_run`.
+
 ## Fuzzing: fuzz_run
 
 `fuzz_run` forks a VM and fuzzes in the clones; the VM itself is not touched.

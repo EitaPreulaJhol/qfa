@@ -48,7 +48,7 @@ type CovFunc struct {
 // CovResult reports a coverage run.
 type CovResult struct {
 	ExitStatus int       `json:"exit_status"`
-	Records    string    `json:"records"`
+	Records    string    `json:"records,omitempty"`
 	Points     int       `json:"points"` // distinct PCs
 	Kernel     int       `json:"kernel_points"`
 	Modules    []CovMod  `json:"modules,omitempty"`
@@ -90,21 +90,8 @@ func (m *Manager) Coverage(ctx context.Context, id string, o CovOptions) (*CovRe
 	if o.KernelBuild == "" {
 		o.KernelBuild = vm.Kernel
 	}
-	if !kernelBuildRe.MatchString(o.KernelBuild) {
-		return nil, errors.New("the VM runs a distro kernel: boot a qfa kernel build made with preset fuzz (KCOV)")
-	}
-	vmlinux := filepath.Join(m.cfg.Root, "artifacts", "kernels", o.KernelBuild, "vmlinux")
-	if _, err := os.Stat(vmlinux); err != nil {
-		return nil, fmt.Errorf("kernel build %s has no vmlinux", o.KernelBuild)
-	}
-	var filter *regexp.Regexp
-	if o.Filter != "" {
-		if filter, err = regexp.Compile(o.Filter); err != nil {
-			return nil, fmt.Errorf("filter: %w", err)
-		}
-	}
-	if o.MaxFuncs <= 0 {
-		o.MaxFuncs = 200
+	if err := m.checkCov(&o); err != nil {
+		return nil, err
 	}
 	if o.Timeout <= 0 {
 		o.Timeout = 5 * time.Minute
@@ -145,6 +132,38 @@ func (m *Manager) Coverage(ctx context.Context, id string, o CovOptions) (*CovRe
 	}
 	if res.Records == "" {
 		return res, fmt.Errorf("qfa-kcov failed: %s", strings.TrimSpace(run.Stderr+run.Stdout))
+	}
+	m.resolveCov(ctx, vm, o, pcs, res)
+	return res, nil
+}
+
+// checkCov checks what is needed to resolve coverage.
+func (m *Manager) checkCov(o *CovOptions) error {
+	if !kernelBuildRe.MatchString(o.KernelBuild) {
+		return errors.New("the VM runs a distro kernel: boot a qfa kernel build made with preset fuzz (KCOV)")
+	}
+	if _, err := os.Stat(m.covVmlinux(*o)); err != nil {
+		return fmt.Errorf("kernel build %s has no vmlinux", o.KernelBuild)
+	}
+	if _, err := regexp.Compile(o.Filter); err != nil {
+		return fmt.Errorf("filter: %w", err)
+	}
+	if o.MaxFuncs <= 0 {
+		o.MaxFuncs = 200
+	}
+	return nil
+}
+
+func (m *Manager) covVmlinux(o CovOptions) string {
+	return filepath.Join(m.cfg.Root, "artifacts", "kernels", o.KernelBuild, "vmlinux")
+}
+
+// resolveCov fills res with the functions and lines that pcs are in.
+func (m *Manager) resolveCov(ctx context.Context, vm *VM, o CovOptions, pcs []uint64, res *CovResult) {
+	g, vmlinux := vm.QGA(), m.covVmlinux(o)
+	var filter *regexp.Regexp
+	if o.Filter != "" {
+		filter = regexp.MustCompile(o.Filter) // checkCov
 	}
 	res.Points = len(pcs)
 
@@ -283,7 +302,6 @@ func (m *Manager) Coverage(ctx context.Context, id string, o CovOptions) (*CovRe
 		res.Message = strings.TrimSpace(res.Message + fmt.Sprintf("\n%d files; showing 400 (narrow with filter)", len(res.Files)))
 		res.Files = res.Files[:400]
 	}
-	return res, nil
 }
 
 // addr2line resolves addresses (section offsets if section is set) to
