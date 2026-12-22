@@ -66,6 +66,33 @@ latest dump; `no_memory=true` leaves it out. The memory and the serial log
 hold whatever the guest had in them, secrets included: mind that before
 sharing an archive.
 
+## Without an agent waiting: vm_rules
+
+An event rule has the server act by itself. This one collects every new kind
+of crash, goes back to the snapshot and runs the test again, up to 100 times:
+
+```sh
+bin/qfa call vm_rules '{"vm_id":"<id>","name":"loop","on":["crash"],"max_runs":100,"do":[
+  {"action":"crash_collect","new_only":true},
+  {"action":"snapshot_restore","snapshot":"clean"},
+  {"action":"wait_agent"},
+  {"action":"guest_exec","shell":"/root/test","timeout_s":600}]}'
+bin/qfa call vm_rules '{"vm_id":"<id>"}'                               # the rules and their counts
+bin/qfa call vm_rules '{"vm_id":"<id>","name":"loop","remove":true}'
+```
+
+`on` takes event classes (`crash`, `lifecycle`, ...) or types (`kernel_panic`,
+`hung_task`, `shutdown`, ...), `match` a regexp on the event's detail. The
+other actions are `guest_file_pull`, `vm_reset` and `vm_stop`.
+
+- A VM's rules run one at a time, each run as a task. An event that comes
+  during a run triggers nothing, unless it comes after the run restored a
+  snapshot: that is the crash of the test run again.
+- A rule is disabled (`disabled` says why) after `max_runs`, when an action
+  fails, or when a run is cancelled. Setting it again starts it over.
+- Rules rest while gdb is attached, and events from while the server was down
+  trigger nothing. Clones, forks and backups do not take them along.
+
 ## Dumps of processes: proc_dump
 
 `proc_dump` dumps one live process of the guest, by `pid` or `name`: all its

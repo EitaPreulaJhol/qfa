@@ -135,6 +135,8 @@ Kernel/driver development:
  - After a crash, crash_collect packs all there is to know about it (report, registers, memory, serial log)
    into one artifact, before you restore a snapshot. proc_dump dumps a live user process; sym_lookup resolves
    Windows symbols without kd.
+ - dbg_trace logs registers, memory and callers at kernel functions without stopping for you, on distro kernels
+   and Windows too. vm_rules has the server act on events by itself: on a crash collect it, restore, run again.
  - guest_file_pull copies guest files of any size (dumps, drivers, logs) to the host as artifacts, which
    outlive the VM; artifact_save keeps a memory dump or capture. guest_exec background=true runs long commands.
 
@@ -179,6 +181,7 @@ func New(mgr *vmm.Manager, bld *build.Builder, bis *bisect.Bisector, al *audit.L
 	s.registerAdminTools()
 	s.registerBackupTools()
 	s.registerCollect()
+	s.registerTrace()
 	s.registerNetTools()
 	s.registerAuthTools()
 	s.registerAccess()

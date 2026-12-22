@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -38,7 +39,7 @@ type Artifact struct {
 	ID      string    `json:"id"`
 	VM      string    `json:"vm"`
 	VMName  string    `json:"vm_name,omitempty"`
-	Kind    string    `json:"kind"` // file, dump, capture, process, crash
+	Kind    string    `json:"kind"` // file, dump, capture, process, crash, trace
 	Name    string    `json:"name"`
 	Source  string    `json:"source"` // the guest path, or the file in the VM's run dir
 	Offset  int64     `json:"offset,omitempty"`
@@ -367,6 +368,19 @@ func (m *Manager) saveFile(ctx context.Context, vm *VM, kind, src, note string, 
 		return err
 	})
 }
+
+// hashWriter hashes what it writes.
+type hashWriter struct {
+	io.Writer
+	h hash.Hash
+}
+
+func newHashWriter(w io.Writer) *hashWriter {
+	h := sha256.New()
+	return &hashWriter{io.MultiWriter(w, h), h}
+}
+
+func (w *hashWriter) sum() string { return hex.EncodeToString(w.h.Sum(nil)) }
 
 type readerFunc func([]byte) (int, error)
 

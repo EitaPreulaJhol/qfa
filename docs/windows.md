@@ -228,6 +228,14 @@ qfa call win_sk_trace '{"vm_id":"<id>","seconds":30}'
 qfa call win_sk_trace '{"vm_id":"<id>","shell":"sc stop beep & sc start beep"}'
 ```
 
+**Any other NT function.** `dbg_trace` logs registers, memory and the caller
+at up to 4 functions of loaded kernel modules, named through their PDBs, with
+no kd:
+
+```sh
+qfa call dbg_trace '{"vm_id":"<id>","shell":"type C:\\Windows\\win.ini","points":[{"location":"nt!NtCreateFile"}]}'
+```
+
 **VTL1 memory after the fact.** At a VTL1 breakpoint, `dbg_registers`
 gives VTL1's CR3; `mem_translate` and `mem_read` with `cr3` walk those page
 tables later, from VTL0 (`mem_translate` shows each level's entry).

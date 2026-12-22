@@ -117,6 +117,8 @@ type AttachOptions struct {
 	KernelBuild string
 	// ModuleDirs are searched by lx-symbols for loaded modules' .ko files.
 	ModuleDirs []string
+
+	quiet bool // no event per stop (dbg_trace)
 }
 
 // AttachResult is returned by DebugAttach.
@@ -170,6 +172,9 @@ func (m *Manager) DebugAttach(ctx context.Context, id string, o AttachOptions) (
 	}
 	dbg := &Debugger{s: s, KernelBuild: o.KernelBuild, AttachedAt: time.Now().UTC()}
 	s.OnStop = func(r gdbmi.Record) {
+		if o.quiet {
+			return
+		}
 		st := stopFrom(&r)
 		vm.Events.Publish(events.Event{Class: ClassDebug, Type: "stopped", Source: "gdb",
 			Detail: strings.TrimSpace(st.Reason + " " + st.Frame.String()),

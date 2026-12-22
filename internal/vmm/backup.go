@@ -211,7 +211,7 @@ func (m *Manager) backup(ctx context.Context, t *TaskRun, vm *VM, o BackupOption
 	vm.mu.Lock()
 	info.Meta, info.VMName = vm.Meta, vm.Name
 	vm.mu.Unlock()
-	info.Meta.Backup = nil
+	info.Meta.Backup, info.Meta.EventRules = nil, nil
 
 	// 2. Flatten and compress the VM's disks; the firmware's files as they are.
 	if err := os.MkdirAll(dir, 0o755); err != nil {

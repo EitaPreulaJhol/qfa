@@ -42,6 +42,29 @@ bin/qfa call dbg_backtrace '{"vm_id":"<id>"}'
 bin/qfa call dbg_command '{"vm_id":"<id>","command":"next"}'
 ```
 
+## Tracing with breakpoints: dbg_trace
+
+`dbg_trace` sets breakpoints that log and go on by themselves: at each hit
+the registers, gdb expressions, memory and callers you ask for. It needs no
+qfa kernel: names then come from the guest's `/proc/kallsyms`, so it also
+works on the distro kernels of `vm_quick_create`.
+
+```sh
+bin/qfa call dbg_trace '{"vm_id":"<id>","shell":"cat /etc/hostname","points":[
+  {"location":"do_sys_openat2","log":["$rdi"],"memory":[{"addr":"$rsi","as":"str"}]},
+  {"location":"ksys_read","condition":"$rdx > 4096"}]}'
+```
+
+The trace ends with `shell`, after `seconds` or at `max_hits`. The result has
+the counts per point and caller and the first hits; all hits are in a JSONL
+artifact. With a qfa kernel build, `log` takes C expressions (`skb->len`),
+`location` a `file:line`, and `stack` gives several callers; without one, only
+the direct caller, at a function's first instruction.
+
+The guest halts at each hit, some 10 ms on an emulated VM: give hot functions
+a `condition`. `trace_run` (ftrace) is much faster where function names are
+enough. On macOS the VM must be created with `accel=tcg`.
+
 ## Deterministic record/replay
 
 A VM created with `record: true` runs under TCG with an instruction counter

@@ -54,6 +54,8 @@ func hostAgent(t *testing.T, path string) {
 		}
 		_ = json.Unmarshal(a, &r)
 		switch cmd {
+		case "guest-ping":
+			return map[string]any{}, nil
 		case "guest-sync-delimited":
 			return r.ID, nil
 		case "guest-file-open":

@@ -139,6 +139,7 @@ func main() {
 	go mgr.Janitor(ctx, time.Minute)
 	go mgr.Collect(ctx)
 	go mgr.BackupScheduler(ctx)
+	go mgr.RuleEngine(ctx)
 
 	al, err := audit.Open(filepath.Join(*root, "audit.jsonl"))
 	if err != nil {

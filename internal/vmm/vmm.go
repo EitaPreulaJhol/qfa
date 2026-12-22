@@ -156,6 +156,8 @@ type Meta struct {
 	Protected bool     `json:"protected,omitempty"`
 	// Backup: the VM's backup schedule (backup.go).
 	Backup *BackupSchedule `json:"backup_schedule,omitempty"`
+	// EventRules: what qfa does on the VM's events (rules.go).
+	EventRules []Rule `json:"event_rules,omitempty"`
 	// BaseImage: the description of the VM's image when the image itself
 	// is gone (a VM restored from a backup: its disks do not need it).
 	BaseImage *Image `json:"base_image,omitempty"`
@@ -194,6 +196,9 @@ type VM struct {
 	// links: NICs whose cable SetLink pulled (name -> down), until the
 	// next boot.
 	links map[string]bool
+	// ruleCursor: the last event the rules have seen; ruleBusy: one runs.
+	ruleCursor int64
+	ruleBusy   bool
 }
 
 // Manager owns all VMs.
