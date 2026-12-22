@@ -1,0 +1,10 @@
+int counter = 7;
+__declspec(noinline) static int helper(int a) {
+    int b = a * 3;
+    return b + counter;
+}
+__declspec(dllexport) int entry(int x) {
+    counter++;
+    return helper(x) + 1;
+}
+int DllMainCRTStartup(void *a, int b, void *c) { return 1; }

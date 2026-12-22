@@ -132,6 +132,9 @@ Kernel/driver development:
    win_securekernel (kd attached) finds securekernel.exe and resolves its symbols; break in VTL1
    with dbg_attach + dbg_break location=*ADDR hardware=true.
  - image_create_from_vm turns a prepared VM (packages installed, configured) into a new base image.
+ - After a crash, crash_collect packs all there is to know about it (report, registers, memory, serial log)
+   into one artifact, before you restore a snapshot. proc_dump dumps a live user process; sym_lookup resolves
+   Windows symbols without kd.
  - guest_file_pull copies guest files of any size (dumps, drivers, logs) to the host as artifacts, which
    outlive the VM; artifact_save keeps a memory dump or capture. guest_exec background=true runs long commands.
 

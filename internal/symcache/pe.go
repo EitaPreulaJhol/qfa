@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +20,18 @@ type PEKeys struct {
 
 // Keys reads the symbol server keys of a PE image.
 func Keys(image string) (PEKeys, error) {
-	f, err := pe.Open(image)
+	f, err := os.Open(image)
+	if err != nil {
+		return PEKeys{}, err
+	}
+	defer f.Close()
+	return KeysFrom(f, filepath.Base(image))
+}
+
+// KeysFrom is Keys for an image named name that r reads: only its headers
+// and debug directory are read.
+func KeysFrom(r io.ReaderAt, name string) (PEKeys, error) {
+	f, err := pe.NewFile(r)
 	if err != nil {
 		return PEKeys{}, err
 	}
@@ -29,36 +41,32 @@ func Keys(image string) (PEKeys, error) {
 	switch oh := f.OptionalHeader.(type) {
 	case *pe.OptionalHeader64:
 		size = oh.SizeOfImage
-		if len(oh.DataDirectory) > pe.IMAGE_DIRECTORY_ENTRY_DEBUG {
-			dbg = oh.DataDirectory[pe.IMAGE_DIRECTORY_ENTRY_DEBUG]
-		}
+		dbg = oh.DataDirectory[pe.IMAGE_DIRECTORY_ENTRY_DEBUG]
 	case *pe.OptionalHeader32:
 		size = oh.SizeOfImage
-		if len(oh.DataDirectory) > pe.IMAGE_DIRECTORY_ENTRY_DEBUG {
-			dbg = oh.DataDirectory[pe.IMAGE_DIRECTORY_ENTRY_DEBUG]
-		}
+		dbg = oh.DataDirectory[pe.IMAGE_DIRECTORY_ENTRY_DEBUG]
 	default:
 		return PEKeys{}, errors.New("no optional header")
 	}
-	name := filepath.Base(image)
 	k := PEKeys{Image: fmt.Sprintf("%s/%08X%X/%s", name, f.FileHeader.TimeDateStamp, size, name)}
-	raw, err := os.ReadFile(image)
-	if err != nil {
-		return k, err
-	}
 	// Debug directory entries (28 bytes each); type 2 is CodeView.
 	off, ok := rvaToOffset(f, dbg.VirtualAddress)
-	for i := uint32(0); ok && i+28 <= dbg.Size; i += 28 {
-		e := raw[off+i:]
-		if len(e) < 28 || binary.LittleEndian.Uint32(e[12:]) != 2 {
+	if !ok || dbg.Size > 28*64 {
+		return k, nil
+	}
+	dir := make([]byte, dbg.Size)
+	if _, err := r.ReadAt(dir, int64(off)); err != nil {
+		return k, err
+	}
+	for ; len(dir) >= 28; dir = dir[28:] {
+		size := binary.LittleEndian.Uint32(dir[16:])
+		if binary.LittleEndian.Uint32(dir[12:]) != 2 || size < 24 || size > 64<<10 {
 			continue
 		}
-		size := binary.LittleEndian.Uint32(e[16:])
-		ptr := binary.LittleEndian.Uint32(e[24:])
-		if int(ptr)+int(size) > len(raw) || size < 24 {
-			continue
+		cv := make([]byte, size)
+		if _, err := r.ReadAt(cv, int64(binary.LittleEndian.Uint32(dir[24:]))); err != nil {
+			return k, err
 		}
-		cv := raw[ptr : ptr+size]
 		if string(cv[:4]) != "RSDS" {
 			continue
 		}

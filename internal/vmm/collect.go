@@ -38,7 +38,7 @@ type Artifact struct {
 	ID      string    `json:"id"`
 	VM      string    `json:"vm"`
 	VMName  string    `json:"vm_name,omitempty"`
-	Kind    string    `json:"kind"` // file, dump, capture
+	Kind    string    `json:"kind"` // file, dump, capture, process, crash
 	Name    string    `json:"name"`
 	Source  string    `json:"source"` // the guest path, or the file in the VM's run dir
 	Offset  int64     `json:"offset,omitempty"`
@@ -169,7 +169,7 @@ func (m *Manager) PullFiles(ctx context.Context, id string, o PullOptions) (*Tas
 		}
 		res := &PullResult{Artifacts: []Artifact{}}
 		for i, p := range paths {
-			a, err := m.pullFile(ctx, vm, p, o, func(f float64) { t.SetProgress((float64(i) + f) / float64(len(paths))) })
+			a, err := m.pullFile(ctx, vm, p, Artifact{Kind: "file", Name: artifactName(p), Source: p, Offset: o.Offset, Note: o.Note}, o, func(f float64) { t.SetProgress((float64(i) + f) / float64(len(paths))) })
 			if err == nil {
 				res.Artifacts = append(res.Artifacts, *a)
 			}
@@ -194,8 +194,7 @@ func (m *Manager) PullFiles(ctx context.Context, id string, o PullOptions) (*Tas
 	}), nil
 }
 
-func (m *Manager) pullFile(ctx context.Context, vm *VM, path string, o PullOptions, progress func(float64)) (*Artifact, error) {
-	a := Artifact{Kind: "file", Name: artifactName(path), Source: path, Offset: o.Offset, Note: o.Note}
+func (m *Manager) pullFile(ctx context.Context, vm *VM, path string, a Artifact, o PullOptions, progress func(float64)) (*Artifact, error) {
 	h := sha256.New()
 	return m.collect(vm, a, func(file string, a *Artifact) error {
 		f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)

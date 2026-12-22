@@ -7,6 +7,8 @@ COPY . .
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
       -o internal/winhelper/qfa-winhelper.exe ./cmd/qfa-winhelper \
+ && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
+      -o internal/linhelper/qfa-linhelper ./cmd/qfa-linhelper \
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/qfa-server ./cmd/qfa-server
 # dwarf2json turns a vmlinux's DWARF into Volatility 3 symbols (mem_analyze).
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \

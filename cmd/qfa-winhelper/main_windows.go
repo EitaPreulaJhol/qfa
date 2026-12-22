@@ -111,6 +111,12 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "devnode" {
 		os.Exit(devnodeMain(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "procdump" {
+		os.Exit(procdumpMain(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "modules" {
+		os.Exit(modulesMain())
+	}
 	portName := flag.String("port", "org.qfa.kd.0", "virtio-serial port name")
 	filesName := flag.String("files", "", "virtio-serial port of qfa-server's file service")
 	var fetches []string

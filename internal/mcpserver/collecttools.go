@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -40,6 +42,40 @@ type artifactListOut struct {
 
 type artifactIDIn struct {
 	ArtifactID string `json:"artifact_id" jsonschema:"from artifact_list"`
+}
+
+type procDumpIn struct {
+	VMID string `json:"vm_id" jsonschema:"VM id"`
+	PID  int    `json:"pid,omitempty" jsonschema:"the process"`
+	Name string `json:"name,omitempty" jsonschema:"or its name, when only one process has it"`
+	Mini bool   `json:"mini,omitempty" jsonschema:"a small dump: threads, stacks and data, without the contents of code and other read-only files (default: all its memory)"`
+	Note string `json:"note,omitempty" jsonschema:"a note kept with the dump"`
+	Wait *int   `json:"wait,omitempty" jsonschema:"wait up to this many seconds (default 30, 0: return the task at once, max 600); then follow it with task_info"`
+}
+
+type procCrashIn struct {
+	VMID   string `json:"vm_id" jsonschema:"VM id"`
+	Enable bool   `json:"enable" jsonschema:"true: keep a dump of every process that crashes from now on; false: as before"`
+}
+
+type crashCollectIn struct {
+	VMID         string   `json:"vm_id" jsonschema:"VM id"`
+	Seq          int64    `json:"seq,omitempty" jsonschema:"the crash event's seq (default: the latest crash)"`
+	NoMemory     bool     `json:"no_memory,omitempty" jsonschema:"leave out the memory dump, by far the largest part (it takes the VM's RAM in disk while it is made, and replaces the VM's latest dump)"`
+	ModuleBuilds []string `json:"module_builds,omitempty" jsonschema:"Linux: module builds to resolve the stack with, as in crash_report"`
+	Note         string   `json:"note,omitempty" jsonschema:"a note kept with the archive"`
+	Wait         *int     `json:"wait,omitempty" jsonschema:"wait up to this many seconds (default 30, 0: return the task at once, max 600); then follow it with task_info"`
+}
+
+type symLookupIn struct {
+	VMID       string   `json:"vm_id,omitempty" jsonschema:"with module: the Windows VM"`
+	Module     string   `json:"module,omitempty" jsonschema:"a file of the VM: a path, or a name in System32 or its drivers directory, e.g. ntoskrnl.exe, securekernel.exe, tcpip.sys"`
+	ArtifactID string   `json:"artifact_id,omitempty" jsonschema:"or a collected PE image (guest_file_pull)"`
+	BuildID    string   `json:"build_id,omitempty" jsonschema:"or a build_windows_driver build"`
+	PDB        string   `json:"pdb,omitempty" jsonschema:"or the PDB's symbol server path, <name>.pdb/<GUID><age>"`
+	Base       string   `json:"base,omitempty" jsonschema:"the module's address, hex (default for a loaded kernel module of the VM: where it is); e.g. win_securekernel's base"`
+	Queries    []string `json:"queries" jsonschema:"symbol names (NtCreateFile, nt!KiSystemCall64, Skpg*) and hex addresses (0x...: in the loaded module, or relative to its base)"`
+	Limit      int      `json:"limit,omitempty" jsonschema:"matches per name with * or ? (default 50, max 1000)"`
 }
 
 func collectWait(w *int) int {
@@ -87,7 +123,52 @@ func (s *Server) registerCollect() {
 			t, err = s.waitTask(ctx, t, collectWait(in.Wait))
 			return nil, t, err
 		})
-	addTool(s, &mcp.Tool{Name: "artifact_list", Description: "Files collected from VMs (guest_file_pull, artifact_save), newest first: id, VM, kind, name, source, size, SHA-256, note and host path. GET /ui/api/artifacts/<id> downloads one.",
+	addTool(s, &mcp.Tool{Name: "proc_dump", Description: "Dump one guest process, live, as an artifact: a core file (Linux, for gdb) or a minidump (Windows, for WinDbg), with all threads and memory. The process stops only while it is copied. Needs nothing in the guest but the agent. Not for protected Windows processes (kd_dump sees those). For processes that crash: proc_crash_dumps. A task."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in procDumpIn) (*mcp.CallToolResult, *vmm.Task, error) {
+			t, err := s.mgr.ProcDump(ctx, in.VMID, vmm.ProcDumpOptions{PID: in.PID, Name: in.Name, Mini: in.Mini, Note: in.Note})
+			if err != nil {
+				return nil, nil, err
+			}
+			t, err = s.waitTask(ctx, t, collectWait(in.Wait))
+			return nil, t, err
+		})
+	addTool(s, &mcp.Tool{Name: "proc_crash_dumps", Description: "Have the guest keep a dump of every user process that crashes (Linux: kernel.core_pattern, until it reboots; Windows: Windows Error Reporting's LocalDumps), or stop that. Returns the path to give guest_file_pull."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in procCrashIn) (*mcp.CallToolResult, *vmm.CrashDumps, error) {
+			r, err := s.mgr.ProcCrashDumps(ctx, in.VMID, in.Enable)
+			return nil, r, err
+		})
+	addTool(s, &mcp.Tool{Name: "crash_collect", Description: "Pack a crash into one archive (.tar.gz) kept as an artifact: crash_report, the registers of every CPU, the memory dump, a screenshot, the serial log, the events, the loaded modules if the guest survived, and System.map of a qfa kernel. manifest.json lists what is in it and what could not be had, and why. Call it before restoring a snapshot. A task."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in crashCollectIn) (*mcp.CallToolResult, *vmm.Task, error) {
+			t, err := s.mgr.CrashCollect(ctx, in.VMID, vmm.CrashCollectOptions{Seq: in.Seq, Memory: !in.NoMemory, ModuleBuilds: in.ModuleBuilds, Note: in.Note})
+			if err != nil {
+				return nil, nil, err
+			}
+			t, err = s.waitTask(ctx, t, collectWait(in.Wait))
+			return nil, t, err
+		})
+	addTool(s, &mcp.Tool{Name: "sym_lookup", Description: "Windows symbols without a debugger: names to addresses, addresses to names (and source lines, for private PDBs such as your drivers'), from the module's PDB, fetched through qfa's symbol cache. For a loaded kernel module of a running VM the addresses are the live ones."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in symLookupIn) (*mcp.CallToolResult, *vmm.SymLookupResult, error) {
+			o := vmm.SymLookupOptions{VM: in.VMID, Module: in.Module, ArtifactID: in.ArtifactID, PDB: in.PDB, Queries: in.Queries, Limit: min(in.Limit, 1000)}
+			if in.Base != "" {
+				v, err := strconv.ParseUint(strings.TrimPrefix(strings.ReplaceAll(in.Base, "`", ""), "0x"), 16, 64)
+				if err != nil {
+					return nil, nil, fmt.Errorf("base: %q is not a hex address", in.Base)
+				}
+				o.Base = v
+			}
+			if in.BuildID != "" {
+				st, err := s.bld.Get(in.BuildID)
+				if err != nil {
+					return nil, nil, err
+				}
+				if o.Image = st.Artifacts[st.Name+".sys"]; o.Image == "" {
+					return nil, nil, fmt.Errorf("build %s has no .sys", in.BuildID)
+				}
+			}
+			r, err := s.mgr.SymLookup(ctx, o)
+			return nil, r, err
+		})
+	addTool(s, &mcp.Tool{Name: "artifact_list", Description: "Files collected from VMs (guest_file_pull, artifact_save, proc_dump, crash_collect), newest first: id, VM, kind, name, source, size, SHA-256, note and host path. GET /ui/api/artifacts/<id> downloads one.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in artifactListIn) (*mcp.CallToolResult, artifactListOut, error) {
 			list, err := s.mgr.Artifacts(in.VMID)

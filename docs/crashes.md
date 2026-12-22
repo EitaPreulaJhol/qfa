@@ -44,6 +44,50 @@ that crashed with `keep_crashed`, left paused at its crash for inspection.
 Note that runs restored from one snapshot share the kernel's random state:
 use the clock, not `/dev/urandom`, to vary them.
 
+## One archive per crash: crash_collect
+
+`crash_collect` packs a crash into a `.tar.gz` that outlives the VM (an
+[artifact](vms.md#commands-and-files)): `crash_report`'s result, every CPU's
+registers, the memory dump, a screenshot, the serial log, the VM's events, the
+loaded modules if the guest survived, and `System.map` of a qfa kernel.
+`manifest.json` says what is inside, and what could not be had and why. Call
+it before restoring a snapshot:
+
+```sh
+bin/qfa call events_wait '{"vm_id":"<id>","types":["crash"],"timeout_s":600}'
+bin/qfa call crash_collect '{"vm_id":"<id>","note":"after the resize ioctl"}'
+bin/qfa call snapshot_restore '{"vm_id":"<id>","name":"clean"}'
+```
+
+The registers and memory are those of the moment of the call. The dump
+(`memory.dmp` for WinDbg, `memory.vmcore` for crash and drgn) needs up to
+twice the VM's RAM in free disk while it is packed, and replaces the VM's
+latest dump; `no_memory=true` leaves it out. The memory and the serial log
+hold whatever the guest had in them, secrets included: mind that before
+sharing an archive.
+
+## Dumps of processes: proc_dump
+
+`proc_dump` dumps one live process of the guest, by `pid` or `name`: all its
+threads, registers and memory, as a core file (Linux, for gdb) or a minidump
+(Windows, for WinDbg). The process is stopped only while it is copied. The
+guest needs nothing but its agent: qfa brings the helper. `mini=true` leaves
+out the contents of code and other read-only files.
+
+```sh
+bin/qfa call proc_dump '{"vm_id":"<id>","name":"nginx"}'
+gdb /path/to/nginx <the artifact's path>
+```
+
+Memory a Linux program never touched, asked to leave out of dumps
+(`MADV_DONTDUMP`) or mapped from a device is not in the core. Protected Windows
+processes (such as `csrss.exe`) refuse; `kd_dump` sees them.
+
+`proc_crash_dumps enable=true` has the guest keep a dump of every process that
+crashes, and returns the path to give `guest_file_pull`. On Linux it sets
+`kernel.core_pattern` until the guest reboots (cores are kept whatever
+`ulimit -c` says); on Windows, Windows Error Reporting's `LocalDumps`.
+
 ## Windows crash dumps (kd_dump)
 
 `kd_dump` has QEMU write a Windows crash dump of the target from outside the

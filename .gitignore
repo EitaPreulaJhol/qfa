@@ -3,3 +3,4 @@ bin/
 data/
 deploy/.env
 internal/winhelper/qfa-winhelper.exe
+internal/linhelper/qfa-linhelper

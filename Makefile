@@ -5,29 +5,31 @@ DOCKER_GO = docker run --rm -u $$(id -u):$$(id -g) -e HOME=/tmp \
 	-v $(CURDIR):/w -w /w $(GO_IMAGE)
 COMPOSE = docker compose -f deploy/docker-compose.yml --env-file deploy/.env
 
-.PHONY: mac mac-build build winhelper test vet fmt fmt-check check hooks tidy image build-images up down logs e2e
+.PHONY: mac mac-build build helpers test vet fmt fmt-check check hooks tidy image build-images up down logs e2e
 
 WINHELPER = internal/winhelper/qfa-winhelper.exe
+LINHELPER = internal/linhelper/qfa-linhelper
 
-# The Windows helper is embedded in qfa-server, so it is built first.
-winhelper:
-	$(DOCKER_GO) sh -c 'GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(WINHELPER) ./cmd/qfa-winhelper'
+# The guest helpers are embedded in qfa-server, so they are built first.
+helpers:
+	$(DOCKER_GO) sh -c 'GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(WINHELPER) ./cmd/qfa-winhelper && \
+	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(LINHELPER) ./cmd/qfa-linhelper'
 
-build: winhelper
+build: helpers
 	$(DOCKER_GO) sh -c 'CGO_ENABLED=0 go build -o bin/ ./cmd/qfa-server ./cmd/qfa'
 
 # macOS: VMs run natively on HVF, without containers (docs/macos.md).
 MAC_ARCH ?= $(if $(filter arm64,$(shell uname -m)),arm64,amd64)
-mac-build: winhelper
+mac-build: helpers
 	$(DOCKER_GO) sh -c 'GOOS=darwin GOARCH=$(MAC_ARCH) CGO_ENABLED=0 go build -o bin/darwin-$(MAC_ARCH)/ ./cmd/qfa-server ./cmd/qfa'
 
 mac: mac-build
 	./scripts/mac-up.sh bin/darwin-$(MAC_ARCH)
 
-test: winhelper
+test: helpers
 	$(DOCKER_GO) go test -race ./...
 
-vet: winhelper
+vet: helpers
 	$(DOCKER_GO) sh -c 'go vet ./... && go vet -tags e2e ./e2e && GOOS=windows go vet ./cmd/qfa-winhelper'
 
 # End-to-end scenarios against the running stack (real VMs; tens of minutes).

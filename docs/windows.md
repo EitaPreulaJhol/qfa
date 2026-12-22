@@ -168,6 +168,20 @@ server by default; `off` for offline use). The files are readable by every
 user of the host, for use with other tools. Symbols therefore survive debugger
 VMs, and those VMs need no network. `kd_symbols` shows the cache.
 
+**Without a debugger**, `sym_lookup` reads the PDB itself: names (also with
+`*` and `?`) to addresses, addresses to names, and source lines where the PDB
+has them (your drivers'). The module is a file of a VM, a collected file, a
+driver build, or a PDB's path on the symbol server:
+
+```sh
+bin/qfa call sym_lookup '{"vm_id":"<id>","module":"ntoskrnl.exe","queries":["KiSystemCall64","Psp*Notify*"]}'
+bin/qfa call sym_lookup '{"vm_id":"<id>","module":"securekernel.exe","base":"0xfffff8062e429000","queries":["SkpgVerifyExtents"]}'
+bin/qfa call sym_lookup '{"build_id":"<driver build>","base":"0xfffff80313370000","queries":["0xfffff80313371010"]}'
+```
+
+For a loaded kernel module of a VM, `va` is where it is now; for others
+(`securekernel.exe` among them) give `base`, or use the `rva`.
+
 ## Windows Secure Kernel (VBS, VTL1)
 
 `vm_create vbs=true` exposes VT-x to a Windows guest (qemux hides it from
