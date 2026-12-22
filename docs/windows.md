@@ -217,10 +217,11 @@ Approach from J. Jagt, *Analysis of Windows Secure Kernel security bugs*
 (Radboud, 2025), and ntoseye's VBS notes.
 
 **Secure calls.** `win_sk_trace` counts the calls NT makes into VTL1 for a
-time window or while a guest command runs: a gdb hardware breakpoint on
-`nt!VslpEnterIumSecureMode` that never stops the guest reads the secure
-service call number (SSCN, in `rdx`) and the caller, and kd names the
-callers. SSCNs change between builds; this maps them on the guest's own:
+time window or while a guest command runs. It is a `dbg_trace` of
+`nt!VslpEnterIumSecureMode`: a gdb hardware breakpoint logs the secure
+service call number (SSCN, in `rdx`) and the caller, then goes on; names come
+from the PDBs, so it needs no kd. SSCNs change between builds; this maps them
+on the guest's own, and an artifact keeps every call in order:
 
 ```sh
 qfa call win_sk_trace '{"vm_id":"<id>","seconds":30}'

@@ -42,20 +42,6 @@ func TestKDSymbols(t *testing.T) {
 	}
 }
 
-func TestLnTarget(t *testing.T) {
-	out := "(fffff807`eb4c1200)   nt!VslCreateSecureSection+0x5c   |  (fffff807`eb4c1400)   nt!VslOther\r\n"
-	mm := kdLnRe.FindAllStringSubmatch(out, -1)
-	if len(mm) != 2 {
-		t.Fatalf("got %q", mm)
-	}
-	if a, ok := lnTarget(mm[0][1], mm[0][2]); !ok || a != "0xfffff807eb4c125c" || mm[0][2] != "nt!VslCreateSecureSection+0x5c" {
-		t.Fatalf("got %s %v", a, ok)
-	}
-	if a, _ := lnTarget(mm[1][1], mm[1][2]); a != "0xfffff807eb4c1400" {
-		t.Fatalf("got %s", a)
-	}
-}
-
 func TestWalk(t *testing.T) {
 	// cr3 -> PML4 at 0x1000, PDPT at 0x2000, PD at 0x3000 (2M page), PT at 0x4000.
 	mem := map[uint64]uint64{}

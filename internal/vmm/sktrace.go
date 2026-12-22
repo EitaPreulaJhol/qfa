@@ -1,24 +1,23 @@
 package vmm
 
 import (
+	"bufio"
+	"cmp"
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
-	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
-
-	"qfa/internal/events"
 )
 
-//go:embed qfa_sktrace.py
-var qfaSKTracePy []byte
+// skEntry is the NT function all secure calls go through. Its second
+// parameter is the secure service call number.
+const skEntry = "nt!VslpEnterIumSecureMode"
 
 // SKTraceOptions configures WinSKTrace.
 type SKTraceOptions struct {
@@ -50,42 +49,13 @@ type SKTraceResult struct {
 	DurationS    float64      `json:"duration_s"`
 	Calls        []SKCallStat `json:"calls"`
 	ShellOutput  string       `json:"shell_output,omitempty"`
+	Artifacts    []Artifact   `json:"artifacts,omitempty"` // every call, in order
 	Message      string       `json:"message,omitempty"`
-}
-
-var (
-	kdAddrRe = regexp.MustCompile("(?m)^([0-9a-f]{8}`[0-9a-f]{8})\\s+nt!VslpEnterIumSecureMode\\b")
-	// ln output: "(fffff807`eb4c1234)   nt!VslCreateSecureSection+0x5c   |  (...)"
-	kdLnRe = regexp.MustCompile("\\(([0-9a-f]{8}`[0-9a-f]{8})\\)\\s+(\\S+)")
-)
-
-// kdRun runs commands on a kd session, breaking in first if the target
-// runs and resuming it afterwards.
-func (m *Manager) kdRun(ctx context.Context, vm *VM, cmd string, wait time.Duration) (string, error) {
-	running := !kdBroken(vm)
-	if running {
-		if r, err := m.KDBreak(ctx, vm.ID, time.Minute); err != nil {
-			return "", err
-		} else if r.State != "broken" {
-			return "", errors.New("kd did not break in within a minute")
-		}
-	}
-	res, err := m.KDCommand(ctx, vm.ID, cmd, wait)
-	if running {
-		if _, gerr := m.KDCommand(ctx, vm.ID, "g", 2*time.Second); err == nil {
-			err = gerr
-		}
-	}
-	if err != nil {
-		return "", err
-	}
-	return res.Output, nil
 }
 
 // WinSKTrace counts the secure calls (VTL0 -> VTL1) NT makes for a while:
 // per secure service call number (SSCN), with the NT functions that made
-// them. It uses a gdb hardware breakpoint on nt!VslpEnterIumSecureMode that
-// never stops the guest, and kd for the symbols.
+// them. It is a dbg_trace of skEntry, whose hits it adds up.
 func (m *Manager) WinSKTrace(ctx context.Context, id string, o SKTraceOptions) (*SKTraceResult, error) {
 	vm, err := m.Get(id)
 	if err != nil {
@@ -94,11 +64,14 @@ func (m *Manager) WinSKTrace(ctx context.Context, id string, o SKTraceOptions) (
 	if vm.OS != "windows" {
 		return nil, errors.New("not a Windows VM")
 	}
-	if vm.kdSession() == nil {
-		return nil, errors.New("kd is not attached: kd_attach first (it resolves nt!VslpEnterIumSecureMode and the callers)")
+	if err := vm.breakpoints(); err != nil {
+		return nil, err
 	}
 	if vm.Debugging() {
-		return nil, errors.New("gdb is attached: dbg_detach first (sk_trace uses its own gdb session)")
+		return nil, errors.New("gdb is attached: dbg_detach first (win_sk_trace uses its own gdb session)")
+	}
+	if kdBroken(vm) {
+		return nil, errors.New("kd has the guest stopped: resume it first (kd_command g)")
 	}
 	if o.Duration <= 0 {
 		o.Duration = 30 * time.Second
@@ -106,152 +79,88 @@ func (m *Manager) WinSKTrace(ctx context.Context, id string, o SKTraceOptions) (
 	if o.MaxHits <= 0 {
 		o.MaxHits = 5000
 	}
-	out, err := m.kdRun(ctx, vm, "x nt!VslpEnterIumSecureMode", 5*time.Minute)
-	if err != nil {
-		return nil, err
-	}
-	mm := kdAddrRe.FindStringSubmatch(out)
-	if mm == nil {
-		return nil, fmt.Errorf("kd did not resolve nt!VslpEnterIumSecureMode: %s", lastLine(out))
-	}
-	entry, _ := strconv.ParseUint(strings.ReplaceAll(mm[1], "`", ""), 16, 64)
-
-	if _, err := m.DebugAttach(ctx, id, AttachOptions{}); err != nil {
-		return nil, fmt.Errorf("attach gdb: %w", err)
-	}
-	detach := func() { m.DebugDetach(context.WithoutCancel(ctx), id) }
-	py := filepath.Join(vm.RunDir(), "qfa_sktrace.py")
-	if err := os.WriteFile(py, qfaSKTracePy, 0o644); err != nil {
-		detach()
-		return nil, err
-	}
-	for _, c := range []string{"source " + py, fmt.Sprintf("python qfa_sktrace_start(0x%x, %d)", entry, o.MaxHits)} {
-		if r, err := m.DebugCommand(ctx, id, c, time.Second, 4096); err != nil {
-			detach()
-			return nil, fmt.Errorf("%s: %w", c, err)
-		} else if strings.Contains(r.Output, "Error") || strings.Contains(r.Output, "Traceback") {
-			detach()
-			return nil, fmt.Errorf("%s: %s", c, r.Output)
-		}
-	}
-	vm.Events.Publish(events.Event{Class: ClassDebug, Type: "sk_trace", Source: "qfa", Detail: "tracing secure calls"})
-	start := time.Now()
-	if _, err := m.DebugContinue(ctx, id, 0); err != nil {
-		detach()
-		return nil, err
-	}
-	res := &SKTraceResult{Calls: []SKCallStat{}}
-	if o.Shell != "" {
-		cctx, cancel := context.WithTimeout(ctx, o.Duration)
-		r, err := vm.QGA().Exec(cctx, `C:\Windows\System32\cmd.exe`, []string{"/c", o.Shell}, nil, 64<<10)
-		cancel()
+	var res *SKTraceResult
+	_, err = m.RunTask(ctx, "win_sk_trace", id, "Trace secure calls", func(ctx context.Context, t *TaskRun) (any, error) {
+		r, err := m.trace(ctx, vm, DebugTraceOptions{Points: []TracePoint{{Location: skEntry, Log: []string{"$rdx"}}},
+			Stack: 1, Duration: o.Duration, MaxHits: o.MaxHits, Shell: o.Shell}, t)
 		if err != nil {
-			res.ShellOutput = "error: " + err.Error()
-		} else {
-			res.ShellOutput = tailStr(r.Stdout+r.Stderr, 4096)
+			return nil, err
 		}
-	} else {
-		select {
-		case <-ctx.Done():
-		case <-time.After(o.Duration):
-		}
-	}
-	res.DurationS = time.Since(start).Seconds()
-	if _, err := m.DebugInterrupt(context.WithoutCancel(ctx), id); err != nil {
-		detach()
-		return nil, err
-	}
-	r, err := m.DebugCommand(context.WithoutCancel(ctx), id, "python qfa_sktrace_dump()", time.Second, 1<<20)
-	detach()
+		res, err = skResult(r)
+		return res, err
+	})
 	if err != nil {
 		return nil, err
 	}
-	i := strings.Index(r.Output, "qfa-sktrace:{")
-	if i < 0 {
-		return nil, fmt.Errorf("tracer output: %s", tailStr(r.Output, 500))
-	}
-	var raw struct {
-		Hits  int  `json:"hits"`
-		Limit bool `json:"limit_reached"`
-		Calls map[string]struct {
-			Count   int            `json:"count"`
-			Callers map[string]int `json:"callers"`
-		} `json:"calls"`
-	}
-	line, _, _ := strings.Cut(r.Output[i+len("qfa-sktrace:"):], "\n")
-	if err := json.Unmarshal([]byte(line), &raw); err != nil {
-		return nil, fmt.Errorf("tracer output: %w", err)
-	}
-	res.Hits, res.LimitReached = raw.Hits, raw.Limit
-	addrs := map[string]bool{}
-	for k, v := range raw.Calls {
-		n, _ := strconv.Atoi(k)
-		st := SKCallStat{SSCN: n, Count: v.Count}
-		for a, c := range v.Callers {
-			st.Callers = append(st.Callers, SKCaller{Addr: a, Count: c})
-			addrs[a] = true
-		}
-		sort.Slice(st.Callers, func(i, j int) bool { return st.Callers[i].Count > st.Callers[j].Count })
-		res.Calls = append(res.Calls, st)
-	}
-	sort.Slice(res.Calls, func(i, j int) bool {
-		if res.Calls[i].Count != res.Calls[j].Count {
-			return res.Calls[i].Count > res.Calls[j].Count
-		}
-		return res.Calls[i].SSCN < res.Calls[j].SSCN
-	})
-	// Name the callers with kd (one ln per address, at most 64).
-	names := map[string]string{}
-	var list []string
-	for a := range addrs {
-		list = append(list, a)
-	}
-	sort.Strings(list)
-	if len(list) > 64 {
-		list = list[:64]
-	}
-	if len(list) > 0 {
-		cmd := ""
-		for i, a := range list {
-			if i > 0 {
-				cmd += "; "
-			}
-			cmd += "ln " + a
-		}
-		if out, err := m.kdRun(ctx, vm, cmd, 5*time.Minute); err == nil {
-			for _, mm := range kdLnRe.FindAllStringSubmatch(out, -1) {
-				if a, ok := lnTarget(mm[1], mm[2]); ok {
-					names[a] = mm[2]
-				}
-			}
-		} else {
-			res.Message = "callers not named: " + err.Error()
-		}
-	}
-	for i := range res.Calls {
-		for j := range res.Calls[i].Callers {
-			c := &res.Calls[i].Callers[j]
-			c.Function = names[c.Addr]
-		}
-	}
-	vm.Events.Publish(events.Event{Class: ClassDebug, Type: "sk_trace", Source: "qfa",
-		Detail: fmt.Sprintf("%d secure calls, %d services in %.0f s", res.Hits, len(res.Calls), res.DurationS)})
 	return res, nil
 }
 
-// lnTarget turns one "(SYMADDR)   mod!Func+0xOFF" of kd's ln output into
-// the address it names (SYMADDR+OFF, as "0x..." without leading zeros).
-func lnTarget(symAddr, name string) (string, bool) {
-	a, err := strconv.ParseUint(strings.ReplaceAll(symAddr, "`", ""), 16, 64)
-	if err != nil {
-		return "", false
+// skResult adds up a trace of skEntry.
+func skResult(r *DebugTraceResult) (*SKTraceResult, error) {
+	res := &SKTraceResult{Hits: r.Hits, LimitReached: r.LimitReached, DurationS: r.DurationS, Calls: []SKCallStat{}, Artifacts: r.Artifacts}
+	if r.Shell != nil {
+		res.ShellOutput = tailStr(r.Shell.Stdout+r.Shell.Stderr, 4096)
 	}
-	if _, off, ok := strings.Cut(name, "+0x"); ok {
-		o, err := strconv.ParseUint(off, 16, 64)
+	notes := slices.Clone(r.Notes)
+	if len(r.Artifacts) > 0 {
+		f, err := os.Open(r.Artifacts[0].Path)
 		if err != nil {
-			return "", false
+			return nil, err
 		}
-		a += o
+		defer f.Close()
+		skipped := 0
+		if res.Calls, skipped, err = secureCalls(f); err != nil {
+			return nil, err
+		}
+		if skipped > 0 {
+			notes = append(notes, fmt.Sprintf("%d calls not counted: their SSCN could not be read", skipped))
+		}
+	} else if r.Hits == 0 {
+		notes = append(notes, "no secure calls: is VBS running (win_vbs)?")
 	}
-	return fmt.Sprintf("0x%x", a), true
+	res.Message = strings.Join(notes, "; ")
+	return res, nil
+}
+
+// secureCalls counts the hits of a trace (JSON lines) per SSCN and caller.
+// skipped are those whose SSCN could not be read.
+func secureCalls(r io.Reader) (calls []SKCallStat, skipped int, err error) {
+	by := map[int]*SKCallStat{}
+	for d := json.NewDecoder(bufio.NewReader(r)); ; {
+		var h TraceHit
+		if err := d.Decode(&h); err == io.EOF {
+			break
+		} else if err != nil {
+			return nil, 0, err
+		}
+		v, err := strconv.ParseUint(h.Values["$rdx"], 0, 64)
+		if err != nil {
+			skipped++
+			continue
+		}
+		n := int(uint32(v)) // a 32-bit parameter: the upper half is garbage
+		c := by[n]
+		if c == nil {
+			c = &SKCallStat{SSCN: n, Callers: []SKCaller{}}
+			by[n] = c
+		}
+		c.Count++
+		if len(h.Stack) == 0 {
+			continue
+		}
+		f := h.Stack[0]
+		i := slices.IndexFunc(c.Callers, func(x SKCaller) bool { return x.Addr == f.Addr })
+		if i < 0 {
+			i = len(c.Callers)
+			c.Callers = append(c.Callers, SKCaller{Addr: f.Addr, Function: f.Func})
+		}
+		c.Callers[i].Count++
+	}
+	calls = []SKCallStat{}
+	for _, c := range by {
+		slices.SortFunc(c.Callers, func(a, b SKCaller) int { return cmp.Or(b.Count-a.Count, strings.Compare(a.Addr, b.Addr)) })
+		calls = append(calls, *c)
+	}
+	slices.SortFunc(calls, func(a, b SKCallStat) int { return cmp.Or(b.Count-a.Count, a.SSCN-b.SSCN) })
+	return calls, skipped, nil
 }

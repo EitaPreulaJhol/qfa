@@ -304,9 +304,9 @@ type winSKIn struct {
 }
 
 type winSKTraceIn struct {
-	VMID    string `json:"vm_id" jsonschema:"Windows VM id (VBS running, kd attached, gdb not attached)"`
+	VMID    string `json:"vm_id" jsonschema:"Windows VM id (VBS running, gdb not attached)"`
 	Seconds int    `json:"seconds,omitempty" jsonschema:"how long to trace (default 30, max 600); with shell, its timeout"`
-	MaxHits int    `json:"max_hits,omitempty" jsonschema:"stop counting after this many calls (default 5000)"`
+	MaxHits int    `json:"max_hits,omitempty" jsonschema:"stop counting after this many calls (default 5000, max 100000)"`
 	Shell   string `json:"shell,omitempty" jsonschema:"cmd.exe command run in the guest while tracing (the trace ends with it), to see which secure calls an action makes"`
 }
 
@@ -338,10 +338,10 @@ func (s *Server) registerProfiles() {
 			return nil, r, err
 		})
 
-	addTool(s, &mcp.Tool{Name: "win_sk_trace", Description: "Trace the secure calls (VTL0 -> VTL1) Windows makes: counts per secure service call number (SSCN), with the NT functions that made them (e.g. nt!VslCreateSecureSection+0x5c), over a time window or while a guest command runs. A gdb hardware breakpoint on nt!VslpEnterIumSecureMode counts calls without stopping the guest; kd names the callers. SSCNs change between Windows builds: this maps them on the guest's own build. Use it to find the secure service an action reaches before setting VTL1 breakpoints (win_securekernel, dbg_break hardware=true)."},
+	addTool(s, &mcp.Tool{Name: "win_sk_trace", Description: "Trace the secure calls (VTL0 -> VTL1) Windows makes: counts per secure service call number (SSCN), with the NT functions that made them (e.g. nt!VslCreateSecureSection+0x5c), over a time window or while a guest command runs. A dbg_trace of nt!VslpEnterIumSecureMode: a hardware breakpoint that logs and goes on, with names from the PDBs; kd is not needed, but may be attached with the guest running. The artifact has every call in order. SSCNs change between Windows builds: this maps them on the guest's own build. Use it to find the secure service an action reaches before setting VTL1 breakpoints (win_securekernel, dbg_break hardware=true)."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in winSKTraceIn) (*mcp.CallToolResult, *vmm.SKTraceResult, error) {
 			r, err := s.mgr.WinSKTrace(ctx, in.VMID, vmm.SKTraceOptions{Duration: time.Duration(capInt(in.Seconds, 30, 600)) * time.Second,
-				MaxHits: in.MaxHits, Shell: in.Shell})
+				MaxHits: capInt(in.MaxHits, 5000, 100000), Shell: in.Shell})
 			return nil, r, err
 		})
 

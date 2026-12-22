@@ -1030,6 +1030,9 @@ func (m *Manager) patchGuardRegion(ctx context.Context, vm *VM, r *CrashReport) 
 	r.Notes = append(r.Notes, fmt.Sprintf("PatchGuard found %s modified; a kd 'bp' there (bl lists them) is the usual cause when kd attached after boot", sym))
 }
 
+// ln output: "(fffff807`eb4c1234)   nt!VslCreateSecureSection+0x5c   |  (...)"
+var kdLnRe = regexp.MustCompile("\\(([0-9a-f]{8}`[0-9a-f]{8})\\)\\s+(\\S+)")
+
 // lnFirst returns the symbol kd's "ln" puts at or before the address.
 func lnFirst(out string) string {
 	if m := kdLnRe.FindStringSubmatch(out); m != nil {

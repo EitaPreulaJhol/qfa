@@ -1304,7 +1304,7 @@ func (vm *VM) onQMPEvent(e qmp.Event) {
 	case "STOP", "RESUME":
 		if vm.Debugging() {
 			// gdb's stops: published as debug events, and a tracing
-			// breakpoint (win_sk_trace) makes thousands of them.
+			// breakpoint (dbg_trace) makes thousands of them.
 			return
 		}
 		ev.Class = events.ClassLifecycle
