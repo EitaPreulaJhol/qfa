@@ -7,6 +7,10 @@
 //	qfa-linhelper gdbserver PORT LOG ARG...  (dbg_user)
 //	qfa-linhelper memsearch PID NAME SPEC    (mem_search)
 //	qfa-linhelper ioctl < SPEC               (ioctl_send)
+//
+// and in the containers that build Windows drivers:
+//
+//	qfa-linhelper mkcat -out X.cat FILE...
 package main
 
 import (
@@ -39,6 +43,8 @@ func main() {
 		err = ioctlMain()
 	case len(os.Args) == 2 && os.Args[1] == "ioctl-run":
 		err = ioctlRun()
+	case len(os.Args) > 1 && os.Args[1] == "mkcat":
+		os.Exit(mkcatMain(os.Args[2:]))
 	case len(os.Args) == 4 && os.Args[1] == "cover":
 		err = coverMain(os.Args[2], os.Args[3])
 	case len(os.Args) > 3 && os.Args[1] == "kcov-exec":

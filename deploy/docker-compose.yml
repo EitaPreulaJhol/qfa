@@ -35,6 +35,7 @@ services:
       QFA_WORKSPACES: ${QFA_WORKSPACES:-}
       QFA_BUILD_IMAGE: ${QFA_BUILD_IMAGE:-qfa/build-linux:dev}
       QFA_WIN_BUILD_IMAGE: ${QFA_WIN_BUILD_IMAGE:-qfa/build-windows:dev}
+      QFA_WDK_BUILD_IMAGE: ${QFA_WDK_BUILD_IMAGE:-qfa/build-windows-wdk:dev}
       QFA_QEMU_BUILD_IMAGE: ${QFA_QEMU_BUILD_IMAGE:-qfa/build-qemu:dev}
       # Windows symbols: kd in debugger VMs fetches through qfa-server, which
       # keeps them in $QFA_ROOT/symcache. "off" serves only what is cached.

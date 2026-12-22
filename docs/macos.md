@@ -14,6 +14,11 @@ make mac                   # builds with Docker, then runs the server; data in ~
 `QFA_ROOT` must be on APFS (exFAT and network volumes have no unix sockets).
 `QFA_QEMU_BIN` picks another QEMU, `QFA_ACCEL=tcg` turns HVF off.
 
+Builds of kernels, modules and Windows drivers run in Docker, as on Linux,
+after `make build-images`. The source lines of `cov_run`, `ioctl_send` and
+crash reports come from `addr2line`, which macOS lacks: qfa runs the one in
+`qfa/build-linux`, so keep Docker running for them.
+
 What differs from Linux, and is refused with a reason rather than ignored:
 
 | | macOS |

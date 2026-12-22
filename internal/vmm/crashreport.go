@@ -658,7 +658,7 @@ func (s *symbolizer) resolve(ctx context.Context, frames []CrashFrame, isRIP []b
 		for i, r := range rs {
 			addrs[i] = r.addr
 		}
-		res, err := addr2lineInline(ctx, k[0], k[1], addrs)
+		res, err := s.m.addr2lineInline(ctx, k[0], k[1], addrs)
 		if err != nil {
 			s.notes = append(s.notes, "addr2line "+filepath.Base(k[0])+": "+err.Error())
 			continue
@@ -691,22 +691,12 @@ type fnLoc struct{ fn, loc string }
 
 // addr2lineInline resolves addresses with their inline chains: for each
 // address, the innermost function first.
-func addr2lineInline(ctx context.Context, obj, section string, addrs []uint64) ([][]fnLoc, error) {
-	args := []string{"-a", "-f", "-i", "-p", "-e", obj}
-	if section != "" {
-		args = append(args, "-j", section)
-	}
-	var in strings.Builder
-	for _, a := range addrs {
-		fmt.Fprintf(&in, "%#x\n", a)
-	}
-	cmd := exec.CommandContext(ctx, "addr2line", args...)
-	cmd.Stdin = strings.NewReader(in.String())
-	out, err := cmd.Output()
+func (m *Manager) addr2lineInline(ctx context.Context, obj, section string, addrs []uint64) ([][]fnLoc, error) {
+	out, err := m.runAddr2line(ctx, obj, section, addrs, "-a", "-f", "-i", "-p")
 	if err != nil {
 		return nil, err
 	}
-	return parseAddr2line(string(out)), nil
+	return parseAddr2line(out), nil
 }
 
 // parseAddr2line reads "addr2line -a -f -i -p" output:

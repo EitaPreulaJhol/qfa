@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -265,12 +264,12 @@ func (m *Manager) resolveCov(ctx context.Context, vm *VM, o CovOptions, pcs []ui
 	}
 	actx, acancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer acancel()
-	if err := addr2line(actx, vmlinux, "", kernelPCs, func(fn, loc string) { add(fn, loc, "") }); err != nil {
+	if err := m.addr2line(actx, vmlinux, "", kernelPCs, func(fn, loc string) { add(fn, loc, "") }); err != nil {
 		res.Message = "addr2line vmlinux: " + err.Error()
 	}
 	for i, offs := range modPCs {
 		s := secs[i]
-		if err := addr2line(actx, s.ko, s.sec, offs, func(fn, loc string) { add(fn, loc, s.mod) }); err != nil {
+		if err := m.addr2line(actx, s.ko, s.sec, offs, func(fn, loc string) { add(fn, loc, s.mod) }); err != nil {
 			res.Message = strings.TrimSpace(res.Message + "\naddr2line " + s.mod + ": " + err.Error())
 		}
 	}
@@ -306,25 +305,15 @@ func (m *Manager) resolveCov(ctx context.Context, vm *VM, o CovOptions, pcs []ui
 
 // addr2line resolves addresses (section offsets if section is set) to
 // "function, file:line" pairs.
-func addr2line(ctx context.Context, obj, section string, addrs []uint64, fn func(fn, loc string)) error {
+func (m *Manager) addr2line(ctx context.Context, obj, section string, addrs []uint64, fn func(fn, loc string)) error {
 	if len(addrs) == 0 {
 		return nil
 	}
-	args := []string{"-f", "-e", obj}
-	if section != "" {
-		args = append(args, "-j", section)
-	}
-	cmd := exec.CommandContext(ctx, "addr2line", args...)
-	var in strings.Builder
-	for _, a := range addrs {
-		fmt.Fprintf(&in, "%#x\n", a)
-	}
-	cmd.Stdin = strings.NewReader(in.String())
-	out, err := cmd.Output()
+	out, err := m.runAddr2line(ctx, obj, section, addrs, "-f")
 	if err != nil {
 		return err
 	}
-	l := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
+	l := strings.Split(strings.TrimRight(out, "\n"), "\n")
 	for i := 0; i+1 < len(l); i += 2 {
 		fn(l[i], l[i+1])
 	}

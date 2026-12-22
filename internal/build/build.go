@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -30,8 +31,9 @@ type Config struct {
 	Root string
 	// Image is the build container image (see images/build-linux).
 	Image string
-	// WinImage builds Windows drivers (see images/build-windows).
-	WinImage string
+	// WinImage builds Windows drivers (see images/build-windows), WDKImage
+	// those with Microsoft's WDK (images/build-windows-wdk).
+	WinImage, WDKImage string
 	// QemuImage builds QEMU (images/qemu, stage "build").
 	QemuImage string
 	Docker    *dockerapi.Client
@@ -41,7 +43,7 @@ type Config struct {
 	// OnSuccess, if set, runs after a build succeeds (e.g. to publish a
 	// Windows driver's PDB to the symbol cache).
 	OnSuccess func(Status)
-	// Tool is a host path of a qfa-server binary, mounted into the Windows
+	// Tool is a host path of qfa-linhelper, mounted into the Windows
 	// build container for "mkcat" (driver package catalogs).
 	Tool string
 	// MaxRunning is how many builds run at once (0: no limit); the others
@@ -332,12 +334,17 @@ func (b *Builder) StartModule(ctx context.Context, o ModuleOptions) (*Status, er
 	return b.start(ctx, "modules", b.cfg.Image, st, moduleScript, env, mounts, "")
 }
 
-// winDriverScript cross-builds a Windows kernel driver from the .c files at
-// the top of /src with llvm-mingw, with a CodeView PDB for kd, and signs it
-// with a persistent self-signed certificate (enough for test-signing mode).
-const winDriverScript = `set -eo pipefail
+// The scripts of a Windows kernel driver's build: one of the two toolchains
+// makes /out/$NAME.unsigned.sys and its CodeView PDB for kd from the sources
+// at the top of /src, and winDriverSign signs it with a persistent
+// self-signed certificate (enough for test-signing mode).
+const winDriverStart = `set -eo pipefail
 exec > >(tee /out/build.log) 2>&1
 shopt -s nullglob
+`
+
+// winDriverMingw: llvm-mingw and the mingw-w64 DDK headers (images/build-windows).
+const winDriverMingw = `
 srcs=(/src/*.c)
 [ ${#srcs[@]} -gt 0 ] || { echo "error: no .c files at the top of the source directory"; exit 1; }
 mkdir -p /tmp/obj
@@ -366,6 +373,48 @@ cd /out
 x86_64-w64-mingw32-clang -shared -nostdlib -nostartfiles -Wl,--subsystem,native -Wl,--entry,$ENTRY \
   -Wl,--dynamicbase -Wl,--nxcompat -Wl,--exclude-all-symbols -Wl,--pdb="$NAME.pdb" -o "$NAME.unsigned.sys" \
   /tmp/obj/*.o -lntoskrnl -lhal $LIBS $EXTRA
+`
+
+// winDriverWDK: clang-cl with Microsoft's headers and libraries, for C and
+// C++ (images/build-windows-wdk).
+const winDriverWDK = `
+srcs=(/src/*.c /src/*.cpp /src/*.cc /src/*.cxx)
+[ ${#srcs[@]} -gt 0 ] || { echo "error: no .c, .cpp, .cc or .cxx files at the top of the source directory"; exit 1; }
+mkdir -p /tmp/obj
+W=/opt/wdk
+CC="clang --driver-mode=cl --target=x86_64-pc-windows-msvc -Xclang -ivfsoverlay -Xclang $W/overlay.yaml"
+CC="$CC /nologo /c /kernel /O1 /Z7 /GS /Gy /W3 /X -D_AMD64_ -DAMD64 -D_WIN64 -D_WIN32_WINNT=0x0A00"
+case "$DEFINES" in *NTDDI_VERSION=*) ;; *) CC="$CC -DNTDDI_VERSION=0x0A000000" ;; esac
+ENTRY=GsDriverEntry
+KLIBS=
+if [ -n "$KMDF" ]; then
+  [ -d $W/include/kmdf/$KMDF ] || { echo "error: this WDK has no KMDF $KMDF"; exit 1; }
+  CC="$CC -DKMDF_VERSION_MAJOR=1 -DKMDF_VERSION_MINOR=${KMDF#1.} -imsvc $W/include/kmdf/$KMDF"
+  ENTRY=FxDriverEntry
+  KLIBS="/libpath:$W/lib/kmdf/$KMDF wdfdriverentry.lib wdfldr.lib"
+fi
+for f in "${srcs[@]}"; do
+  case "$f" in
+  # km/crt, the WDK's C library, is too old for Visual C++'s headers: C++
+  # gets the current one, whose printf functions are the kernel's then.
+  *.c) LANG_FLAGS="/std:c17" INC="km/crt km shared-wdk shared" ;;
+  *) LANG_FLAGS="/std:c++20 /GR- /EHs-c- /Zc:threadSafeInit- -Wglobal-constructors -D_NO_CRT_STDIO_INLINE" INC="vc ucrt km shared-wdk shared" ;;
+  esac
+  for d in $INC; do LANG_FLAGS="$LANG_FLAGS -imsvc $W/include/$d"; done
+  $CC $LANG_FLAGS $DEFINES -I/src "$f" /Fo/tmp/obj/$(basename "$f").obj
+done
+# As in the other toolchain: the kernel wants a .reloc section.
+printf 'void *const __qfa_reloc_anchor = (void *)&__qfa_reloc_anchor;\n' > /tmp/anchor.c
+$CC /tmp/anchor.c /Fo/tmp/obj/__qfa_anchor.obj
+cd /out
+# /tsaware:no: the kernel does not load a driver with that flag
+# (ERROR_INVALID_ADDRESS), and lld sets it unless told.
+lld-link /nologo /driver /tsaware:no /subsystem:native,10.00 /entry:$ENTRY /nodefaultlib /debug /pdb:"$NAME.pdb" /pdbaltpath:"$NAME.pdb" \
+  /dynamicbase /nxcompat /release /opt:ref /opt:icf /include:__qfa_reloc_anchor /out:"$NAME.unsigned.sys" \
+  /tmp/obj/*.obj /libpath:$W/lib/km $KLIBS ntoskrnl.lib hal.lib wmilib.lib bufferoverflowfastfailk.lib ntstrsafe.lib libcntpr.lib $LIBS
+`
+
+const winDriverSign = `
 # A code signing certificate, not a CA (openssl's default): Authenticode
 # rejects a CA certificate as the signer of a catalog (TRUST_E_BASIC_CONSTRAINTS).
 if [ ! -f /sign/qfa-test.key ] || openssl x509 -in /sign/qfa-test.crt -noout -ext basicConstraints 2>/dev/null | grep -q CA:TRUE; then
@@ -410,7 +459,10 @@ var (
 	winNameRe   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,31}$`)
 	winDefineRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(=[A-Za-z0-9_.]*)?$`)
 	winLibRe    = regexp.MustCompile(`^[a-z0-9_]+$`)
-	// KMDF versions with public headers (Windows-Driver-Frameworks).
+	// The WDK keeps some in directories: spb/1.1/spbcxstubs.
+	wdkLibRe = regexp.MustCompile(`^[a-z0-9_]+(\.[a-z0-9_]+)*(/[a-z0-9_]+(\.[a-z0-9_]+)*)*$`)
+	// KMDF versions with public headers (Windows-Driver-Frameworks); the WDK
+	// has 1.35 too.
 	kmdfRe = regexp.MustCompile(`^1\.(15|17|19|21|23|25|27|31|33)$`)
 )
 
@@ -423,6 +475,25 @@ type WinDriverOptions struct {
 	// KMDF is the framework version for a KMDF driver ("1.15" ... "1.33");
 	// empty for WDM.
 	KMDF string
+	// Toolchain is ToolchainMingw or ToolchainWDK; empty: the WDK for C++
+	// sources, else mingw.
+	Toolchain string
+}
+
+// The toolchains of a Windows driver build.
+const (
+	ToolchainMingw = "mingw"
+	ToolchainWDK   = "wdk"
+)
+
+// hasCXX says whether there are C++ files at the top of dir.
+func hasCXX(dir string) bool {
+	for _, ext := range []string{"cpp", "cc", "cxx"} {
+		if l, _ := filepath.Glob(filepath.Join(dir, "*."+ext)); len(l) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // StartWinDriver starts a Windows kernel driver build.
@@ -437,6 +508,22 @@ func (b *Builder) StartWinDriver(ctx context.Context, o WinDriverOptions) (*Stat
 	if !winNameRe.MatchString(o.Name) {
 		return nil, fmt.Errorf("invalid driver name %q (letters, digits, _; max 32)", o.Name)
 	}
+	cxx := hasCXX(src)
+	switch o.Toolchain {
+	case "":
+		o.Toolchain = ToolchainMingw
+		if cxx {
+			o.Toolchain = ToolchainWDK
+		}
+	case ToolchainMingw:
+		if cxx {
+			return nil, errors.New("C++ sources need toolchain wdk")
+		}
+	case ToolchainWDK:
+	default:
+		return nil, fmt.Errorf("toolchain %q: %s or %s", o.Toolchain, ToolchainMingw, ToolchainWDK)
+	}
+	wdk := o.Toolchain == ToolchainWDK
 	var defs, libs []string
 	for _, d := range o.Defines {
 		if !winDefineRe.MatchString(d) {
@@ -445,17 +532,21 @@ func (b *Builder) StartWinDriver(ctx context.Context, o WinDriverOptions) (*Stat
 		defs = append(defs, "-D"+d)
 	}
 	for _, l := range o.Libs {
-		if !winLibRe.MatchString(l) {
+		switch {
+		case wdk && wdkLibRe.MatchString(l):
+			libs = append(libs, l+".lib")
+		case !wdk && winLibRe.MatchString(l):
+			libs = append(libs, "-l"+l)
+		default:
 			return nil, fmt.Errorf("invalid library %q", l)
 		}
-		libs = append(libs, "-l"+l)
 	}
 	sign := filepath.Join(b.cfg.Root, "build", "win-signing")
 	if err := os.MkdirAll(sign, 0o755); err != nil {
 		return nil, err
 	}
-	if o.KMDF != "" && !kmdfRe.MatchString(o.KMDF) {
-		return nil, fmt.Errorf("unsupported KMDF version %q (1.15, 1.17, 1.19, 1.21, 1.23, 1.25, 1.27, 1.31 or 1.33)", o.KMDF)
+	if o.KMDF != "" && !kmdfRe.MatchString(o.KMDF) && !(wdk && o.KMDF == "1.35") {
+		return nil, fmt.Errorf("unsupported KMDF version %q (1.15, 1.17, 1.19, 1.21, 1.23, 1.25, 1.27, 1.31 or 1.33; toolchain wdk: 1.35 too)", o.KMDF)
 	}
 	st := Status{Kind: "windriver", Src: src, Name: o.Name, KMDF: o.KMDF}
 	env := []string{"NAME=" + o.Name, "DEFINES=" + strings.Join(defs, " "), "LIBS=" + strings.Join(libs, " "), "KMDF=" + o.KMDF}
@@ -466,7 +557,15 @@ func (b *Builder) StartWinDriver(ctx context.Context, o WinDriverOptions) (*Stat
 	if b.cfg.Tool != "" {
 		mounts = append(mounts, dockerapi.Bind(b.cfg.Tool, "/qfa/tool", true))
 	}
-	return b.start(ctx, "windrivers", b.cfg.WinImage, st, winDriverScript, env, mounts, "")
+	image, script := b.cfg.WinImage, winDriverMingw
+	if wdk {
+		image, script = b.cfg.WDKImage, winDriverWDK
+	}
+	started, err := b.start(ctx, "windrivers", image, st, winDriverStart+script+winDriverSign, env, mounts, "")
+	if err != nil && wdk {
+		err = fmt.Errorf("%w; the WDK image is made with `make wdk-image`, see docs/windows.md", err)
+	}
+	return started, err
 }
 
 func (b *Builder) start(ctx context.Context, kind, image string, st Status, script string, env []string, mounts []dockerapi.Mount, lockObj string) (_ *Status, err error) {

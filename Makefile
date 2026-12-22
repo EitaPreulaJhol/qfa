@@ -5,7 +5,7 @@ DOCKER_GO = docker run --rm -u $$(id -u):$$(id -g) -e HOME=/tmp \
 	-v $(CURDIR):/w -w /w $(GO_IMAGE)
 COMPOSE = docker compose -f deploy/docker-compose.yml --env-file deploy/.env
 
-.PHONY: mac mac-build build helpers test vet fmt fmt-check check hooks tidy image build-images up down logs e2e
+.PHONY: mac mac-build build helpers test vet fmt fmt-check check hooks tidy image build-images wdk-image up down logs e2e
 
 WINHELPER = internal/winhelper/qfa-winhelper.exe
 LINHELPER = internal/linhelper/qfa-linhelper
@@ -63,6 +63,11 @@ build-images:
 	docker build -t qfa/build-windows:dev images/build-windows
 	docker build -f images/qemu/Dockerfile --build-context patches=patches --target build -t qfa/build-qemu:dev images/qemu
 	docker build -f images/qemu/Dockerfile --build-context patches=patches -t qfa/qemu:dev images/qemu
+
+# Windows drivers in C++, or with Microsoft's headers (docs/windows.md).
+ACCEPT_MICROSOFT_LICENSES ?= no
+wdk-image:
+	docker build --build-arg ACCEPT_MICROSOFT_LICENSES=$(ACCEPT_MICROSOFT_LICENSES) -t qfa/build-windows-wdk:dev images/build-windows-wdk
 
 up: build-images
 	$(COMPOSE) up -d --build

@@ -48,6 +48,8 @@ type Config struct {
 	Root string
 	// QemuImage is the default container image for VMs.
 	QemuImage string
+	// BuildImage has the binutils that a host without them (macOS) needs.
+	BuildImage string
 	// Runtime runs the VMs. Native, when set, is the host's QEMU, and
 	// Runtime a native.Runtime: VMs are processes, not containers.
 	Runtime Runtime

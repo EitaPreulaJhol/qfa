@@ -6,6 +6,10 @@ set -eu
 bin=$1
 export QFA_ROOT="${QFA_ROOT:-$HOME/qfa}"
 export QFA_ADDR="${QFA_ADDR:-127.0.0.1:${QFA_PORT:-7700}}"
+# Docker Desktop need not have a socket at the usual place.
+if [ -z "${QFA_DOCKER_HOST:-}" ] && [ ! -S /var/run/docker.sock ]; then
+	QFA_DOCKER_HOST=$(docker context inspect -f '{{.Endpoints.docker.Host}}' 2>/dev/null) && export QFA_DOCKER_HOST || unset QFA_DOCKER_HOST
+fi
 novnc=1.6.0
 sum=5066103959ef4e9b10f37e5a148627360dd8414e4cf8a7db92bdbd022e728aaa
 

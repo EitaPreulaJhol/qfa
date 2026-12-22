@@ -61,13 +61,38 @@ catalog. Reloading removes the device first, which unloads the driver. See
 `examples/windows/qfa_kmdf_pnp` (`Boom` 1 crashes in `EvtDriverDeviceAdd`,
 2 in `EvtDeviceD0Entry`).
 
-Not supported: KMDF class extensions (SpbCx, UcmCx, ...: their headers ship
-only with the WDK) and UMDF (the client-side loader stub is not public, and
-UMDF drivers install only through an INF).
+### C++, and Microsoft's WDK
+
+Sources in C++ (`.cpp`, `.cc`, `.cxx`) are built with Microsoft's own headers
+and libraries instead (WDK, SDK, and Visual C++'s standard library headers;
+clang and lld still do the work). `"toolchain":"wdk"` does the same for a
+driver in C. The files come under Microsoft's licenses, so the image is not
+part of `make build-images`: read the licenses named in
+`images/build-windows-wdk/Dockerfile`, then make it once (1.7 GB):
+
+```sh
+make wdk-image ACCEPT_MICROSOFT_LICENSES=yes
+bin/qfa call build_windows_driver '{"src":"/path/to/ws/qfa_cpp","kmdf":"1.31"}'
+```
+
+Do not push that image to a registry. `examples/windows/qfa_cpp` is a KMDF
+driver with templates and RAII whose device answers `ioctl_send`. In the
+kernel there is no C++ runtime: no exceptions or RTTI, constructors of global
+objects do not run (the build warns), and `operator new` is yours to define.
+Headers that need no runtime (`<type_traits>`, `<utility>`, `<new>`...) work.
+
+- KMDF 1.35 is available too, and the class extensions: include
+  `<spb/1.1/spbcx.h>` and pass `"libs":["spb/1.1/spbcxstubs"]`.
+- The code targets Windows 10 1507 (`NTDDI_VERSION=0x0A000000`); for newer
+  APIs pass another in `defines`.
+- `QFA_WDK_BUILD_IMAGE` names another image.
+
+Not supported: UMDF, and class extensions with the default toolchain.
 
 `params` become REG_DWORD values in the service key (the `RegistryPath`
 DriverEntry receives). See `examples/windows/qfa_hello_win`. The mingw-w64
-headers lack a few newer WDK definitions; define them in your source.
+headers lack a few newer WDK definitions; define them in your source or use
+`"toolchain":"wdk"`.
 
 Large uploads: `qfa call guest_file_write - < args.json`.
 

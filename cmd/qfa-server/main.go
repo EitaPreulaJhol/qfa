@@ -50,13 +50,6 @@ func main() {
 	if len(os.Args) == 3 && os.Args[1] == "unixpipe" {
 		os.Exit(unixPipe(os.Args[2]))
 	}
-	// Tools for the Windows build container, which mounts this binary.
-	if len(os.Args) > 1 && os.Args[1] == "mkcat" {
-		os.Exit(mkcatMain(os.Args[2:]))
-	}
-	if len(os.Args) > 1 && os.Args[1] == "pehash" {
-		os.Exit(pehashMain(os.Args[2:]))
-	}
 	// Docker's HEALTHCHECK: the server's /healthz (no curl in the image).
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
 		os.Exit(healthcheck(env("QFA_ADDR", ":7700")))
@@ -128,7 +121,7 @@ func main() {
 		log.Error("limits", "err", err)
 		os.Exit(1)
 	}
-	mgr, err := vmm.New(vmm.Config{Root: *root, QemuImage: *qemuImage, Runtime: vms, Native: qemu, Log: log, SymCache: syms, Limits: lim})
+	mgr, err := vmm.New(vmm.Config{Root: *root, QemuImage: *qemuImage, BuildImage: *buildImage, Runtime: vms, Native: qemu, Log: log, SymCache: syms, Limits: lim})
 	if err != nil {
 		log.Error("vmm", "err", err)
 		os.Exit(1)
@@ -169,7 +162,7 @@ func main() {
 	if err != nil {
 		log.Warn("no build tool copy; Windows driver packages (INF + catalog) disabled", "err", err)
 	}
-	bld := build.New(build.Config{Root: *root, Image: *buildImage, WinImage: *winBuildImage, QemuImage: env("QFA_QEMU_BUILD_IMAGE", "qfa/build-qemu:dev"), Docker: dc, Workspaces: ws, Log: log, OnSuccess: publish, Tool: tool,
+	bld := build.New(build.Config{Root: *root, Image: *buildImage, WinImage: *winBuildImage, WDKImage: env("QFA_WDK_BUILD_IMAGE", "qfa/build-windows-wdk:dev"), QemuImage: env("QFA_QEMU_BUILD_IMAGE", "qfa/build-qemu:dev"), Docker: dc, Workspaces: ws, Log: log, OnSuccess: publish, Tool: tool,
 		MaxRunning: maxBuilds, MinFreeGiB: lim.MinFreeGiB})
 	for _, st := range bld.List() {
 		publish(st) // builds from before the cache existed

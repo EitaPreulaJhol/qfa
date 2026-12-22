@@ -12,12 +12,13 @@ import (
 )
 
 type winDriverBuildIn struct {
-	Src      string   `json:"src" jsonschema:"host directory (under a configured workspace) whose top-level .c files form the driver; DriverEntry is the entry point"`
-	Name     string   `json:"name,omitempty" jsonschema:"driver/service name (default: directory name)"`
-	Defines  []string `json:"defines,omitempty" jsonschema:"preprocessor defines, NAME or NAME=VALUE"`
-	Libs     []string `json:"libs,omitempty" jsonschema:"extra import libraries besides ntoskrnl and hal, e.g. fltmgr, ndis"`
-	KMDF     string   `json:"kmdf,omitempty" jsonschema:"build a KMDF driver against this framework version: 1.15 (Windows 10 1507+) ... 1.33 (Windows 11); your DriverEntry calls WdfDriverCreate as usual, qfa supplies the loader stub (FxDriverEntry)"`
-	WaitSecs int      `json:"wait_s,omitempty" jsonschema:"wait this long for the build to finish (default 120, max 1800)"`
+	Src       string   `json:"src" jsonschema:"host directory (under a configured workspace) whose top-level .c files (toolchain wdk: and .cpp, .cc, .cxx) form the driver; DriverEntry (C++: extern \"C\") is the entry point"`
+	Name      string   `json:"name,omitempty" jsonschema:"driver/service name (default: directory name)"`
+	Defines   []string `json:"defines,omitempty" jsonschema:"preprocessor defines, NAME or NAME=VALUE"`
+	Libs      []string `json:"libs,omitempty" jsonschema:"extra import libraries besides ntoskrnl and hal, e.g. fltmgr, ndis; with toolchain wdk also in directories, e.g. spb/1.1/spbcxstubs"`
+	KMDF      string   `json:"kmdf,omitempty" jsonschema:"build a KMDF driver against this framework version: 1.15 (Windows 10 1507+) ... 1.33 (Windows 11), with toolchain wdk also 1.35; your DriverEntry calls WdfDriverCreate as usual, qfa supplies the loader stub (FxDriverEntry)"`
+	Toolchain string   `json:"toolchain,omitempty" jsonschema:"mingw (mingw-w64's DDK headers, C only) or wdk (Microsoft's WDK, SDK and C++ library headers; C and C++). Default: wdk when there are C++ sources, else mingw. wdk needs an image that is built once with make wdk-image"`
+	WaitSecs  int      `json:"wait_s,omitempty" jsonschema:"wait this long for the build to finish (default 120, max 1800)"`
 }
 
 type winDriverLoadIn struct {
@@ -37,9 +38,9 @@ func (s *Server) registerWin() {
 			return nil, r, err
 		})
 
-	addTool(s, &mcp.Tool{Name: "build_windows_driver", Description: "Cross-build a Windows kernel driver (x64) from C sources with clang/lld (llvm-mingw, mingw-w64 DDK headers), with a PDB for kd and a test signature. Artifacts: <name>.sys, <name>.pdb, qfa-test.crt, and a driver package: <name>.inf (the source's own .inf if there is one, else generated for a root-enumerated device Root\\<name>, with KMDF sections for kmdf builds) and <name>.cat, a catalog signed with the test certificate. WDM by default; kmdf=1.xx for a KMDF driver (public WDF headers). Load it with win_driver_load; kd finds its PDB through qfa's symbol cache, where every successful build is published."},
+	addTool(s, &mcp.Tool{Name: "build_windows_driver", Description: "Cross-build a Windows kernel driver (x64) from C or C++ sources with clang/lld (mingw-w64 DDK headers or, for C++, Microsoft's WDK), with a PDB for kd and a test signature. Artifacts: <name>.sys, <name>.pdb, qfa-test.crt, and a driver package: <name>.inf (the source's own .inf if there is one, else generated for a root-enumerated device Root\\<name>, with KMDF sections for kmdf builds) and <name>.cat, a catalog signed with the test certificate. WDM by default; kmdf=1.xx for a KMDF driver (public WDF headers). Load it with win_driver_load; kd finds its PDB through qfa's symbol cache, where every successful build is published."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in winDriverBuildIn) (*mcp.CallToolResult, *build.Status, error) {
-			st, err := s.bld.StartWinDriver(ctx, build.WinDriverOptions{Src: in.Src, Name: in.Name, Defines: in.Defines, Libs: in.Libs, KMDF: in.KMDF})
+			st, err := s.bld.StartWinDriver(ctx, build.WinDriverOptions{Src: in.Src, Name: in.Name, Defines: in.Defines, Libs: in.Libs, KMDF: in.KMDF, Toolchain: in.Toolchain})
 			if err != nil {
 				return nil, nil, err
 			}
