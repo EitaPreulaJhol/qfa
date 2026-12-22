@@ -136,6 +136,9 @@ func (m *Manager) SaveSnapshot(ctx context.Context, id, name string, overwrite b
 			return 0, err
 		}
 	}
+	if err := m.dropUserDebug(ctx, vm); err != nil {
+		return 0, err
+	}
 	nodes, _, err := vm.snapshotNodes(ctx)
 	if err != nil {
 		return 0, err
@@ -168,6 +171,9 @@ func (m *Manager) LoadSnapshot(ctx context.Context, id, name string) (time.Durat
 	}
 	if !exists {
 		return 0, fmt.Errorf("no snapshot named %q", name)
+	}
+	if err := m.dropUserDebug(ctx, vm); err != nil {
+		return 0, err
 	}
 	nodes, _, err := vm.snapshotNodes(ctx)
 	if err != nil {

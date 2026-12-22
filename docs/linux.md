@@ -42,6 +42,33 @@ bin/qfa call dbg_backtrace '{"vm_id":"<id>"}'
 bin/qfa call dbg_command '{"vm_id":"<id>","command":"next"}'
 ```
 
+## Debugging a process: dbg_user
+
+`dbg_user` puts gdb on one process of a Linux guest instead of its kernel;
+the same `dbg_*` tools then work on it. Only the process stops: the guest and
+its agent run on.
+
+```sh
+bin/qfa call dbg_user '{"vm_id":"<id>","name":"nginx"}'        # or "pid":123
+bin/qfa call dbg_user '{"vm_id":"<id>","command":["/usr/bin/id","-u"]}'
+bin/qfa call dbg_break '{"vm_id":"<id>","location":"write"}'
+bin/qfa call dbg_continue '{"vm_id":"<id>"}'
+bin/qfa call dbg_command '{"vm_id":"<id>","command":"thread apply all bt"}'
+bin/qfa call dbg_detach '{"vm_id":"<id>"}'                    # the process runs on
+```
+
+- gdb runs on the host and `gdbserver` in the guest, over a virtio-serial port
+  plugged in for the session, so a VM without network works. Only the guest's
+  package `gdbserver` is needed; `install: true` installs it.
+- Symbols come from the guest's own files, separate debug info under
+  `/usr/lib/debug` included. gdb looks for sources on the host.
+- A command starts stopped in the dynamic loader: breakpoints in its libraries
+  stay pending until they load. What it prints is in the guest file `output`.
+- One debugger per VM: `dbg_detach` before `dbg_attach`. Snapshots, restores
+  and `vm_fork` detach it.
+- Not on stealth VMs, which have no virtio-serial. Windows processes are not
+  supported yet.
+
 ## Tracing with breakpoints: dbg_trace
 
 `dbg_trace` sets breakpoints that log and go on by themselves: at each hit

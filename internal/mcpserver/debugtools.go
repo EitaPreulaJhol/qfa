@@ -20,6 +20,14 @@ type dbgAttachIn struct {
 	ModuleBuilds []string `json:"module_builds,omitempty" jsonschema:"module build ids whose .ko symbols lx-symbols should load (also for modules loaded later)"`
 }
 
+type dbgUserIn struct {
+	VMID    string   `json:"vm_id" jsonschema:"Linux VM id (guest agent up)"`
+	PID     int      `json:"pid,omitempty" jsonschema:"attach to this process"`
+	Name    string   `json:"name,omitempty" jsonschema:"attach to the process of this name (comm, or its executable's file name)"`
+	Command []string `json:"command,omitempty" jsonschema:"start this program with its arguments and stop it at its first instruction, before its libraries load"`
+	Install bool     `json:"install,omitempty" jsonschema:"install gdbserver with the guest's package manager if it is missing (needs network)"`
+}
+
 type dbgRef struct {
 	VMID string `json:"vm_id" jsonschema:"VM id"`
 }
@@ -109,12 +117,18 @@ func (s *Server) registerDebug() {
 			return nil, res, err
 		})
 
-	addTool(s, &mcp.Tool{Name: "dbg_detach", Description: "Detach gdb; the guest resumes. Breakpoints are removed."},
+	addTool(s, &mcp.Tool{Name: "dbg_user", Description: "Debug one process of a Linux guest: attach to it by pid or name, or start a command. gdb runs on the host and gdbserver in the guest, over a virtio-serial port added for the session: no network needed. Then use the other dbg_* tools (dbg_break, dbg_continue, dbg_interrupt, dbg_backtrace, dbg_registers, dbg_eval, dbg_command e.g. 'thread apply all bt', 'info sharedlibrary') as with the kernel; only the process stops, the guest runs on. Symbols are read from the guest's files. dbg_detach leaves the process running (dbg_command kill ends it). Snapshots and vm_fork detach it. Works with HVF."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in dbgUserIn) (*mcp.CallToolResult, *vmm.AttachResult, error) {
+			res, err := s.mgr.DebugUser(ctx, in.VMID, vmm.UserDebugOptions{PID: in.PID, Name: in.Name, Command: in.Command, Install: in.Install})
+			return nil, res, err
+		})
+
+	addTool(s, &mcp.Tool{Name: "dbg_detach", Description: "Detach gdb; the guest (dbg_user: the process) resumes. Breakpoints are removed."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in dbgRef) (*mcp.CallToolResult, okOut, error) {
 			if err := s.mgr.DebugDetach(ctx, in.VMID); err != nil {
 				return nil, okOut{}, err
 			}
-			return nil, okOut{OK: true, Message: "detached; guest running"}, nil
+			return nil, okOut{OK: true, Message: "detached; the target runs on"}, nil
 		})
 
 	addTool(s, &mcp.Tool{Name: "dbg_command", Description: "Run any gdb CLI command in the attached debugger and return its output. Execution commands (next, step, stepi, finish, until, continue) wait up to wait_s for the guest to stop."},
@@ -123,7 +137,7 @@ func (s *Server) registerDebug() {
 			return nil, res, err
 		})
 
-	addTool(s, &mcp.Tool{Name: "dbg_break", Description: "Set a breakpoint (the guest must be stopped)."},
+	addTool(s, &mcp.Tool{Name: "dbg_break", Description: "Set a breakpoint (the target must be stopped)."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in dbgBreakIn) (*mcp.CallToolResult, *vmm.Breakpoint, error) {
 			b, err := s.mgr.DebugBreak(ctx, in.VMID, in.Location, in.Hardware, in.Temporary, in.Condition)
 			return nil, b, err
@@ -135,7 +149,7 @@ func (s *Server) registerDebug() {
 			return nil, res, err
 		})
 
-	addTool(s, &mcp.Tool{Name: "dbg_interrupt", Description: "Stop a running guest under the debugger."},
+	addTool(s, &mcp.Tool{Name: "dbg_interrupt", Description: "Stop the running guest, or dbg_user's process, under the debugger."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in dbgRef) (*mcp.CallToolResult, *vmm.DebugResult, error) {
 			res, err := s.mgr.DebugInterrupt(ctx, in.VMID)
 			return nil, res, err

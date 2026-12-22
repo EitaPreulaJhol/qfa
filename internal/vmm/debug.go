@@ -26,12 +26,15 @@ var qfaGdbPy []byte
 // ClassDebug is the event class for debugger stops.
 const ClassDebug = "debug"
 
-// Debugger is a gdb attached to a VM's gdbstub.
+// Debugger is a gdb attached to a VM's gdbstub, or to a process in it.
 type Debugger struct {
-	s           *gdbmi.Session
-	KernelBuild string    `json:"kernel_build,omitempty"`
-	Symbols     string    `json:"symbols,omitempty"`
-	AttachedAt  time.Time `json:"attached_at"`
+	s    *gdbmi.Session
+	gone chan struct{} // of a process: closed once its port is unplugged
+
+	Process     *DebuggedProcess `json:"process,omitempty"`
+	KernelBuild string           `json:"kernel_build,omitempty"`
+	Symbols     string           `json:"symbols,omitempty"`
+	AttachedAt  time.Time        `json:"attached_at"`
 }
 
 // Frame is a stack frame.
@@ -50,6 +53,7 @@ type StopInfo struct {
 	Bkpt     string `json:"breakpoint,omitempty"`
 	Signal   string `json:"signal,omitempty"`
 	ThreadID string `json:"cpu_thread,omitempty"`
+	ExitCode string `json:"exit_code,omitempty"` // of a process, octal
 	Frame    *Frame `json:"frame,omitempty"`
 }
 
@@ -72,7 +76,7 @@ func stopFrom(r *gdbmi.Record) *StopInfo {
 		return nil
 	}
 	s := func(k string) string { x, _ := r.Data[k].(string); return x }
-	return &StopInfo{Reason: s("reason"), Bkpt: s("bkptno"), Signal: s("signal-name"), ThreadID: s("thread-id"), Frame: frameFrom(r.Data["frame"])}
+	return &StopInfo{Reason: s("reason"), Bkpt: s("bkptno"), Signal: s("signal-name"), ThreadID: s("thread-id"), ExitCode: s("exit-code"), Frame: frameFrom(r.Data["frame"])}
 }
 
 func (f *Frame) String() string {
@@ -154,7 +158,7 @@ func (m *Manager) DebugAttach(ctx context.Context, id string, o AttachOptions) (
 			return nil, fmt.Errorf("kernel build %s has no vmlinux", o.KernelBuild)
 		}
 	}
-	self, err := os.Executable()
+	self, err := selfPath()
 	if err != nil {
 		return nil, err
 	}
@@ -166,20 +170,12 @@ func (m *Manager) DebugAttach(ctx context.Context, id string, o AttachOptions) (
 	if err != nil {
 		return nil, err
 	}
-	s, err := gdbmi.Start(dir, gdb)
+	dbg, err := m.startGDB(vm, dir, gdb, o.quiet)
 	if err != nil {
-		return nil, fmt.Errorf("start gdb: %w", err)
+		return nil, err
 	}
-	dbg := &Debugger{s: s, KernelBuild: o.KernelBuild, AttachedAt: time.Now().UTC()}
-	s.OnStop = func(r gdbmi.Record) {
-		if o.quiet {
-			return
-		}
-		st := stopFrom(&r)
-		vm.Events.Publish(events.Event{Class: ClassDebug, Type: "stopped", Source: "gdb",
-			Detail: strings.TrimSpace(st.Reason + " " + st.Frame.String()),
-			Data:   map[string]any{"reason": st.Reason, "breakpoint": st.Bkpt, "func": frameFunc(st.Frame)}})
-	}
+	dbg.KernelBuild = o.KernelBuild
+	s := dbg.s
 	fail := func(err error) (*AttachResult, error) {
 		s.Close()
 		return nil, err
@@ -196,19 +192,13 @@ func (m *Manager) DebugAttach(ctx context.Context, id string, o AttachOptions) (
 		msgs.WriteString(out)
 		return err
 	}
-	for _, c := range []string{"-gdb-set mi-async on", "-gdb-set pagination off", "-gdb-set confirm off",
-		"-gdb-set print pretty on", "-gdb-set width 0"} {
-		if err := run(c, false); err != nil {
-			return fail(err)
-		}
-	}
 	if kdir != "" {
 		if err := run("add-auto-load-safe-path "+kdir, true); err != nil {
 			return fail(err)
 		}
 		var ge *gdbmi.Error
 		if err := run("-file-exec-and-symbols "+gdbmi.Quote(filepath.Join(kdir, "vmlinux")), false); errors.As(err, &ge) {
-			// A gdb built without ELF (MacPorts'): still good for registers,
+			// A gdb built without ELF (MacPorts' without +multiarch): still good for registers,
 			// memory and addresses.
 			msgs.WriteString("warning: no symbols, this gdb cannot read the kernel's vmlinux: " + ge.Msg + "\n")
 			kdir = ""
@@ -255,6 +245,34 @@ func (m *Manager) DebugAttach(ctx context.Context, id string, o AttachOptions) (
 	return res, nil
 }
 
+func selfPath() (string, error) { return os.Executable() }
+
+// startGDB starts gdb in dir. quiet: its stops are no events.
+func (m *Manager) startGDB(vm *VM, dir, gdb string, quiet bool) (*Debugger, error) {
+	s, err := gdbmi.Start(dir, gdb)
+	if err != nil {
+		return nil, fmt.Errorf("start gdb: %w", err)
+	}
+	if !quiet {
+		s.OnStop = func(r gdbmi.Record) {
+			st := stopFrom(&r)
+			vm.Events.Publish(events.Event{Class: ClassDebug, Type: "stopped", Source: "gdb",
+				Detail: strings.TrimSpace(st.Reason + " " + st.Frame.String()),
+				Data:   map[string]any{"reason": st.Reason, "breakpoint": st.Bkpt, "func": frameFunc(st.Frame)}})
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, c := range []string{"-gdb-set mi-async on", "-gdb-set pagination off", "-gdb-set confirm off",
+		"-gdb-set print pretty on", "-gdb-set width 0"} {
+		if _, _, err := s.Exec(ctx, c); err != nil {
+			s.Close()
+			return nil, err
+		}
+	}
+	return &Debugger{s: s, AttachedAt: time.Now().UTC(), gone: make(chan struct{})}, nil
+}
+
 func frameFunc(f *Frame) string {
 	if f == nil {
 		return ""
@@ -271,7 +289,7 @@ func trimMessages(s string) string {
 	return s
 }
 
-// DebugDetach detaches gdb; the guest resumes.
+// DebugDetach detaches gdb; the guest, or the process, resumes.
 func (m *Manager) DebugDetach(ctx context.Context, id string) error {
 	vm, err := m.Get(id)
 	if err != nil {
@@ -284,15 +302,30 @@ func (m *Manager) DebugDetach(ctx context.Context, id string) error {
 	if dbg == nil {
 		return fmt.Errorf("no debugger attached to VM %s", id)
 	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second) // a dead guest does not answer
+	defer cancel()
 	if dbg.s.Running() {
 		_, _, _ = dbg.s.Exec(ctx, "-exec-interrupt")
+		if dbg.Process != nil {
+			m.interruptUser(ctx, vm, dbg)
+		}
 		wctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		_, _ = dbg.s.WaitStopped(wctx)
 		cancel()
 	}
+	if dbg.Process != nil {
+		// Once detached gdbserver ends, and gdb asks it one more thing (to
+		// close a file), three times.
+		_, _ = dbg.s.Console(ctx, "set remotetimeout 1")
+	}
 	_, _ = dbg.s.Console(ctx, "detach")
 	dbg.s.Close()
-	vm.Events.Publish(events.Event{Class: ClassDebug, Type: "detached", Source: "gdb", Detail: "guest resumed"})
+	detail := "guest resumed"
+	if dbg.Process != nil {
+		detail = "process " + dbg.Process.Name + " released"
+		<-dbg.gone
+	}
+	vm.Events.Publish(events.Event{Class: ClassDebug, Type: "detached", Source: "gdb", Detail: detail})
 	return nil
 }
 
@@ -325,13 +358,13 @@ func (m *Manager) DebugCommand(ctx context.Context, id, cli string, wait time.Du
 	if err != nil {
 		return nil, err
 	}
-	if noBreakpointsRe.MatchString(cli) {
+	if dbg.Process == nil && noBreakpointsRe.MatchString(cli) {
 		if err := vm.breakpoints(); err != nil {
 			return nil, err
 		}
 	}
 	if dbg.s.Running() && !isInterrupt(cli) {
-		return nil, fmt.Errorf("the guest is running; use dbg_interrupt (or dbg_continue with wait_s) first")
+		return nil, fmt.Errorf("the target is running; use dbg_interrupt (or dbg_continue with wait_s) first")
 	}
 	out, err := dbg.s.Console(ctx, cli)
 	res := &DebugResult{Output: capText(out, maxOut)}
@@ -349,9 +382,12 @@ func (m *Manager) DebugCommand(ctx context.Context, id, cli string, wait time.Du
 }
 
 // findGDB finds gdb: in $PATH or where macOS package managers put it;
-// MacPorts calls it ggdb. It only talks to QEMU's gdb stub, so on macOS it
+// MacPorts calls it ggdb. $QFA_GDB names another. It only talks to QEMU's gdb stub, so on macOS it
 // needs no code signature.
 func findGDB() (string, error) {
+	if p := os.Getenv("QFA_GDB"); p != "" {
+		return exec.LookPath(p)
+	}
 	for _, dir := range []string{"", "/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"} {
 		for _, name := range []string{"gdb", "ggdb"} {
 			if p, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
@@ -359,7 +395,7 @@ func findGDB() (string, error) {
 			}
 		}
 	}
-	return "", errors.New("gdb is not installed on this host (macOS: brew install gdb, or sudo port install gdb): the debugger tools need it")
+	return "", errors.New("gdb is not installed on this host (macOS: brew install gdb, or sudo port install gdb +multiarch): the debugger tools need it")
 }
 
 // noBreakpointsRe: gdb commands that step or set break- and watchpoints.
@@ -405,7 +441,7 @@ func (m *Manager) settle(ctx context.Context, dbg *Debugger, res *DebugResult, w
 	if res.State == "stopped" {
 		res.Stop = stopFrom(dbg.s.LastStop())
 	} else {
-		res.Message = "guest still running; wait with events_wait(types=[\"debug\"]) or call dbg_interrupt"
+		res.Message = "still running; wait with events_wait(types=[\"debug\"]) or call dbg_interrupt"
 	}
 	return res, nil
 }
@@ -442,6 +478,9 @@ func (m *Manager) DebugInterrupt(ctx context.Context, id string) (*DebugResult, 
 		if _, _, err := dbg.s.Exec(ctx, "-exec-interrupt"); err != nil {
 			return nil, err
 		}
+		if dbg.Process != nil {
+			m.interruptUser(ctx, vm, dbg)
+		}
 	}
 	return m.settle(ctx, dbg, &DebugResult{}, 5*time.Second)
 }
@@ -466,15 +505,17 @@ func (m *Manager) DebugBreak(ctx context.Context, id, location string, hw, temp 
 	if err != nil {
 		return nil, err
 	}
-	if err := vm.breakpoints(); err != nil {
-		return nil, err
-	}
 	dbg, err := vm.debugger()
 	if err != nil {
 		return nil, err
 	}
+	if dbg.Process == nil {
+		if err := vm.breakpoints(); err != nil {
+			return nil, err
+		}
+	}
 	if dbg.s.Running() {
-		return nil, fmt.Errorf("the guest is running; interrupt it first")
+		return nil, fmt.Errorf("the target is running; dbg_interrupt it first")
 	}
 	cmd := "-break-insert -f"
 	if hw {
@@ -517,7 +558,7 @@ func (m *Manager) DebugFrames(ctx context.Context, id string, limit int) ([]Fram
 		return nil, err
 	}
 	if dbg.s.Running() {
-		return nil, fmt.Errorf("the guest is running; interrupt it first")
+		return nil, fmt.Errorf("the target is running; dbg_interrupt it first")
 	}
 	rec, _, err := dbg.s.Exec(ctx, fmt.Sprintf("-stack-list-frames 0 %d", limit-1))
 	if err != nil {
@@ -604,7 +645,7 @@ func (m *Manager) DebugRegisters(ctx context.Context, id string, only []string) 
 		return nil, err
 	}
 	if dbg.s.Running() {
-		return nil, fmt.Errorf("the guest is running; interrupt it first")
+		return nil, fmt.Errorf("the target is running; dbg_interrupt it first")
 	}
 	names, _, err := dbg.s.Exec(ctx, "-data-list-register-names")
 	if err != nil {
@@ -654,7 +695,7 @@ func (m *Manager) DebugEval(ctx context.Context, id, expr string) (string, error
 		return "", err
 	}
 	if dbg.s.Running() {
-		return "", fmt.Errorf("the guest is running; interrupt it first")
+		return "", fmt.Errorf("the target is running; dbg_interrupt it first")
 	}
 	rec, _, err := dbg.s.Exec(ctx, "-data-evaluate-expression "+gdbmi.Quote(expr))
 	if err != nil {
@@ -793,5 +834,5 @@ func spaced(h string) string {
 // DebugStopped reports whether gdb is attached and holds the guest stopped.
 func (vm *VM) DebugStopped() bool {
 	dbg, err := vm.debugger()
-	return err == nil && !dbg.s.Running()
+	return err == nil && dbg.Process == nil && !dbg.s.Running()
 }

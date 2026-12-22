@@ -13,7 +13,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -y -q \
   qemu-guest-agent build-essential "linux-headers-$(uname -r)" \
-  gdb strace trace-cmd bpftrace linux-perf kmod
+  gdb gdbserver strace trace-cmd bpftrace linux-perf kmod
 
 # Root autologin on the serial console: agents get a shell without a login dance.
 mkdir -p /etc/systemd/system/serial-getty@ttyS0.service.d

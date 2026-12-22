@@ -182,6 +182,7 @@ type VM struct {
 	console *serial.Console
 	qga     *qga.Client
 	dbg     *Debugger
+	userDbg bool          // dbg_user's port is in use
 	sk      *SecureKernel // where winload put securekernel.exe (seen by kd)
 	kd      *KD
 	hvkd    *KD // the hypervisor's debugger (kd target=hypervisor)
@@ -1302,7 +1303,7 @@ func (vm *VM) onQMPEvent(e qmp.Event) {
 	case "WATCHDOG":
 		ev.Class = events.ClassCrash
 	case "STOP", "RESUME":
-		if vm.Debugging() {
+		if vm.Debugging() && !vm.userDebugging() {
 			// gdb's stops: published as debug events, and a tracing
 			// breakpoint (dbg_trace) makes thousands of them.
 			return

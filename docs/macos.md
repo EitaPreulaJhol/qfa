@@ -20,5 +20,5 @@ What differs from Linux, and is refused with a reason rather than ignored:
 |---|---|
 | Networks | `nat` and `none`. No `isolated`, no VM firewall: with `nat` the guest also reaches the Mac and its networks |
 | Guests | Linux. No Windows, stealth, CPU profiles, record/replay or custom QEMU builds |
-| gdb | HVF stops the guest and reads registers and memory, but cannot step or break: create the VM with `accel=tcg` for that. gdb itself is a separate install (`brew install gdb`, `sudo port install gdb`) and needs no code signing here. MacPorts' gdb cannot read Linux's ELF files: no symbols of a qfa kernel with it (`dbg_trace` then takes the names from the guest) |
+| gdb | HVF stops the guest and reads registers and memory, but cannot step or break: create the VM with `accel=tcg` for that. gdb itself is a separate install (`brew install gdb`, `sudo port install gdb +multiarch`; `QFA_GDB` names another) and needs no code signing here. Without `+multiarch`, MacPorts' gdb cannot read Linux's ELF files: no symbols of a qfa kernel (`dbg_trace` then takes the names from the guest) or of a process. `dbg_user` works with HVF too |
 | Apple Silicon | qfa's guests are x86-64, so they are emulated (slow); HVF only runs arm64 guests there |
