@@ -12,7 +12,7 @@ See [docs/PLAN.md](docs/PLAN.md) (in Portuguese) for the design and roadmap.
 > **Experimental.** qfa is a personal project, without releases or a stable
 > API. The macOS (HVF) path was tested live only on an Intel Mac with
 > Debian 13. The Linux (KVM) path has not been run end to end since VMs also
-> learned to run without Docker; if it breaks, please open an issue. Access
+> can run without Docker; if it breaks, please open an issue. Access
 > control is off by default: keep the server on localhost, or read
 > `deploy/.env.example` before you expose it.
 
