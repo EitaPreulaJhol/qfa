@@ -227,7 +227,7 @@ func (m *Manager) Screenshot(ctx context.Context, id string) ([]byte, error) {
 		return nil, err
 	}
 	name := fmt.Sprintf("screen-%d.png", time.Now().UnixNano())
-	if err := q.Execute(ctx, "screendump", map[string]any{"filename": runInGuest + "/" + name, "format": "png"}, nil); err != nil {
+	if err := q.Execute(ctx, "screendump", map[string]any{"filename": vm.inRun(name), "format": "png"}, nil); err != nil {
 		return nil, err
 	}
 	p := filepath.Join(vm.RunDir(), name)

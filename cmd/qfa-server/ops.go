@@ -1,26 +1,29 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"qfa/internal/dockerapi"
+	"qfa/internal/hostinfo"
+	"qfa/internal/native"
 	"qfa/internal/vmm"
 )
 
 // limitsFromEnv reads the resource limits. Unset variables get defaults
 // sized to the host; "0" (or "off" for durations) disables a limit.
 func limitsFromEnv() (lim vmm.Limits, gcAge, gcEvery time.Duration, maxBuilds int, err error) {
-	memMiB, cpus := hostMemMiB(), hostCPUs()
+	memMiB, cpus := int64(hostinfo.Mem().Total>>20), hostinfo.CPUs()
 	ints := []struct {
 		key string
 		def int64
@@ -79,34 +82,40 @@ func limitsFromEnv() (lim vmm.Limits, gcAge, gcEvery time.Duration, maxBuilds in
 	return lim, gcAge, gcEvery, maxBuilds, nil
 }
 
-func hostMemMiB() int64 {
-	f, err := os.Open("/proc/meminfo")
-	if err != nil {
-		return 0
+// nativeRuntime tells whether VMs run as host processes.
+func nativeRuntime(mode string) (bool, error) {
+	switch mode {
+	case "", "auto":
+		return runtime.GOOS == "darwin", nil
+	case "native":
+		return true, nil
+	case "docker":
+		return false, nil
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		if k, v, ok := strings.Cut(sc.Text(), ":"); ok && k == "MemTotal" {
-			n, _ := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(v), " kB"), 10, 64)
-			return n >> 10
-		}
-	}
-	return 0
+	return false, fmt.Errorf("QFA_RUNTIME=%s: want auto, docker or native", mode)
 }
 
-func hostCPUs() int {
-	b, err := os.ReadFile("/proc/cpuinfo")
+// openNative finds the host's QEMU and opens the native runtime under root.
+func openNative(root, bin, accel string) (*native.QEMU, vmm.Runtime, error) {
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return nil, nil, err
+	}
+	if err := native.CheckRoot(root); err != nil {
+		return nil, nil, err
+	}
+	q, err := native.Detect(bin, accel)
 	if err != nil {
-		return 0
+		return nil, nil, err
 	}
-	n := 0
-	for _, l := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(l, "processor") {
-			n++
-		}
+	// qemu-img: the one beside this QEMU.
+	if err := os.Setenv("PATH", filepath.Dir(q.Bin)+string(os.PathListSeparator)+os.Getenv("PATH")); err != nil {
+		return nil, nil, err
 	}
-	return n
+	if _, err := exec.LookPath("qemu-img"); err != nil {
+		return nil, nil, fmt.Errorf("qemu-img not found beside %s: %w", q.Bin, err)
+	}
+	rt, err := native.New(root)
+	return q, rt, err
 }
 
 type check struct {
@@ -116,9 +125,9 @@ type check struct {
 }
 
 // healthz checks what the server needs to work: Docker (through the
-// proxy), the VM image, a writable QFA_ROOT with space above the floor.
+// proxy) and the VM image, or the host's QEMU; a writable QFA_ROOT with space above the floor.
 // 503 when one fails.
-func healthz(dc *dockerapi.Client, root, qemuImage string, minFreeGiB int64) http.HandlerFunc {
+func healthz(dc *dockerapi.Client, qemu *native.QEMU, root, qemuImage string, minFreeGiB int64) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
@@ -130,12 +139,19 @@ func healthz(dc *dockerapi.Client, root, qemuImage string, minFreeGiB int64) htt
 			}
 			checks = append(checks, c)
 		}
-		add("docker", dc.Ping(ctx), "")
-		ok, err := dc.ImageExists(ctx, qemuImage)
-		if err == nil && !ok {
-			err = fmt.Errorf("VM image %s is missing (make build-images)", qemuImage)
+		var err error
+		if qemu != nil {
+			_, err = os.Stat(qemu.Bin)
+			add("qemu", err, qemu.Version+", "+qemu.Accel)
+		} else {
+			add("docker", dc.Ping(ctx), "")
+			var ok bool
+			ok, err = dc.ImageExists(ctx, qemuImage)
+			if err == nil && !ok {
+				err = fmt.Errorf("VM image %s is missing (make build-images)", qemuImage)
+			}
+			add("vm_image", err, qemuImage)
 		}
-		add("vm_image", err, qemuImage)
 		probe := filepath.Join(root, ".healthz")
 		err = os.WriteFile(probe, []byte("ok"), 0o644)
 		_ = os.Remove(probe)

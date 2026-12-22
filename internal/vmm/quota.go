@@ -48,6 +48,8 @@ type Usage struct {
 	DefaultTTL string  `json:"default_ttl,omitempty"`
 	TTLGrace   string  `json:"ttl_grace,omitempty"`
 	Expiring   []Lease `json:"expiring,omitempty"`
+	// Host: what VMs run on here and what that allows.
+	Host HostRuntime `json:"host_runtime"`
 }
 
 // Lease is a VM's expiry.
@@ -147,6 +149,7 @@ func (m *Manager) Usage() Usage {
 	}
 	m.mu.Unlock()
 	u.DiskFree, u.DiskTotal = diskSpace(m.cfg.Root)
+	u.Host = m.Host()
 	if m.cfg.Limits.DefaultTTL > 0 {
 		u.DefaultTTL = m.cfg.Limits.DefaultTTL.String()
 	}

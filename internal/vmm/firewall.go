@@ -312,6 +312,9 @@ func (m *Manager) SetFirewall(ctx context.Context, id string, f Firewall) (*Fire
 	if vm.RR != "" {
 		return nil, fmt.Errorf("a %s VM cannot be changed", vm.RR)
 	}
+	if m.cfg.Native != nil {
+		return nil, errors.New("the VM firewall is not available on this host: it runs in the VM container, and VMs here are native QEMU processes")
+	}
 	if !vm.NetHook {
 		// An older container: make it again, with the firewall hook. A
 		// running VM is shut down (ACPI) for that and started again.
@@ -501,7 +504,7 @@ func (m *Manager) ContainerIP(ctx context.Context, id string) (state, ip string)
 	if err != nil {
 		return "", ""
 	}
-	st, err := m.cfg.Docker.Inspect(ctx, vm.ContainerID)
+	st, err := m.cfg.Runtime.Inspect(ctx, vm.ContainerID)
 	if err != nil {
 		return "missing", ""
 	}

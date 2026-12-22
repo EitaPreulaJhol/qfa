@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -145,9 +144,9 @@ func (m *Manager) CopyImage(ctx context.Context, name, to string) error {
 			}
 		}
 	}
-	if out, err := exec.CommandContext(ctx, "cp", "--sparse=always", "--reflink=auto", src, tmp).CombinedOutput(); err != nil {
+	if err := cpSparse(ctx, src, tmp); err != nil {
 		_ = os.Remove(tmp)
-		return fmt.Errorf("copy: %v: %s", err, out)
+		return err
 	}
 	if b, err := os.ReadFile(m.imagePath(name, ".json")); err == nil {
 		var meta map[string]any

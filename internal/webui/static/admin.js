@@ -73,7 +73,7 @@ export function storagePage(box0, { go }) {
     } catch (e) { message('error', `Import: ${e.message}`); }
   });
   const iBar = el('div', { class: 'dl-panelbar' }, iRefresh,
-    el('a', { class: 'dl-btn dl-btn--small', href: '#new', onclick: () => sessionStorage.setItem('qfa.new.source', 'iso') }, icon('start'), 'Deploy from ISO…'),
+    el('a', { class: 'dl-btn dl-btn--small', href: '#wizard', onclick: () => sessionStorage.setItem('qfa.new.source', 'iso') }, icon('start'), 'Deploy from ISO…'),
     importBtn,
     el('span', { class: 'dl-note', text: 'An image VMs are made from cannot be deleted or renamed: their disks are its overlays. Copy it to change it. VM → Options → Save as image makes one from a VM.' }));
   const run = runner(() => [iRefresh, ...ig.tbody.querySelectorAll('button')], () => loadImages());
@@ -87,7 +87,7 @@ export function storagePage(box0, { go }) {
     ig.tbody.replaceChildren(...(list.length ? list.map((im) => {
       const used = im.used_by ?? [];
       const newVM = btn('computer', 'New VM', { title: `Create a VM of ${im.name}` });
-      newVM.addEventListener('click', () => { sessionStorage.setItem('qfa.new.image', im.name); go('new'); });
+      newVM.addEventListener('click', () => { sessionStorage.setItem('qfa.new.image', im.name); go('wizard'); });
       const copy = btn('copy', 'Copy…');
       copy.addEventListener('click', async () => {
         const to = await promptDialog('Copy image', `Copy ${im.name} (${fmtBytes(im.file_bytes)} on disk) as:`, { value: `${im.name}-copy`, ok: 'Copy', pattern: IMAGE_NAME, hint: 'Letters, digits, . _ -' });
@@ -131,7 +131,7 @@ export function storagePage(box0, { go }) {
   const sg = grid('ISOs', [{ label: 'Name' }, { label: 'Detected' }, { label: 'Label' }, { label: 'Size', cls: 'num' }, { label: 'Added' }, { label: 'Actions' }]);
   const sRefresh = btn('refresh', 'Refresh');
   const sBar = el('div', { class: 'dl-panelbar' }, sRefresh,
-    el('a', { class: 'dl-btn dl-btn--small', href: '#new', onclick: () => sessionStorage.setItem('qfa.new.source', 'iso') }, icon('start'), 'Upload or deploy…'),
+    el('a', { class: 'dl-btn dl-btn--small', href: '#wizard', onclick: () => sessionStorage.setItem('qfa.new.source', 'iso') }, icon('start'), 'Upload or deploy…'),
     el('span', { class: 'dl-note', text: 'A VM\'s Hardware tab inserts these into its CD drive.' }));
   const runS = runner(() => [sRefresh, ...sg.tbody.querySelectorAll('button')], () => loadISOs());
   const loadISOs = async () => {

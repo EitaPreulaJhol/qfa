@@ -145,7 +145,7 @@ func (m *Manager) Replay(ctx context.Context, id, name string) (*ReplayResult, e
 	// Wait for QEMU to exit, so the log is complete.
 	deadline := time.Now().Add(2 * time.Minute)
 	for {
-		st, err := m.cfg.Docker.Inspect(ctx, src.ContainerID)
+		st, err := m.cfg.Runtime.Inspect(ctx, src.ContainerID)
 		if err != nil || !st.Running {
 			break
 		}

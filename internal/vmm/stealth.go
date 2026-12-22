@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math/rand/v2"
-	"os"
+	"qfa/internal/hostinfo"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -458,32 +458,10 @@ var hostGens = map[int]int{
 
 var ghzRe = regexp.MustCompile(`@ ([0-9.]+)GHz`)
 
-// hostCPU reads the host's CPU (the container shares the host's
-// /proc/cpuinfo).
+// hostCPU describes the host's CPU.
 func hostCPU() hostCPUInfo {
-	h := hostCPUInfo{threads: runtime.NumCPU()}
-	b, err := os.ReadFile("/proc/cpuinfo")
-	if err != nil {
-		return h
-	}
-	first, _, _ := strings.Cut(string(b), "\n\n")
-	for _, l := range strings.Split(first, "\n") {
-		k, v, ok := strings.Cut(l, ":")
-		if !ok {
-			continue
-		}
-		v = strings.TrimSpace(v)
-		switch strings.TrimSpace(k) {
-		case "vendor_id":
-			h.vendor = v
-		case "model name":
-			h.brand = v
-		case "model":
-			h.model, _ = strconv.Atoi(v)
-		case "cache size":
-			h.l3KB, _ = strconv.Atoi(strings.TrimSuffix(v, " KB"))
-		}
-	}
+	c := hostinfo.Processor()
+	h := hostCPUInfo{threads: runtime.NumCPU(), vendor: c.Vendor, brand: c.Brand, model: c.Model, l3KB: c.L3KB}
 	if h.vendor == "GenuineIntel" {
 		h.gen = hostGens[h.model]
 		if h.gen == 0 && h.model > 79 {

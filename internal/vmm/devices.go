@@ -128,7 +128,7 @@ func (m *Manager) DeviceAdd(ctx context.Context, id string, o DeviceOptions) (*D
 			}
 			node = "qfa_blk_" + o.Name
 			if err := q.Execute(ctx, "blockdev-add", map[string]any{"driver": "qcow2", "node-name": node,
-				"file": map[string]any{"driver": "file", "filename": "/storage/hotplug-" + o.Name + ".qcow2"}}, nil); err != nil {
+				"file": map[string]any{"driver": "file", "filename": vm.inDisk("hotplug-" + o.Name + ".qcow2")}}, nil); err != nil {
 				_ = os.Remove(file)
 				return nil, fmt.Errorf("blockdev-add: %w", err)
 			}

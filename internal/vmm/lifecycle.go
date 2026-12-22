@@ -42,7 +42,7 @@ func (m *Manager) Start(ctx context.Context, id string) error {
 		return ErrBusy
 	}
 	defer vm.lifecycle.Unlock()
-	st, err := m.cfg.Docker.Inspect(ctx, vm.ContainerID)
+	st, err := m.cfg.Runtime.Inspect(ctx, vm.ContainerID)
 	if err != nil {
 		return fmt.Errorf("VM container: %w", err)
 	}
@@ -61,11 +61,11 @@ func (m *Manager) Start(ctx context.Context, id string) error {
 	vm.mu.Lock()
 	vm.links = nil // a new QEMU: every cable plugged in
 	vm.mu.Unlock()
-	if err := m.cfg.Docker.Start(ctx, vm.ContainerID); err != nil {
+	if err := m.cfg.Runtime.Start(ctx, vm.ContainerID); err != nil {
 		return err
 	}
 	if err := m.attach(ctx, vm, 5*time.Minute); err != nil {
-		logs, _ := m.cfg.Docker.Logs(context.WithoutCancel(ctx), vm.ContainerID, 30)
+		logs, _ := m.cfg.Runtime.Logs(context.WithoutCancel(ctx), vm.ContainerID, 30)
 		return fmt.Errorf("%w\ncontainer log tail:\n%s", err, serial.Clean(logs))
 	}
 	vm.Events.Publish(events.Event{Class: events.ClassLifecycle, Type: "started", Source: "qfa", Detail: "cold boot from the VM's disk"})
@@ -87,9 +87,9 @@ func (m *Manager) Stop(ctx context.Context, id string, force bool) error {
 	how := "graceful"
 	if force {
 		how = "forced"
-		err = m.cfg.Docker.Kill(ctx, vm.ContainerID)
+		err = m.cfg.Runtime.Kill(ctx, vm.ContainerID)
 	} else {
-		err = m.cfg.Docker.Stop(ctx, vm.ContainerID, StopTimeout)
+		err = m.cfg.Runtime.Stop(ctx, vm.ContainerID, StopTimeout)
 	}
 	if err != nil {
 		return err
@@ -194,7 +194,7 @@ type Leftover struct {
 
 // Leftovers lists what could be pruned. VMs being created are not included.
 func (m *Manager) Leftovers(ctx context.Context) ([]Leftover, error) {
-	list, err := m.cfg.Docker.ListByLabel(ctx, labelVM)
+	list, err := m.cfg.Runtime.ListByLabel(ctx, labelVM)
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +291,7 @@ func (m *Manager) RemoveLeftover(ctx context.Context, kind, id string) error {
 		}
 		switch kind {
 		case "container":
-			return m.cfg.Docker.Remove(ctx, firstNonEmpty(l.Container, "qfa-vm-"+id))
+			return m.cfg.Runtime.Remove(ctx, firstNonEmpty(l.Container, "qfa-vm-"+id))
 		case "disk":
 			return os.RemoveAll(filepath.Join(m.cfg.Root, "vms", id))
 		}

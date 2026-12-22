@@ -199,9 +199,9 @@ func cloneNeed(ctx context.Context, dir string) int64 {
 		path := filepath.Join(dir, name)
 		if strings.HasSuffix(name, ".qcow2") {
 			b, _ := qcow2Backing(ctx, path)
-			if !strings.HasPrefix(b, "/base/") {
+			if !isBase(b) {
 				src := []string{"-f", "qcow2", path}
-				if strings.HasPrefix(b, "/storage/") {
+				if isLayer(b) {
 					if opts, err := chainOpts(ctx, path, dir); err == nil {
 						src = []string{"--image-opts", opts}
 					}
@@ -221,7 +221,7 @@ func cloneNeed(ctx context.Context, dir string) int64 {
 }
 
 // chainOpts opens a qcow2 disk whose backing chain names files as its
-// container sees them (/storage/x: x in dir), for qemu-img --image-opts.
+// container sees them (/storage/x: x in dir; natively, just x), for qemu-img --image-opts.
 // The chain's end (a /base/ image) opens as recorded.
 func chainOpts(ctx context.Context, path, dir string) (string, error) {
 	esc := func(s string) string { return strings.ReplaceAll(s, ",", ",,") }
@@ -233,7 +233,7 @@ func chainOpts(ctx context.Context, path, dir string) (string, error) {
 		}
 		parts = append(parts, prefix+"driver=qcow2", prefix+"file.driver=file", prefix+"file.filename="+esc(path))
 		b, err := qcow2Backing(ctx, path)
-		if err != nil || !strings.HasPrefix(b, "/storage/") {
+		if err != nil || !isLayer(b) {
 			break
 		}
 		path = filepath.Join(dir, filepath.Base(b))
@@ -268,9 +268,9 @@ func cloneDisks(ctx context.Context, src, dst string) error {
 		// its container, /storage/…) are flattened, read from beside it.
 		b, _ := qcow2Backing(ctx, from)
 		switch {
-		case strings.HasPrefix(b, "/base/"):
+		case isBase(b):
 			args = append(args, "-f", "qcow2", "-B", b, "-F", "qcow2", from)
-		case strings.HasPrefix(b, "/storage/"):
+		case isLayer(b):
 			opts, err := chainOpts(ctx, from, src)
 			if err != nil {
 				return fmt.Errorf("%s: %w", name, err)

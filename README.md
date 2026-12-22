@@ -11,7 +11,7 @@ See [docs/PLAN.md](docs/PLAN.md) for the design and roadmap.
 ## Quick start
 
 Requirements: Linux host with KVM (`/dev/kvm`) and Docker. Everything,
-including Go builds, runs in containers.
+including Go builds, runs in containers. On a Mac, see [macOS](#macos-hvf).
 
 ```sh
 cp deploy/.env.example deploy/.env       # set QFA_ROOT (absolute path)
@@ -27,6 +27,47 @@ claude mcp add --transport http qfa http://127.0.0.1:7700/mcp
 ```
 
 Open <http://127.0.0.1:7700/> to watch and drive the VMs (see [Web UI](#web-ui)).
+
+### A VM from nothing
+
+**New VM** in the web UI: pick a system (Debian, Ubuntu, Fedora, Rocky, Arch),
+press Create. qfa downloads the distribution's cloud image the first time
+(checksum verified), creates the VM, waits for its first boot and shows how
+to sign in. **All options** is the full wizard (ISOs, Windows, stealth,
+kernels). Agents make the same call:
+
+```sh
+bin/qfa call os_catalog
+bin/qfa call vm_quick_create '{"os":"debian-13","name":"web","packages":["nginx"],"wait":600}'
+# -> task {step: ready, result: {vm_id, guest_agent: true, ...}}
+```
+
+People and agents hand over to each other: the New VM page turns a task into
+a prompt for an agent, and **Hand to an agent** on a VM's page does it for a
+VM that exists (MCP prompts `new-vm` and `use-vm`).
+
+### macOS (HVF)
+
+KVM does not exist on macOS, and Docker's Linux VM has no access to HVF. There
+qfa-server runs on the Mac itself and each VM is a QEMU process with
+`-accel hvf` (`QFA_RUNTIME=native`, the default on macOS).
+
+```sh
+brew install qemu          # Intel Macs: sudo port install qemu
+make mac                   # builds with Docker, then runs the server; data in ~/qfa
+```
+
+`QFA_ROOT` must be on APFS (exFAT and network volumes have no unix sockets).
+`QFA_QEMU_BIN` picks another QEMU, `QFA_ACCEL=tcg` turns HVF off.
+
+What differs from Linux, and is refused with a reason rather than ignored:
+
+| | macOS |
+|---|---|
+| Networks | `nat` and `none`. No `isolated`, no VM firewall: with `nat` the guest also reaches the Mac and its networks |
+| Guests | Linux. No Windows, stealth, CPU profiles, record/replay or custom QEMU builds |
+| gdb | HVF stops the guest and reads registers and memory, but cannot step or break: create the VM with `accel=tcg` for that. gdb itself is a separate install (`brew install gdb`, `sudo port install gdb`) and needs no code signing here |
+| Apple Silicon | qfa's guests are x86-64, so they are emulated (slow); HVF only runs arm64 guests there |
 
 CLI (built with `make build`):
 

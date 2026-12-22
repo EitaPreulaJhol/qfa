@@ -155,7 +155,7 @@ func (m *Manager) dumpGuest(ctx context.Context, vm *VM, format, ext string) (st
 	dctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
 	err = q.Execute(dctx, "dump-guest-memory", map[string]any{
-		"paging": false, "protocol": "file:" + runInGuest + "/dumps/" + name, "format": format,
+		"paging": false, "protocol": "file:" + vm.inRun("dumps/"+name), "format": format,
 	}, nil)
 	if err != nil {
 		_ = os.RemoveAll(dir)
@@ -216,7 +216,7 @@ func (m *Manager) attachDumpDisk(ctx context.Context, dvm *VM, dump string) (str
 	}
 	if err := q.Execute(ctx, "blockdev-add", map[string]any{
 		"driver": "raw", "node-name": dumpDiskNode, "read-only": true,
-		"file": map[string]any{"driver": "file", "filename": runInGuest + "/" + dumpDiskImage, "read-only": true},
+		"file": map[string]any{"driver": "file", "filename": dvm.inRun(dumpDiskImage), "read-only": true},
 	}, nil); err != nil {
 		os.Remove(img)
 		return "", nil, err

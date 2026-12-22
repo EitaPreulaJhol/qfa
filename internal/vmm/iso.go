@@ -582,9 +582,16 @@ func (m *Manager) suggest(iso ISO) ISOSuggestion {
 			"Installs through the VM's display (Open display); power the guest off when done, and the deploy saves the image.",
 			"Install qemu-guest-agent in the guest for guest_exec and the other agent tools.",
 			"The network is isolated: internet for the installer's packages, no access to the host or local networks.")
+		if m.cfg.Native != nil {
+			s.Network = "nat"
+			s.Notes[len(s.Notes)-1] = "The network is nat: internet for the installer's packages; the guest can also reach this host and its networks."
+		}
 	default:
 		s.RAM, s.CPUs, s.DiskGiB = ram(4), cpus(2), 32
 		s.Install = InstallOptions{OS: "other"}
+		if m.cfg.Native != nil {
+			s.Network = "none"
+		}
 		s.Notes = append(s.Notes, "Unknown OS: boots the ISO in plain UEFI; install through the VM's display and power it off when done.")
 	}
 	if free := int64(u.DiskFree>>30) - u.MinFreeGiB; free < int64(s.DiskGiB)+int64(iso.Size>>30) {
@@ -649,6 +656,9 @@ func (m *Manager) isoImage(o *CreateOptions) (*Image, error) {
 	img := &Image{OS: "linux", BootMode: "uefi"}
 	switch o.Install.OS {
 	case "windows":
+		if m.cfg.Native != nil {
+			return nil, errors.New("Windows ISOs install in a container (dockurr/windows) that needs a Linux host with KVM; not on this host")
+		}
 		img = &Image{OS: "windows", ContainerImage: WindowsInstallImage}
 	case "linux", "other":
 	default:
@@ -665,6 +675,9 @@ func (m *Manager) isoImage(o *CreateOptions) (*Image, error) {
 	}
 	if o.Network == "" {
 		o.Network = "isolated"
+		if m.cfg.Native != nil {
+			o.Network = "none" // nat reaches the host's networks: only when asked for
+		}
 	}
 	o.HotplugPorts = -1
 	if o.Deploy != nil {
@@ -693,6 +706,10 @@ func (m *Manager) isoImage(o *CreateOptions) (*Image, error) {
 				if err := t.Firewall.normalize(); err != nil {
 					return nil, fmt.Errorf("deploy firewall: %w", err)
 				}
+			}
+			// Now, not after the install.
+			if err := m.nativeCheck(img, &CreateOptions{Network: t.Network, Firewall: t.Firewall}); err != nil {
+				return nil, fmt.Errorf("deploy: %w", err)
 			}
 			// Hashes the password now: the deploy is kept in the VM's meta.
 			if err := validateCloudInit(t.CloudInit, img, false); err != nil {
@@ -885,7 +902,7 @@ func (m *Manager) installWatch(vm *VM) {
 		if d := vm.deploy(); d == nil || d.State != "installing" {
 			return // finished by hand
 		}
-		st, err := m.cfg.Docker.Inspect(ctx, vm.ContainerID)
+		st, err := m.cfg.Runtime.Inspect(ctx, vm.ContainerID)
 		if err != nil || st.Running {
 			continue
 		}

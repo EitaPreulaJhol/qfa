@@ -1,5 +1,5 @@
 // Package vmm manages the lifecycle of qfa VMs: each VM is a qemus
-// container whose QMP, serial, guest-agent and gdb sockets live in a
+// container (or, on macOS, a QEMU process: runtime.go) whose QMP, serial, guest-agent and gdb sockets live in a
 // per-VM directory that qfa-server reads directly.
 package vmm
 
@@ -26,6 +26,7 @@ import (
 	"qfa/internal/auth"
 	"qfa/internal/dockerapi"
 	"qfa/internal/events"
+	"qfa/internal/native"
 	"qfa/internal/qga"
 	"qfa/internal/qmp"
 	"qfa/internal/serial"
@@ -47,8 +48,11 @@ type Config struct {
 	Root string
 	// QemuImage is the default container image for VMs.
 	QemuImage string
-	Docker    *dockerapi.Client
-	Log       *slog.Logger
+	// Runtime runs the VMs. Native, when set, is the host's QEMU, and
+	// Runtime a native.Runtime: VMs are processes, not containers.
+	Runtime Runtime
+	Native  *native.QEMU
+	Log     *slog.Logger
 	// SymCache serves symbols to kd in debugger VMs (nil: kd uses
 	// Microsoft's symbol server directly).
 	SymCache *symcache.Cache
@@ -104,10 +108,14 @@ type Meta struct {
 	Kernel        string            `json:"kernel_build,omitempty"`
 	KernelAppend  string            `json:"kernel_append,omitempty"`
 	QemuBuild     string            `json:"qemu_build,omitempty"`
-	HotplugPorts  int               `json:"hotplug_ports,omitempty"`
-	NoHyperV      bool              `json:"no_hyperv,omitempty"`
-	HvSyndbg      bool              `json:"hv_syndbg,omitempty"`
-	VBS           bool              `json:"vbs,omitempty"`
+	// Runtime: "native" for a QEMU process of the host (runtime.go), ""
+	// for a container. Accel: its accelerator (hvf, kvm, tcg).
+	Runtime      string `json:"runtime,omitempty"`
+	Accel        string `json:"accel,omitempty"`
+	HotplugPorts int    `json:"hotplug_ports,omitempty"`
+	NoHyperV     bool   `json:"no_hyperv,omitempty"`
+	HvSyndbg     bool   `json:"hv_syndbg,omitempty"`
+	VBS          bool   `json:"vbs,omitempty"`
 	// Stealth: the VM hides that it is one (stealth.go); CPU: the CPU
 	// profile it presents ("" = the host's CPU).
 	Stealth bool   `json:"stealth,omitempty"`
@@ -210,6 +218,10 @@ type Manager struct {
 	tasks     taskBook
 	metrics   metricBook
 	backupSem chan struct{}
+	// imports: a semaphore per catalog image being downloaded; ports: host
+	// ports picked for VMs being created (catalog.go).
+	imports sync.Map
+	ports   sync.Map
 }
 
 // New returns a Manager. Call Recover to reattach to VMs that survived a
@@ -226,7 +238,9 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	if err := ensureBaseLink(cfg.Root); err != nil {
+	if cfg.Native != nil {
+		// Processes of the host: disks name their base image by its path.
+	} else if err := ensureBaseLink(cfg.Root); err != nil {
 		cfg.Log.Warn("cannot link /base to the images dir; image_create_from_vm will not work", "err", err)
 	}
 	return &Manager{cfg: cfg, vms: map[string]*VM{}, creating: map[string]bool{}, reserved: map[string]reservation{}, backupSem: make(chan struct{}, 1)}, nil
@@ -338,6 +352,10 @@ type CreateOptions struct {
 	// QemuBuild runs the VM on a QEMU built by build_qemu instead of the
 	// container image's.
 	QemuBuild string
+	// Accel "tcg" emulates the VM's CPU although the host could accelerate
+	// it (native runtime only): slow, but gdb can step and break, which HVF
+	// does not support on x86.
+	Accel string
 	// HotplugPorts is the number of spare PCIe root ports for device_add:
 	// 0 = the default (4), -1 = none (clones of VMs made before them).
 	HotplugPorts int
@@ -381,6 +399,10 @@ func (m *Manager) writeKernelConfig(dir string, img *Image, o CreateOptions) (st
 		return "", fmt.Errorf("invalid kernel build id %q", o.Kernel)
 	}
 	kdir := filepath.Join(m.cfg.Root, "artifacts", "kernels", o.Kernel)
+	bz := "/artifacts/kernels/" + o.Kernel + "/bzImage"
+	if m.cfg.Native != nil {
+		bz = filepath.Join(kdir, "bzImage")
+	}
 	if _, err := os.Stat(filepath.Join(kdir, "bzImage")); err != nil {
 		return "", fmt.Errorf("kernel build %s has no bzImage (did the build succeed?)", o.Kernel)
 	}
@@ -398,7 +420,7 @@ func (m *Manager) writeKernelConfig(dir string, img *Image, o CreateOptions) (st
 	if strings.ContainsAny(app, "\"\n\\") {
 		return "", fmt.Errorf("kernel_append must not contain quotes, backslashes or newlines")
 	}
-	cfg := fmt.Sprintf("[machine]\n  kernel = \"/artifacts/kernels/%s/bzImage\"\n  append = \"%s\"\n", o.Kernel, app)
+	cfg := fmt.Sprintf("[machine]\n  kernel = \"%s\"\n  append = \"%s\"\n", bz, app)
 	if err := os.WriteFile(filepath.Join(dir, "run", "kernel.cfg"), []byte(cfg), 0o644); err != nil {
 		return "", err
 	}
@@ -436,6 +458,9 @@ func (m *Manager) plan(img *Image, o *CreateOptions, id string) (*createPlan, er
 	case "none", "nat", "isolated":
 	default:
 		return nil, fmt.Errorf("network must be \"none\", \"nat\" or \"isolated\"")
+	}
+	if err := m.nativeCheck(img, o); err != nil {
+		return nil, err
 	}
 	if o.VBS && img.OS != "windows" {
 		return nil, errors.New("vbs needs a Windows image")
@@ -522,6 +547,11 @@ func (m *Manager) plan(img *Image, o *CreateOptions, id string) (*createPlan, er
 // containerSpec builds the VM container's configuration (environment,
 // run-dir files, mounts) for a planned VM whose directory is dir.
 func (m *Manager) containerSpec(ctx context.Context, id, dir string, img *Image, o CreateOptions, p *createPlan) (spec dockerapi.ContainerSpec, secureBoot bool, appendLine string, err error) {
+	if m.cfg.Native != nil {
+		o.macOf = p.macOf
+		spec, appendLine, err = m.nativeSpec(ctx, id, dir, img, o)
+		return spec, false, appendLine, err
+	}
 	cpu, cores, threads, rrMode, ident, macOf := p.cpu, p.cores, p.threads, p.rrMode, p.ident, p.macOf
 	env := map[string]string{
 		"BOOT":      "none",
@@ -717,7 +747,7 @@ func (m *Manager) containerSpec(ctx context.Context, id, dir string, img *Image,
 		}
 		qemuBind = []string{bin + ":/usr/bin/qemu-system-x86_64:ro"}
 	}
-	if err := m.cfg.Docker.PullIfMissing(ctx, cimg); err != nil {
+	if err := m.cfg.Runtime.PullIfMissing(ctx, cimg); err != nil {
 		return spec, false, "", fmt.Errorf("pull %s: %w", cimg, err)
 	}
 	stop := 5
@@ -824,7 +854,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	cleanup := func() { _ = os.RemoveAll(dir) }
 
 	overlay := filepath.Join(dir, "disk", "data.qcow2")
-	backing := "/base/" + img.File
+	backing := m.basePath(img.File)
 	if o.fork != nil {
 		for _, l := range o.fork.layers {
 			if err := os.Link(l, filepath.Join(dir, "disk", filepath.Base(l))); err != nil {
@@ -864,6 +894,12 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 			cleanup()
 			return nil, err
 		}
+		if m.cfg.Native != nil {
+			if out, err := exec.CommandContext(ctx, "qemu-img", "create", "-q", "-f", "qcow2", overlay, fmt.Sprintf("%dG", o.DiskGiB)).CombinedOutput(); err != nil {
+				cleanup()
+				return nil, fmt.Errorf("qemu-img create: %v: %s", err, out)
+			}
+		}
 	} else if out, err := exec.CommandContext(ctx, "qemu-img", "create", "-q", "-u", "-f", "qcow2", "-F", "qcow2",
 		"-b", backing, overlay, fmt.Sprintf("%dG", o.DiskGiB)).CombinedOutput(); err != nil {
 		cleanup()
@@ -877,7 +913,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		return nil, err
 	}
 	cname := "qfa-vm-" + id
-	cid, err := m.cfg.Docker.Create(ctx, cname, spec)
+	cid, err := m.cfg.Runtime.Create(ctx, cname, spec)
 	if err != nil {
 		cleanup()
 		return nil, err
@@ -888,7 +924,8 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 			RAM: o.RAM, CPUs: o.CPUs, Network: o.Network, DiskGiB: o.DiskGiB, CreatedAt: time.Now().UTC(),
 			Kernel: o.Kernel, KernelAppend: appendLine, NoHyperV: o.NoHyperV, HvSyndbg: o.HvSyndbg, VBS: o.VBS, Stealth: o.Stealth, CPU: o.CPU, SecureBoot: secureBoot, Agent: img.Agent, Profile: o.Profile, QemuBuild: o.QemuBuild, HotplugPorts: max(o.HotplugPorts, 0),
 			Disks: o.Disks, CDROM: o.CDROM, BaseImage: o.baseImage,
-			Ports: o.Ports, Firewall: o.Firewall, CloudInit: o.CloudInit, NetHook: o.Network != "none" && rrMode == "",
+			Ports: o.Ports, Firewall: o.Firewall, CloudInit: o.CloudInit, NetHook: m.cfg.Native == nil && o.Network != "none" && rrMode == "",
+			Runtime: m.runtimeName(), Accel: m.accelOf(o),
 			RR: rrMode, ReplayOf: replayOf(o), Pinned: o.Pinned,
 			ISO: o.ISO, Install: installMeta(o), Deploy: o.Deploy, Owner: o.Owner,
 		},
@@ -904,12 +941,12 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		vm.ExpiresAt = &t
 	}
 	if vm.Events, err = events.Open(filepath.Join(dir, eventsFile), eventsKept); err != nil {
-		_ = m.cfg.Docker.Remove(context.WithoutCancel(ctx), cid)
+		_ = m.cfg.Runtime.Remove(context.WithoutCancel(ctx), cid)
 		cleanup()
 		return nil, err
 	}
 	fail := func(err error) (*VM, error) {
-		_ = m.cfg.Docker.Remove(context.WithoutCancel(ctx), cid)
+		_ = m.cfg.Runtime.Remove(context.WithoutCancel(ctx), cid)
 		vm.Events.Close()
 		cleanup()
 		return nil, err
@@ -917,7 +954,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 	if err := vm.saveMeta(); err != nil {
 		return fail(err)
 	}
-	if err := m.cfg.Docker.Start(ctx, cid); err != nil {
+	if err := m.cfg.Runtime.Start(ctx, cid); err != nil {
 		return fail(err)
 	}
 	if o.ISO != "" {
@@ -933,7 +970,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		return vm, nil
 	}
 	if err := m.attach(ctx, vm, 5*time.Minute); err != nil {
-		logs, _ := m.cfg.Docker.Logs(context.WithoutCancel(ctx), cid, 30)
+		logs, _ := m.cfg.Runtime.Logs(context.WithoutCancel(ctx), cid, 30)
 		return fail(fmt.Errorf("%w\ncontainer log tail:\n%s", err, serial.Clean(logs)))
 	}
 	if o.fork != nil {
@@ -943,7 +980,7 @@ func (m *Manager) Create(ctx context.Context, o CreateOptions) (*VM, error) {
 		err := loadForkState(lctx, vm)
 		cancel()
 		if err != nil {
-			logs, _ := m.cfg.Docker.Logs(context.WithoutCancel(ctx), cid, 30)
+			logs, _ := m.cfg.Runtime.Logs(context.WithoutCancel(ctx), cid, 30)
 			return fail(fmt.Errorf("load fork state: %w\ncontainer log tail:\n%s", err, serial.Clean(logs)))
 		}
 	}
@@ -987,7 +1024,7 @@ func (m *Manager) attach(ctx context.Context, vm *VM, timeout time.Duration) err
 		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EACCES) {
 			return fmt.Errorf("cannot connect to QMP socket: %w", err)
 		}
-		st, ierr := m.cfg.Docker.Inspect(ctx, vm.ContainerID)
+		st, ierr := m.cfg.Runtime.Inspect(ctx, vm.ContainerID)
 		if ierr == nil && !st.Running && st.Status != "created" {
 			return fmt.Errorf("VM container stopped (status %s, exit %d) before QMP came up", st.Status, st.ExitCode)
 		}
@@ -1024,7 +1061,7 @@ func (m *Manager) attach(ctx context.Context, vm *VM, timeout time.Duration) err
 
 // Recover reattaches to VM containers left running by a previous server.
 func (m *Manager) Recover(ctx context.Context) {
-	list, err := m.cfg.Docker.ListByLabel(ctx, labelVM)
+	list, err := m.cfg.Runtime.ListByLabel(ctx, labelVM)
 	if err != nil {
 		m.cfg.Log.Warn("recover: list containers", "err", err)
 		return
@@ -1109,7 +1146,7 @@ func (m *Manager) Destroy(ctx context.Context, id string) error {
 	}
 	defer vm.lifecycle.Unlock()
 	vm.closeConns()
-	if err := m.cfg.Docker.Remove(ctx, vm.ContainerID); err != nil {
+	if err := m.cfg.Runtime.Remove(ctx, vm.ContainerID); err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -1162,7 +1199,7 @@ func (m *Manager) Status(ctx context.Context, id string) (*Status, error) {
 	if kd := vm.KDStatusOf(true); kd.Attached {
 		st.HypervisorKD = &kd
 	}
-	if cs, err := m.cfg.Docker.Inspect(ctx, vm.ContainerID); err == nil {
+	if cs, err := m.cfg.Runtime.Inspect(ctx, vm.ContainerID); err == nil {
 		st.Container = cs.Status
 	} else {
 		st.Container = "unknown: " + err.Error()

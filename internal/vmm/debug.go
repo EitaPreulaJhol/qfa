@@ -6,8 +6,10 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -158,7 +160,11 @@ func (m *Manager) DebugAttach(ctx context.Context, id string, o AttachOptions) (
 	if kdir != "" {
 		dir = kdir // lx-* scripts also search the working directory
 	}
-	s, err := gdbmi.Start(dir, "gdb")
+	gdb, err := findGDB()
+	if err != nil {
+		return nil, err
+	}
+	s, err := gdbmi.Start(dir, gdb)
 	if err != nil {
 		return nil, fmt.Errorf("start gdb: %w", err)
 	}
@@ -306,6 +312,11 @@ func (m *Manager) DebugCommand(ctx context.Context, id, cli string, wait time.Du
 	if err != nil {
 		return nil, err
 	}
+	if noBreakpointsRe.MatchString(cli) {
+		if err := vm.breakpoints(); err != nil {
+			return nil, err
+		}
+	}
 	if dbg.s.Running() && !isInterrupt(cli) {
 		return nil, fmt.Errorf("the guest is running; use dbg_interrupt (or dbg_continue with wait_s) first")
 	}
@@ -322,6 +333,32 @@ func (m *Manager) DebugCommand(ctx context.Context, id, cli string, wait time.Du
 		return nil, err
 	}
 	return m.settle(ctx, dbg, res, wait)
+}
+
+// findGDB finds gdb: in $PATH or where macOS package managers put it;
+// MacPorts calls it ggdb. It only talks to QEMU's gdb stub, so on macOS it
+// needs no code signature.
+func findGDB() (string, error) {
+	for _, dir := range []string{"", "/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"} {
+		for _, name := range []string{"gdb", "ggdb"} {
+			if p, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
+				return p, nil
+			}
+		}
+	}
+	return "", errors.New("gdb is not installed on this host (macOS: brew install gdb, or sudo port install gdb): the debugger tools need it")
+}
+
+// noBreakpointsRe: gdb commands that step or set break- and watchpoints.
+var noBreakpointsRe = regexp.MustCompile(`^\s*(s|si|step|stepi|n|ni|next|nexti|fin|finish|u|until|advance|b|br|break|tb|tbreak|hb|hbreak|thbreak|watch|rwatch|awatch)\b`)
+
+// breakpoints refuses stepping and breakpoints on HVF: on x86 QEMU accepts
+// a step there and the guest never stops again.
+func (vm *VM) breakpoints() error {
+	if vm.Accel != "hvf" {
+		return nil
+	}
+	return errors.New("this VM runs on HVF, where QEMU can stop the guest and read registers and memory but not step or break: create the VM with accel=tcg (slower) to debug it")
 }
 
 func asGdbErr(err error, target **gdbmi.Error) bool {
@@ -414,6 +451,9 @@ type Breakpoint struct {
 func (m *Manager) DebugBreak(ctx context.Context, id, location string, hw, temp bool, cond string) (*Breakpoint, error) {
 	vm, err := m.Get(id)
 	if err != nil {
+		return nil, err
+	}
+	if err := vm.breakpoints(); err != nil {
 		return nil, err
 	}
 	dbg, err := vm.debugger()
@@ -689,7 +729,7 @@ func (m *Manager) ReadMemory(ctx context.Context, id, addr string, length int, p
 		return 0, nil, err
 	}
 	name := fmt.Sprintf("mem-%d.bin", time.Now().UnixNano())
-	args := map[string]any{"val": a, "size": length, "filename": runInGuest + "/" + name}
+	args := map[string]any{"val": a, "size": length, "filename": vm.inRun(name)}
 	cmd := "pmemsave"
 	if !phys {
 		cmd = "memsave"

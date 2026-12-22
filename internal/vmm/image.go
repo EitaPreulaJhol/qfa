@@ -111,7 +111,7 @@ func (m *Manager) CommitImage(ctx context.Context, id string, o CommitOptions) (
 // exit (qemus exits when QEMU does).
 func (m *Manager) powerOff(ctx context.Context, vm *VM, timeout time.Duration) error {
 	vm.killDebugger() // a guest halted in gdb cannot handle the power button
-	st, err := m.cfg.Docker.Inspect(ctx, vm.ContainerID)
+	st, err := m.cfg.Runtime.Inspect(ctx, vm.ContainerID)
 	if err != nil {
 		return err
 	}
@@ -132,7 +132,7 @@ func (m *Manager) powerOff(ctx context.Context, vm *VM, timeout time.Duration) e
 	}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		st, err := m.cfg.Docker.Inspect(ctx, vm.ContainerID)
+		st, err := m.cfg.Runtime.Inspect(ctx, vm.ContainerID)
 		if err != nil {
 			return err
 		}

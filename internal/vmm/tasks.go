@@ -31,6 +31,7 @@ type Task struct {
 	Title    string     `json:"title"`
 	State    string     `json:"state"` // queued, running, done, failed, cancelled
 	Progress float64    `json:"progress"`
+	Step     string     `json:"step,omitempty"` // of a vm_create task: download, create, boot, ready
 	Started  time.Time  `json:"started"`
 	Ended    *time.Time `json:"ended,omitempty"`
 	Error    string     `json:"error,omitempty"`
@@ -57,6 +58,7 @@ type taskBook struct {
 	tasks map[string]*TaskRun
 	order []string // oldest first
 	ready bool
+	file  sync.Mutex // held while tasks.jsonl is written
 }
 
 // Logf adds a line to the task's log.
@@ -136,6 +138,8 @@ func (b *taskBook) trim() {
 // persistTasks rewrites tasks.jsonl with the finished tasks.
 func (m *Manager) persistTasks() {
 	b := &m.tasks
+	b.file.Lock() // tasks that end together write one after the other
+	defer b.file.Unlock()
 	var buf bytes.Buffer
 	b.mu.Lock()
 	for _, id := range b.order {
@@ -224,8 +228,8 @@ func (m *Manager) runTask(parent context.Context, t *TaskRun, fn func(ctx contex
 	} else {
 		t.Logf("done")
 	}
+	m.persistTasks() // before done: who waits for the task may restart the server
 	close(t.done)
-	m.persistTasks()
 }
 
 // Tasks lists the tasks, newest first (vm: only that VM's; running:

@@ -4,7 +4,6 @@
 package webui
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -22,9 +21,9 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"os"
 	"path/filepath"
 	"qfa/internal/auth"
+	"qfa/internal/hostinfo"
 	"slices"
 	"sort"
 	"strconv"
@@ -54,10 +53,11 @@ type Config struct {
 	Manager  *vmm.Manager
 	Builder  *build.Builder
 	Activity *activity.Log
-	Docker   *dockerapi.Client
-	Root     string // QFA_ROOT, for disk usage
-	NoVNC    string // directory holding noVNC (core/rfb.js), "" if absent
-	Token    string // QFA_TOKEN: required as a cookie or bearer token when set
+	// Runtime runs the VMs (their state and use).
+	Runtime vmm.Runtime
+	Root    string // QFA_ROOT, for disk usage
+	NoVNC   string // directory holding noVNC (core/rfb.js), "" if absent
+	Token   string // QFA_TOKEN: required as a cookie or bearer token when set
 	// Auth: users and roles (QFA_AUTH=users): sign-in with a user name and
 	// password instead of the token, and what each role may do.
 	Auth *auth.Store
@@ -498,7 +498,7 @@ func (u *ui) vmView(ctx context.Context, vm *vmm.VM) vmView {
 	if c, err := vm.Console(); err == nil {
 		v.SerialSize = c.End()
 	}
-	if cs, err := u.cfg.Docker.Inspect(ctx, vm.ContainerID); err == nil {
+	if cs, err := u.cfg.Runtime.Inspect(ctx, vm.ContainerID); err == nil {
 		v.Container = cs.Status
 	} else {
 		v.Container = "unknown"
@@ -514,7 +514,7 @@ func (u *ui) vmView(ctx context.Context, vm *vmm.VM) vmView {
 		cancel()
 	}
 	if v.Container == "running" {
-		v.Stats = u.stats.get(ctx, u.cfg.Docker, vm.ContainerID)
+		v.Stats = u.stats.get(ctx, u.cfg.Runtime, vm.ContainerID)
 	}
 	return v
 }
@@ -528,7 +528,7 @@ type statsCache struct {
 	busy map[string]bool
 }
 
-func (c *statsCache) get(ctx context.Context, d *dockerapi.Client, id string) *dockerapi.Stats {
+func (c *statsCache) get(ctx context.Context, d vmm.Runtime, id string) *dockerapi.Stats {
 	c.mu.Lock()
 	if c.last == nil {
 		c.last, c.busy = map[string]*dockerapi.Stats{}, map[string]bool{}
@@ -561,48 +561,14 @@ func (c *statsCache) get(ctx context.Context, d *dockerapi.Client, id string) *d
 }
 
 func hostInfo(root string) hostView {
-	h := hostView{CPUs: numCPU()}
-	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
-		if f := strings.Fields(string(b)); len(f) > 0 {
-			h.Load1, _ = strconv.ParseFloat(f[0], 64)
-		}
-	}
-	if f, err := os.Open("/proc/meminfo"); err == nil {
-		sc := bufio.NewScanner(f)
-		for sc.Scan() {
-			k, v, _ := strings.Cut(sc.Text(), ":")
-			n, _ := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(v), " kB"), 10, 64)
-			switch k {
-			case "MemTotal":
-				h.MemTotal = n << 10
-			case "MemAvailable":
-				h.MemAvail = n << 10
-			}
-		}
-		f.Close()
-	}
+	mem := hostinfo.Mem()
+	h := hostView{CPUs: hostinfo.CPUs(), Load1: hostinfo.Load1(), MemTotal: mem.Total, MemAvail: mem.Available}
 	var st syscall.Statfs_t
 	if syscall.Statfs(root, &st) == nil {
 		h.DiskTotal = st.Blocks * uint64(st.Bsize)
 		h.DiskFree = st.Bavail * uint64(st.Bsize)
 	}
 	return h
-}
-
-// numCPU counts the host's CPUs from /proc/cpuinfo (runtime.NumCPU reports
-// the server process's affinity instead).
-func numCPU() int {
-	b, err := os.ReadFile("/proc/cpuinfo")
-	if err != nil {
-		return 0
-	}
-	n := 0
-	for _, l := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(l, "processor") {
-			n++
-		}
-	}
-	return n
 }
 
 // ---------------------------------------------------------------- streams

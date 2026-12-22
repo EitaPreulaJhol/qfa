@@ -9,6 +9,7 @@ import {
 import { tabs, toolsPage, vmToolsPanel, debugPanel, snapshotsPanel, updateVMList, callTool } from './tools.js';
 import { vmNetPanel, deployBar } from './manage.js';
 import { newVMPage } from './wizard.js';
+import { createPage, handoffDialog } from './create.js';
 import { storagePage, vmHardwarePanel, vmOptionsPanel } from './admin.js';
 import { tasksPage, vmBackupPanel, metricsPanel } from './ops.js';
 import { networkPage, vmPortsPanel, vmFirewallPanel, vmCloudInitPanel, vmAccessPanel } from './net.js';
@@ -116,7 +117,7 @@ const keyFromHash = () => {
   const h = location.hash.slice(1);
   const vm = new URLSearchParams(h).get('vm');
   if (vm) return `vm:${vm}`;
-  return ['activity', 'builds', 'tools', 'home', 'new', 'storage', 'tasks', 'network', 'users'].includes(h) ? h : 'home';
+  return ['activity', 'builds', 'tools', 'home', 'new', 'wizard', 'storage', 'tasks', 'network', 'users'].includes(h) ? h : 'home';
 };
 const hashFor = (key) => (key.startsWith('vm:') ? `#vm=${encodeURIComponent(key.slice(3))}` : `#${key}`);
 const vmByID = (id) => state.overview?.vms.find((v) => v.id === id);
@@ -126,6 +127,7 @@ const titleFor = (key) => {
   if (key === 'builds') return 'Builds';
   if (key === 'tools') return 'Tools';
   if (key === 'new') return 'New VM';
+  if (key === 'wizard') return 'New VM: all options';
   if (key === 'storage') return 'Storage';
   if (key === 'tasks') return 'Tasks';
   if (key === 'network') return 'Network';
@@ -158,7 +160,7 @@ function renderTree() {
   if (state.route?.startsWith('vm:')) overview.firstChild.classList.add('is-parent');
   $('#tree').replaceChildren(el('ul', { class: 'hpsm-tree__list' },
     overview,
-    treeLink('new', 'New VM or ISO deploy', { img: 'computer' }),
+    treeLink('new', 'New VM', { img: 'computer' }),
     treeLink('storage', 'Storage', { img: 'disk' }),
     treeLink('network', 'Network', { img: 'network' }),
     treeLink('tasks', 'Tasks', { img: 'history', count: tasksUp ? `${tasksUp} running` : null }),
@@ -232,7 +234,8 @@ function route() {
       : key === 'activity' ? activityPage(box)
         : key === 'builds' ? buildsPage(box)
           : key === 'tools' ? toolsPage(box)
-          : key === 'new' ? newVMPage(box, { overview: () => state.overview, go: (k) => { location.hash = hashFor(k); } })
+          : key === 'new' ? createPage(box, { go: (k) => { location.hash = hashFor(k); }, me: () => state.me })
+          : key === 'wizard' ? newVMPage(box, { overview: () => state.overview, go: (k) => { location.hash = hashFor(k); } })
           : key === 'storage' ? storagePage(box, { go: (k) => { location.hash = hashFor(k); } })
           : key === 'tasks' ? tasksPage(box)
           : key === 'network' ? networkPage(box)
@@ -352,8 +355,17 @@ function overviewPage(box) {
     update(state.overview);
   });
   const newVM = el('a', { class: 'dl-btn dl-btn--small', href: '#new' }, icon('computer'), 'New VM…');
-  const deployISO = el('a', { class: 'dl-btn dl-btn--small', href: '#new', onclick: () => sessionStorage.setItem('qfa.new.source', 'iso') }, icon('start'), 'Deploy from ISO…');
-  const vmBar = el('div', { class: 'dl-panelbar' }, newVM, deployISO,
+  const deployISO = el('a', { class: 'dl-btn dl-btn--small', href: '#wizard', onclick: () => sessionStorage.setItem('qfa.new.source', 'iso') }, icon('start'), 'Deploy from ISO…');
+  const noVMs = () => el('tr', { class: 'hpsm-grid__empty' }, el('td', { colSpan: vg.columns.length }, 'No VMs yet. ',
+    el('a', { href: '#new', text: 'Create your first VM' }), ': pick a system, or let an agent do it.'));
+  // VMs on their way, whoever asked for them.
+  const coming = el('span', { class: 'nv-coming', role: 'status' });
+  const showComing = (tasks) => {
+    const STEP = { download: 'downloading the system', create: 'creating', boot: 'first boot' };
+    coming.replaceChildren(...(tasks ?? []).filter((t) => t.kind === 'vm_create' && !t.ended).map((t) => el('a', { href: '#tasks',
+      text: `${t.title}: ${STEP[t.step] ?? 'starting'}${t.step === 'download' && t.progress ? ` (${Math.round(100 * t.progress / 0.8)}%)` : ''}…` })));
+  };
+  const vmBar = el('div', { class: 'dl-panelbar' }, newVM, deployISO, coming,
     el('span', { class: 'dl-note', text: 'Select VMs for bulk actions; open one for its display, console, debuggers, snapshots and tools.' }));
 
   // Leftovers: VM containers and disks that no VM owns, to prune by hand.
@@ -433,6 +445,7 @@ function overviewPage(box) {
     ].filter(Boolean).join(' ');
 
     tb.setLabel('vms', `Virtual machines (${o.vms.length})`);
+    showComing(o.tasks);
     for (const id of [...selected]) if (!o.vms.some((v) => v.id === id)) selected.delete(id);
     vg.tbody.replaceChildren(...(o.vms.length ? o.vms.map((v) => {
       const s = v.stats;
@@ -456,7 +469,7 @@ function overviewPage(box) {
         cell('CPU', s ? `${s.cpu_percent.toFixed(0)}%` : '—', 'num'),
         cell('Memory', s ? fmtBytes(s.mem_bytes) : '—', 'num'),
         cell('Flags', vmFlags(v)));
-    }) : [emptyRow(vg, 'No VMs. An agent creates them with vm_create.')]));
+    }) : [noVMs()]));
     vg.foot.replaceChildren(el('span', { text: showing(o.vms.length) }));
     renderSelection();
 
@@ -675,10 +688,12 @@ function vmPage(box, id) {
     const left = Math.max(0, (new Date(v.expires_at) - Date.now()) / 60000);
     lease({ action: 'ttl', ttl: `${Math.ceil(left) + 24 * 60}m` }, 'expiry pushed back 24 hours');
   });
+  const hand = el('button', { type: 'button', class: 'hpsm-toolbar__action', title: 'A prompt that sets an agent to work in this VM' }, icon('tools'), 'Hand to an agent…');
+  hand.addEventListener('click', () => { const v = vmByID(id); if (v) handoffDialog(v, state.me); });
   const info = el('span', { class: 'hpsm-toolbar__info' });
   const toolbar = el('div', { class: 'hpsm-toolbar', role: 'group', 'aria-label': 'VM actions' },
     start, stop, kill, el('span', { class: 'hpsm-toolbar__divider' }), pause, resume, reset,
-    el('span', { class: 'hpsm-toolbar__divider' }), shot, timeline, el('span', { class: 'hpsm-toolbar__divider' }), pin, extend,
+    el('span', { class: 'hpsm-toolbar__divider' }), shot, timeline, hand, el('span', { class: 'hpsm-toolbar__divider' }), pin, extend,
     el('span', { class: 'hpsm-toolbar__divider' }), destroy, info);
   let pending = false;
   const setButtons = (v) => {

@@ -237,7 +237,7 @@ func (m *Manager) backup(ctx context.Context, t *TaskRun, vm *VM, o BackupOption
 				total += fi.Size()
 			}
 			// A fork's layers sit beside its disk: point the copy at them.
-			if b, err := qcow2Backing(ctx, filepath.Join(staging, name)); err == nil && strings.HasPrefix(b, "/storage/") {
+			if b, err := qcow2Backing(ctx, filepath.Join(staging, name)); err == nil && isLayer(b) {
 				if out, err := exec.CommandContext(ctx, "qemu-img", "rebase", "-u", "-F", "qcow2", "-b", filepath.Join(staging, filepath.Base(b)), filepath.Join(staging, name)).CombinedOutput(); err != nil {
 					return fail(fmt.Errorf("rebase %s: %v: %s", name, err, out))
 				}
@@ -289,8 +289,8 @@ func copyDir(ctx context.Context, src, dst string) error {
 		if !e.Type().IsRegular() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		if out, err := exec.CommandContext(ctx, "cp", "--sparse=always", "--reflink=auto", filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())).CombinedOutput(); err != nil {
-			return fmt.Errorf("copy %s: %v: %s", e.Name(), err, out)
+		if err := cpSparse(ctx, filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
+			return fmt.Errorf("%s: %w", e.Name(), err)
 		}
 	}
 	return nil
@@ -568,7 +568,7 @@ func liveCopy(ctx context.Context, t *TaskRun, vm *VM, src, staging string, froz
 	defer cleanup()
 	stamp := time.Now().UnixNano()
 	for i, b := range blk {
-		if b.Inserted == nil || b.Inserted.RO || !strings.HasSuffix(b.Inserted.File, ".qcow2") || !strings.HasPrefix(b.Inserted.File, "/storage/") {
+		if b.Inserted == nil || b.Inserted.RO || !strings.HasSuffix(b.Inserted.File, ".qcow2") || filepath.Dir(b.Inserted.File) != filepath.Dir(vm.inDisk("x")) {
 			continue
 		}
 		name := filepath.Base(b.Inserted.File)
@@ -589,7 +589,7 @@ func liveCopy(ctx context.Context, t *TaskRun, vm *VM, src, staging string, froz
 		tg = append(tg, x)
 		if err := q.Execute(ctx, "blockdev-add", map[string]any{
 			"driver": "qcow2", "node-name": x.tnode,
-			"file": map[string]any{"driver": "file", "filename": "/storage/" + tmpName},
+			"file": map[string]any{"driver": "file", "filename": vm.inDisk(tmpName)},
 		}, nil); err != nil {
 			tg = tg[:len(tg)-1]
 			_ = os.Remove(x.tmp)

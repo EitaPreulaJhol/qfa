@@ -118,7 +118,7 @@ func (m *Manager) NetCapture(ctx context.Context, id string, o NetCaptureOptions
 		}
 		_ = os.Remove(file)
 		return q.Execute(ctx, "object-add", map[string]any{"qom-type": "filter-dump", "id": fid, "netdev": o.Netdev,
-			"file": runInGuest + "/" + name, "maxlen": o.Snaplen}, nil)
+			"file": vm.inRun(name), "maxlen": o.Snaplen}, nil)
 	}
 	stop := func() error {
 		if !capturing() {

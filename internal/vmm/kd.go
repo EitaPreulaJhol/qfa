@@ -1103,13 +1103,13 @@ func (m *Manager) startSyndbgRelay(ctx context.Context, vm *VM) (func(), error) 
 		return nil, err
 	}
 	_ = os.Remove(filepath.Join(vm.RunDir(), "syndbg.sock"))
-	st, err := m.cfg.Docker.Inspect(ctx, vm.ContainerID)
+	st, err := m.cfg.Runtime.Inspect(ctx, vm.ContainerID)
 	if err != nil {
 		return nil, err
 	}
 	name := "qfa-syndbg-" + vm.ID
-	_ = m.cfg.Docker.Remove(ctx, name) // leftover from an earlier session
-	cid, err := m.cfg.Docker.Create(ctx, name, dockerapi.ContainerSpec{
+	_ = m.cfg.Runtime.Remove(ctx, name) // leftover from an earlier session
+	cid, err := m.cfg.Runtime.Create(ctx, name, dockerapi.ContainerSpec{
 		Image:      st.Image,
 		Entrypoint: []string{runInGuest + "/qfa-relay"},
 		Cmd:        []string{"syndbg-relay", fmt.Sprintf("127.0.0.1:%d", kdnetPort), runInGuest + "/syndbg.sock"},
@@ -1122,11 +1122,11 @@ func (m *Manager) startSyndbgRelay(ctx context.Context, vm *VM) (func(), error) 
 	if err != nil {
 		return nil, fmt.Errorf("syndbg relay: %w", err)
 	}
-	if err := m.cfg.Docker.Start(ctx, cid); err != nil {
-		_ = m.cfg.Docker.Remove(ctx, cid)
+	if err := m.cfg.Runtime.Start(ctx, cid); err != nil {
+		_ = m.cfg.Runtime.Remove(ctx, cid)
 		return nil, fmt.Errorf("syndbg relay: %w", err)
 	}
-	return func() { _ = m.cfg.Docker.Remove(context.Background(), cid) }, nil
+	return func() { _ = m.cfg.Runtime.Remove(context.Background(), cid) }, nil
 }
 
 // winHelperPath is where qfa-winhelper.exe goes in a Windows VM: a directory

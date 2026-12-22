@@ -1,5 +1,5 @@
 // Command qfa-server is the qfa control plane: it manages QEMU VMs through
-// Docker and serves them to agents over MCP.
+// Docker (or as processes of the host: macOS) and serves them to agents over MCP.
 package main
 
 import (
@@ -8,7 +8,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	sdkauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,10 +15,13 @@ import (
 	"os/signal"
 	"path/filepath"
 	"qfa/internal/auth"
+	"qfa/internal/native"
 	"qfa/internal/syndbg"
 	"strings"
 	"syscall"
 	"time"
+
+	sdkauth "github.com/modelcontextprotocol/go-sdk/auth"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -77,6 +79,9 @@ func main() {
 	workspaces := flag.String("workspaces", env("QFA_WORKSPACES", ""), "colon-separated host directories that may hold source trees for builds")
 	symDir := flag.String("sym-cache", env("QFA_SYM_CACHE", ""), "persistent Windows symbol cache (default <root>/symcache)")
 	symUpstream := flag.String("sym-upstream", env("QFA_SYM_UPSTREAM", symcache.DefaultUpstream), `symbol server the cache fetches from ("off": cache only)`)
+	runtimeMode := flag.String("runtime", env("QFA_RUNTIME", "auto"), "what runs the VMs: docker (containers, KVM), native (QEMU processes of this host; HVF on macOS) or auto (native on macOS)")
+	qemuBin := flag.String("qemu-bin", env("QFA_QEMU_BIN", ""), "native runtime: qemu-system-x86_64 (default: found in $PATH)")
+	accel := flag.String("accel", env("QFA_ACCEL", "auto"), "native runtime: auto, hvf, kvm or tcg")
 	stdio := flag.Bool("stdio", false, "serve MCP over stdin/stdout instead of HTTP")
 	flag.Parse()
 
@@ -91,12 +96,28 @@ func main() {
 		log.Error("docker", "err", err)
 		os.Exit(1)
 	}
-	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	if err := dc.Ping(pctx); err != nil {
-		log.Error("cannot reach Docker", "host", *dockerHost, "err", err)
+	var qemu *native.QEMU
+	var vms vmm.Runtime = dc
+	if useNative, err := nativeRuntime(*runtimeMode); err != nil {
+		log.Error("runtime", "err", err)
 		os.Exit(1)
+	} else if useNative {
+		if qemu, vms, err = openNative(*root, *qemuBin, *accel); err != nil {
+			log.Error("native runtime", "err", err)
+			os.Exit(1)
+		}
+		log.Info("native runtime", "qemu", qemu.Bin, "version", qemu.Version, "accel", qemu.Accel)
+		if qemu.Why != "" {
+			log.Warn("no hardware acceleration: VMs are emulated and slow", "why", qemu.Why)
+		}
+	} else {
+		pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		if err := dc.Ping(pctx); err != nil {
+			log.Error("cannot reach Docker", "host", *dockerHost, "err", err)
+			os.Exit(1)
+		}
+		cancel()
 	}
-	cancel()
 
 	if *symDir == "" {
 		*symDir = filepath.Join(*root, "symcache")
@@ -107,7 +128,7 @@ func main() {
 		log.Error("limits", "err", err)
 		os.Exit(1)
 	}
-	mgr, err := vmm.New(vmm.Config{Root: *root, QemuImage: *qemuImage, Docker: dc, Log: log, SymCache: syms, Limits: lim})
+	mgr, err := vmm.New(vmm.Config{Root: *root, QemuImage: *qemuImage, Runtime: vms, Native: qemu, Log: log, SymCache: syms, Limits: lim})
 	if err != nil {
 		log.Error("vmm", "err", err)
 		os.Exit(1)
@@ -198,9 +219,15 @@ func main() {
 	} else {
 		mux.Handle("/mcp", requireToken(os.Getenv("QFA_TOKEN"), mcpHandler))
 	}
-	novnc := "/usr/share/novnc"
-	if _, err := os.Stat(filepath.Join(novnc, "core", "rfb.js")); err != nil {
-		novnc = ""
+	novnc := ""
+	for _, d := range []string{os.Getenv("QFA_NOVNC"), filepath.Join(*root, "novnc"), "/usr/share/novnc"} {
+		if _, err := os.Stat(filepath.Join(d, "core", "rfb.js")); d != "" && err == nil {
+			novnc = d
+			break
+		}
+	}
+	if novnc == "" {
+		log.Warn("noVNC not found: the web UI has no live display (QFA_NOVNC, or QFA_ROOT/novnc)")
 	}
 	var uiHosts []string
 	for _, h := range strings.Split(os.Getenv("QFA_UI_HOSTS"), ",") {
@@ -208,10 +235,10 @@ func main() {
 			uiHosts = append(uiHosts, h)
 		}
 	}
-	mux.Handle("/ui/", webui.Handler(webui.Config{Manager: mgr, Builder: bld, Activity: act, Docker: dc, GC: col, GCAge: gcAge, System: func() any { return srv.SystemStatus() }, Tools: srv.UI(), Access: srv,
+	mux.Handle("/ui/", webui.Handler(webui.Config{Manager: mgr, Builder: bld, Activity: act, Runtime: vms, GC: col, GCAge: gcAge, System: func() any { return srv.SystemStatus() }, Tools: srv.UI(), Access: srv,
 		Root: *root, NoVNC: novnc, Token: os.Getenv("QFA_TOKEN"), Auth: users, Hosts: uiHosts, Log: log}))
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/ui/", http.StatusSeeOther) })
-	mux.HandleFunc("/healthz", healthz(dc, *root, *qemuImage, lim.MinFreeGiB))
+	mux.HandleFunc("/healthz", healthz(dc, qemu, *root, *qemuImage, lim.MinFreeGiB))
 
 	hs := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {

@@ -124,7 +124,7 @@ func (m *Manager) stoppedVM(ctx context.Context, id, what string) (*VM, func(), 
 	if !vm.lifecycle.TryLock() {
 		return nil, nil, ErrBusy
 	}
-	st, err := m.cfg.Docker.Inspect(ctx, vm.ContainerID)
+	st, err := m.cfg.Runtime.Inspect(ctx, vm.ContainerID)
 	if err != nil {
 		vm.lifecycle.Unlock()
 		return nil, nil, fmt.Errorf("VM container: %w", err)
@@ -271,7 +271,7 @@ func (m *Manager) SetCDROM(ctx context.Context, id string, c CDROMOptions) (*VM,
 				err = q.Execute(ctx, "eject", map[string]any{"id": cdDevice, "force": true}, nil)
 			} else {
 				err = q.Execute(ctx, "blockdev-change-medium", map[string]any{"id": cdDevice,
-					"filename": isosInGuest + "/" + *c.ISO, "format": "raw", "read-only-mode": "read-only"}, nil)
+					"filename": vm.isoFile(m.cfg.Root, *c.ISO), "format": "raw", "read-only-mode": "read-only"}, nil)
 			}
 			if err != nil {
 				return nil, fmt.Errorf("change the CD: %w", err)
@@ -366,17 +366,17 @@ func (m *Manager) rebuild(ctx context.Context, vm *VM, change func(o *CreateOpti
 	if err != nil {
 		return err
 	}
-	if err := m.cfg.Docker.Remove(ctx, vm.ContainerID); err != nil {
+	if err := m.cfg.Runtime.Remove(ctx, vm.ContainerID); err != nil {
 		return fmt.Errorf("remove the old container: %w", err)
 	}
-	cid, err := m.cfg.Docker.Create(ctx, meta.ContainerName, spec)
+	cid, err := m.cfg.Runtime.Create(ctx, meta.ContainerName, spec)
 	if err != nil {
 		return fmt.Errorf("the VM's new container (the VM cannot start until this works; retry): %w", err)
 	}
 	vm.mu.Lock()
 	vm.ContainerID, vm.RAM, vm.CPUs, vm.Network, vm.SecureBoot = cid, o.RAM, o.CPUs, o.Network, secureBoot
 	vm.CPU, vm.DiskGiB, vm.Disks, vm.CDROM = o.CPU, o.DiskGiB, o.Disks, o.CDROM
-	vm.Ports, vm.Firewall, vm.NetHook, vm.CloudInit = o.Ports, o.Firewall, o.Network != "none", o.CloudInit
+	vm.Ports, vm.Firewall, vm.NetHook, vm.CloudInit = o.Ports, o.Firewall, m.cfg.Native == nil && o.Network != "none", o.CloudInit
 	vm.links = nil
 	vm.mu.Unlock()
 	return vm.saveMeta()
@@ -388,7 +388,7 @@ func optionsFromMeta(meta Meta) CreateOptions {
 		Image: meta.Image, Name: meta.Name, RAM: meta.RAM, CPUs: meta.CPUs, Network: meta.Network,
 		DiskGiB: meta.DiskGiB, Kernel: meta.Kernel, kernelCmdline: meta.KernelAppend,
 		NoHyperV: meta.NoHyperV, HvSyndbg: meta.HvSyndbg, VBS: meta.VBS, Stealth: meta.Stealth, CPU: meta.CPU,
-		Profile: meta.Profile, QemuBuild: meta.QemuBuild, HotplugPorts: meta.HotplugPorts,
+		Accel: meta.askedAccel(), Profile: meta.Profile, QemuBuild: meta.QemuBuild, HotplugPorts: meta.HotplugPorts,
 		ISO: meta.ISO, macOf: meta.MACOf, Disks: append([]Disk(nil), meta.Disks...),
 	}
 	if meta.CDROM != nil {

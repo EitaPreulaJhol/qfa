@@ -61,7 +61,7 @@ const fit = (want, have, floor = 1) => (have == null ? want : Math.max(Math.min(
 // ------------------------------------------------------------------ page
 
 export function newVMPage(root, { overview, go }) {
-  const head = pageHead('Create a VM', 'Step by step: what the VM is made from, then its hardware, network and first boot. The Confirm step shows everything before anything is created. Advanced shows the rarer settings.');
+  const head = pageHead('New VM: all options', 'Step by step: what the VM is made from, then its hardware, network and first boot. The Confirm step shows everything before anything is created. Advanced shows the rarer settings.');
   const wz = wizard(overview, go);
   root.append(head.root, wz.root);
   wz.load();
@@ -158,8 +158,9 @@ function wizard(overview, go) {
   const sysWin = [check('VBS: let Windows run its hypervisor (Secure Kernel, HVCI)', s.vbs, 'The guest is slower.', { adv: true }),
     check('No Hyper-V enlightenments (needed for a KDNET target)', s.nohv, null, { adv: true })];
   const sysLin = [row('Kernel', s.kernel, 'Boot a kernel built by build_linux_kernel instead of the image\'s.', { adv: true })];
+  const stealthRow = check('Stealth: hide that the guest is a VM', s.stealth, 'A real CPU, an OEM machine of its era, no virtio ids. For malware analysis and anti-VM checks.');
   const systemStep = el('div', { class: 'dl-form dl-form--compact' }, sysDefaults,
-    check('Stealth: hide that the guest is a VM', s.stealth, 'A real CPU, an OEM machine of its era, no virtio ids. For malware analysis and anti-VM checks.'),
+    stealthRow,
     ...stealthRows, ...sysWin, ...sysLin,
     row('QEMU build', s.qemu, 'Run the VM on a build_qemu build.', { adv: true }));
 
@@ -286,6 +287,18 @@ function wizard(overview, go) {
   const cloud = () => (source() === 'image' ? img()?.os === 'linux' && img()?.cloud_init && !s.stealth.checked
     : source() === 'iso' && o.os.value === 'linux' && o.target.checked && adv.checked);
 
+  // What this host's runtime cannot do is not offered (macOS: no VM
+  // container, so no isolated network, firewall, stealth nor Windows).
+  const hostRT = () => sys?.host_runtime ?? { firewall: true, stealth: true, windows: true };
+  const setNetworks = () => {
+    const ok = hostRT().networks;
+    if (!ok) return;
+    for (const x of [n.mode, n.installNet]) {
+      for (const op of x.options) op.hidden = op.disabled = !ok.includes(op.value);
+      if (!ok.includes(x.value)) x.value = ok.includes('nat') ? 'nat' : ok[0];
+    }
+  };
+
   // sync shows what applies to the current choices.
   const sync = () => {
     const sr = source();
@@ -308,9 +321,13 @@ function wizard(overview, go) {
     const im = img();
     if (im?.stealth) { s.stealth.checked = true; s.stealth.disabled = true; } else s.stealth.disabled = false;
     for (const r of stealthRows) r.hidden = !s.stealth.checked;
+    const rt = hostRT();
+    setNetworks();
+    stealthRow.hidden = !rt.stealth;
     const off = n.mode.value === 'none';
     // After an install, ports and the firewall are the final VM's.
     for (const r of netRows) r.hidden = off || (sr === 'iso' && !o.target.checked);
+    if (!rt.firewall) { netRows[0].hidden = true; n.firewall.checked = false; }
     ciNote.textContent = sr === 'iso'
       ? 'For the VM made after the install. The installed system needs cloud-init (Ubuntu Server has it; Debian\'s netinst does not): it then creates the user, installs the keys and runs what is asked at its first boot.'
       : 'The image is a cloud image: its first boot creates the user, installs the keys and runs what is asked.';

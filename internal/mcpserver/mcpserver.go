@@ -33,10 +33,15 @@ import (
 // Version is reported to MCP clients.
 var Version = "0.1.0-dev"
 
-const instructions = `qfa (QEMU for Agents) runs disposable QEMU/KVM virtual machines for low-level
-Linux and Windows kernel and driver work.
+const instructions = `qfa (QEMU for Agents) runs disposable QEMU virtual machines (KVM on Linux hosts, HVF on macOS)
+for low-level Linux and Windows kernel and driver work, and for everyday Linux machines.
 
-Start with a profile: vm_profiles lists standard setups (linux-module, linux-fault, linux-net,
+For a plain Linux machine (a server, a place to try or build something), call vm_quick_create
+os=<os_catalog id> name=<task>: it downloads the system if needed, creates the VM, waits for its
+first boot and returns how to use it (guest_exec, SSH). People create VMs the same way in the
+web UI; they may hand you one by its id. system_status host_runtime says what this host supports.
+
+For kernel and driver work, start with a profile: vm_profiles lists standard setups (linux-module, linux-fault, linux-net,
 windows-driver, windows-kernel-debug, securekernel; bisect for kernel_bisect), and
 vm_create profile=<name> name=<task> builds one in a single call (kernel, network, debugger VM
 with kd attached, VBS, snapshot "clean") and returns its playbook (profile.next). The resource
@@ -173,6 +178,7 @@ func New(mgr *vmm.Manager, bld *build.Builder, bis *bisect.Bisector, al *audit.L
 	s.registerAccess()
 	s.registerProfiles()
 	s.registerPageWalk()
+	s.registerQuick()
 	s.registerGuide()
 	return s
 }
@@ -401,6 +407,7 @@ type createIn struct {
 	CPU          string              `json:"cpu,omitempty" jsonschema:"CPU profile the guest sees instead of the host's CPU: a real part's brand string, family/model/stepping, instruction set, cores and threads (all of them unless cpus is given, as far as the host's threads go). vm_cpu_profiles lists them with which run on this host and match its clock (the guest measures the host's TSC frequency). host keeps the host's CPU. Default: host, or with stealth a desktop part at the host's clock"`
 	Record       bool                `json:"record,omitempty" jsonschema:"deterministic record mode (forensic): the VM runs under TCG with an instruction counter and QEMU logs every non-deterministic input, so vm_replay can re-run exactly the same execution, with reverse debugging in gdb. Linux images booting a qfa kernel (kernel) only; no network, no snapshots; several times slower than KVM"`
 	QemuBuild    string              `json:"qemu_build,omitempty" jsonschema:"build_qemu build id: run the VM on that QEMU instead of qfa's"`
+	Accel        string              `json:"accel,omitempty" jsonschema:"macOS hosts only (system_status host_runtime): tcg emulates the CPU instead of using HVF: several times slower, but gdb can step and set breakpoints, which HVF does not support"`
 	HotplugPorts int                 `json:"hotplug_ports,omitempty" jsonschema:"spare PCIe root ports for device_add (default 4, max 8, stealth VMs 6; -1: none)"`
 	WaitFor      string              `json:"wait_for_serial,omitempty" jsonschema:"optional regex; return only after it appears on the serial console (e.g. 'login:')"`
 	WaitSecs     int                 `json:"wait_timeout_s,omitempty" jsonschema:"timeout for wait_for_serial (default 180)"`
@@ -800,7 +807,7 @@ func (s *Server) register() {
 				return nil, out, err
 			}
 			if in.Image == "" && in.ISO == "" {
-				return nil, createOut{}, errors.New("image is required (or iso, or a profile: see vm_profiles)")
+				return nil, createOut{}, errors.New("image is required (or iso, or a profile: see vm_profiles; without any image yet, vm_quick_create makes a VM of a system it downloads)")
 			}
 			var re *regexp.Regexp
 			if in.WaitFor != "" {
@@ -813,7 +820,7 @@ func (s *Server) register() {
 			if err != nil {
 				return nil, createOut{}, err
 			}
-			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{TTL: ttl, Pinned: in.Pinned, Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, VBS: in.VBS, Stealth: in.Stealth, CPU: in.CPU, SecureBoot: in.SecureBoot, Record: in.Record, QemuBuild: in.QemuBuild, HotplugPorts: in.HotplugPorts, ISO: in.ISO, Install: installOf(in), Deploy: in.Deploy, CloudInit: in.CloudInit, Ports: in.Ports, Firewall: in.Firewall})
+			vm, err := s.mgr.Create(ctx, vmm.CreateOptions{TTL: ttl, Pinned: in.Pinned, Image: in.Image, Name: in.Name, RAM: in.RAM, CPUs: in.CPUs, Network: in.Network, DiskGiB: in.DiskGiB, Kernel: in.Kernel, KernelAppend: in.Append, NoHyperV: in.NoHyperV, HvSyndbg: in.HvSyndbg, VBS: in.VBS, Stealth: in.Stealth, CPU: in.CPU, SecureBoot: in.SecureBoot, Record: in.Record, QemuBuild: in.QemuBuild, Accel: in.Accel, HotplugPorts: in.HotplugPorts, ISO: in.ISO, Install: installOf(in), Deploy: in.Deploy, CloudInit: in.CloudInit, Ports: in.Ports, Firewall: in.Firewall})
 			if err != nil {
 				return nil, createOut{}, err
 			}

@@ -1,14 +1,12 @@
 package vmm
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
+	"qfa/internal/hostinfo"
 	"sync"
 	"time"
 )
@@ -55,7 +53,6 @@ type counters struct {
 	t                            time.Time
 	container                    string
 	netRx, netTx, diskRd, diskWr uint64
-	cpuTotal, cpuIdle            uint64 // host: /proc/stat
 }
 
 type metricBook struct {
@@ -178,10 +175,8 @@ func (m *Manager) Collect(ctx context.Context) {
 func (m *Manager) sample(ctx context.Context) {
 	now := time.Now()
 	t := now.Unix() / int64(metricStep.Seconds()) * int64(metricStep.Seconds())
-	host := MetricPoint{T: t}
-	total, idle := procStat()
-	host.Mem = hostMemUsed()
-	host.Load = loadAvg()
+	mem := hostinfo.Mem()
+	host := MetricPoint{T: t, CPU: hostinfo.CPUPercent(), Mem: float64(mem.Total - mem.Available), Load: hostinfo.Load1()}
 	type vmSample struct {
 		id string
 		p  MetricPoint
@@ -198,7 +193,7 @@ func (m *Manager) sample(ctx context.Context) {
 			defer wg.Done()
 			sctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 			defer cancel()
-			st, err := m.cfg.Docker.Stats(sctx, vm.ContainerID)
+			st, err := m.cfg.Runtime.Stats(sctx, vm.ContainerID)
 			if err != nil || st == nil {
 				return
 			}
@@ -230,10 +225,6 @@ func (m *Manager) sample(ctx context.Context) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	m.loadMetrics()
-	if p, ok := b.prev["host"]; ok && total > p.cpuTotal {
-		host.CPU = 100 * (1 - float64(idle-p.cpuIdle)/float64(total-p.cpuTotal))
-	}
-	b.prev["host"] = counters{t: now, cpuTotal: total, cpuIdle: idle}
 	b.Host.add(host)
 	rate := func(cur, prev uint64, dt float64) float64 {
 		if cur < prev || dt <= 0 {
@@ -285,63 +276,4 @@ func (m *Manager) MetricSeries(vm, rng string) ([]MetricPoint, int, error) {
 		}
 	}
 	return out, r.Step, nil
-}
-
-// procStat: the host's CPU time, total and idle (jiffies, all CPUs).
-func procStat() (total, idle uint64) {
-	f, err := os.Open("/proc/stat")
-	if err != nil {
-		return 0, 0
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	if !sc.Scan() {
-		return 0, 0
-	}
-	fs := strings.Fields(sc.Text())
-	if len(fs) < 5 || fs[0] != "cpu" {
-		return 0, 0
-	}
-	for i, x := range fs[1:] {
-		n, _ := strconv.ParseUint(x, 10, 64)
-		total += n
-		if i == 3 || i == 4 { // idle, iowait
-			idle += n
-		}
-	}
-	return total, idle
-}
-
-func hostMemUsed() float64 {
-	f, err := os.Open("/proc/meminfo")
-	if err != nil {
-		return 0
-	}
-	defer f.Close()
-	var total, avail uint64
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		k, v, _ := strings.Cut(sc.Text(), ":")
-		n, _ := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(v), " kB"), 10, 64)
-		switch k {
-		case "MemTotal":
-			total = n << 10
-		case "MemAvailable":
-			avail = n << 10
-		}
-	}
-	return float64(total - avail)
-}
-
-func loadAvg() float64 {
-	b, err := os.ReadFile("/proc/loadavg")
-	if err != nil {
-		return 0
-	}
-	f := strings.Fields(string(b))
-	if len(f) == 0 {
-		return 0
-	}
-	v, _ := strconv.ParseFloat(f[0], 64)
-	return v
 }

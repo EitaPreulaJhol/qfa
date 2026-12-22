@@ -180,11 +180,10 @@ func writeSeed(ctx context.Context, dir, id, name string, c *CloudInit) error {
 	if err := os.WriteFile(filepath.Join(src, "meta-data"), []byte(md), 0o644); err != nil {
 		return err
 	}
-	tmp := iso + ".tmp"
-	out, err := exec.CommandContext(ctx, "xorriso", "-as", "mkisofs", "-quiet", "-volid", "cidata", "-joliet", "-rock", "-output", tmp, src).CombinedOutput()
-	if err != nil {
+	tmp := filepath.Join(dir, "disk", ".cidata.tmp.iso") // hdiutil insists on .iso
+	if err := makeISO(ctx, tmp, "cidata", src); err != nil {
 		_ = os.Remove(tmp)
-		return fmt.Errorf("xorriso: %v: %s", err, out)
+		return err
 	}
 	_ = os.Chmod(tmp, 0o644)
 	return os.Rename(tmp, iso)
@@ -242,6 +241,9 @@ type ImportOptions struct {
 	Name        string
 	OS          string // linux (default) or windows
 	Description string
+	// Sums: URL of a checksum file (sha256sum's or BSD's format) the
+	// download must match.
+	Sums string
 }
 
 var importNameRe = regexp.MustCompile(`[^a-z0-9._-]+`)
@@ -300,6 +302,13 @@ func (m *Manager) importImage(ctx context.Context, t *TaskRun, o ImportOptions) 
 	tmp := filepath.Join(dir, "."+o.Name+".qcow2.tmp")
 	defer os.Remove(dl)
 	defer os.Remove(tmp)
+	want := ""
+	if o.Sums != "" {
+		var err error
+		if want, err = fetchSum(ctx, o.Sums, urlFile(o.URL)); err != nil {
+			return nil, fmt.Errorf("checksum: %w", err)
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.URL, nil)
 	if err != nil {
 		return nil, err
@@ -322,12 +331,23 @@ func (m *Manager) importImage(ctx context.Context, t *TaskRun, o ImportOptions) 
 	if err != nil {
 		return nil, err
 	}
-	_, err = io.Copy(f, &progressReader{r: resp.Body, total: resp.ContentLength, t: t})
+	var body io.Reader = &progressReader{r: resp.Body, total: resp.ContentLength, t: t}
+	h := newHash(want)
+	if h != nil {
+		body = io.TeeReader(body, h)
+	}
+	_, err = io.Copy(f, body)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		return nil, fmt.Errorf("download: %w", err)
+	}
+	if h != nil {
+		if got := hex.EncodeToString(h.Sum(nil)); got != want {
+			return nil, fmt.Errorf("the download does not match its checksum in %s (got %s, want %s): try again", o.Sums, got, want)
+		}
+		t.Logf("checksum verified")
 	}
 	src := dl
 	if strings.HasSuffix(strings.ToLower(strings.SplitN(o.URL, "?", 2)[0]), ".xz") {

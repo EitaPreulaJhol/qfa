@@ -55,7 +55,7 @@ func (m *Manager) readPhys(ctx context.Context, vm *VM, pa uint64, n int) ([]byt
 		return nil, err
 	}
 	name := fmt.Sprintf("pmem-%d.bin", time.Now().UnixNano())
-	if err := q.Execute(ctx, "pmemsave", map[string]any{"val": pa, "size": n, "filename": runInGuest + "/" + name}, nil); err != nil {
+	if err := q.Execute(ctx, "pmemsave", map[string]any{"val": pa, "size": n, "filename": vm.inRun(name)}, nil); err != nil {
 		return nil, err
 	}
 	p := filepath.Join(vm.RunDir(), name)

@@ -144,7 +144,7 @@ func (m *Manager) Fork(ctx context.Context, id string, o ForkOptions) (*ForkResu
 	_ = os.Chmod(tmpTop, 0o666)
 	if err := q.Execute(ctx, "blockdev-add", map[string]any{
 		"driver": "qcow2", "node-name": "qfafork",
-		"file": map[string]any{"driver": "file", "filename": "/storage/" + topName},
+		"file": map[string]any{"driver": "file", "filename": src.inDisk(topName)},
 	}, nil); err != nil {
 		return nil, fmt.Errorf("open fork layer: %w", err)
 	}
@@ -154,7 +154,7 @@ func (m *Manager) Fork(ctx context.Context, id string, o ForkOptions) (*ForkResu
 		return nil, fmt.Errorf("freeze disk: %w", err)
 	}
 	tDisk := time.Since(freeze)
-	if err := migrateToFile(ctx, q, runInGuest+"/"+stateName); err != nil {
+	if err := migrateToFile(ctx, q, src.inRun(stateName)); err != nil {
 		return nil, fmt.Errorf("save state: %w", err)
 	}
 	resume()
@@ -192,12 +192,12 @@ func (m *Manager) Fork(ctx context.Context, id string, o ForkOptions) (*ForkResu
 		}
 		vm, err := m.Create(ctx, CreateOptions{
 			Image: src.Image, Name: name, RAM: src.RAM, CPUs: src.CPUs, Network: src.Network,
-			DiskGiB: src.DiskGiB, Kernel: src.Kernel, NoHyperV: src.NoHyperV, VBS: src.VBS, Stealth: src.Stealth, CPU: src.CPU, Profile: src.Profile, QemuBuild: src.QemuBuild, HotplugPorts: portsOf(src.Meta),
+			DiskGiB: src.DiskGiB, Kernel: src.Kernel, NoHyperV: src.NoHyperV, VBS: src.VBS, Stealth: src.Stealth, CPU: src.CPU, Profile: src.Profile, QemuBuild: src.QemuBuild, Accel: src.askedAccel(), HotplugPorts: portsOf(src.Meta),
 			// The cloud-init seed is a device: without it the clone's PCI
 			// layout differs and the saved state does not load.
 			CloudInit: src.CloudInit, Firewall: src.Firewall,
 			kernelCmdline: src.KernelAppend,
-			fork:          &forkSpec{of: src.ID, layers: chain, top: "/storage/" + topName, state: state, macOf: src.macID()},
+			fork:          &forkSpec{of: src.ID, layers: chain, top: m.layerPath(topName), state: state, macOf: src.macID()},
 		})
 		if err != nil {
 			return res, fmt.Errorf("clone %d: %w (created so far: %v)", i+1, err, res.Clones)
@@ -303,7 +303,7 @@ func loadForkState(ctx context.Context, vm *VM) error {
 	if err := q.Execute(ctx, "migrate-set-capabilities", migrationCaps(true), nil); err != nil {
 		return err
 	}
-	if err := q.Execute(ctx, "migrate-incoming", map[string]any{"uri": "file:" + runInGuest + "/" + forkStateFile}, nil); err != nil {
+	if err := q.Execute(ctx, "migrate-incoming", map[string]any{"uri": "file:" + vm.inRun(forkStateFile)}, nil); err != nil {
 		return err
 	}
 	err = waitMigration(ctx, q)
