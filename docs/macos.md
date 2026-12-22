@@ -1,0 +1,24 @@
+[qfa](../README.md) › macOS (HVF)
+
+# macOS (HVF)
+
+KVM does not exist on macOS, and Docker's Linux VM has no access to HVF. There
+qfa-server runs on the Mac itself and each VM is a QEMU process with
+`-accel hvf` (`QFA_RUNTIME=native`, the default on macOS).
+
+```sh
+brew install qemu          # Intel Macs: sudo port install qemu
+make mac                   # builds with Docker, then runs the server; data in ~/qfa
+```
+
+`QFA_ROOT` must be on APFS (exFAT and network volumes have no unix sockets).
+`QFA_QEMU_BIN` picks another QEMU, `QFA_ACCEL=tcg` turns HVF off.
+
+What differs from Linux, and is refused with a reason rather than ignored:
+
+| | macOS |
+|---|---|
+| Networks | `nat` and `none`. No `isolated`, no VM firewall: with `nat` the guest also reaches the Mac and its networks |
+| Guests | Linux. No Windows, stealth, CPU profiles, record/replay or custom QEMU builds |
+| gdb | HVF stops the guest and reads registers and memory, but cannot step or break: create the VM with `accel=tcg` for that. gdb itself is a separate install (`brew install gdb`, `sudo port install gdb`) and needs no code signing here |
+| Apple Silicon | qfa's guests are x86-64, so they are emulated (slow); HVF only runs arm64 guests there |

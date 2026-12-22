@@ -16,7 +16,7 @@ winhelper:
 build: winhelper
 	$(DOCKER_GO) sh -c 'CGO_ENABLED=0 go build -o bin/ ./cmd/qfa-server ./cmd/qfa'
 
-# macOS: VMs run natively on HVF, without containers (README: macOS).
+# macOS: VMs run natively on HVF, without containers (docs/macos.md).
 MAC_ARCH ?= $(if $(filter arm64,$(shell uname -m)),arm64,amd64)
 mac-build: winhelper
 	$(DOCKER_GO) sh -c 'GOOS=darwin GOARCH=$(MAC_ARCH) CGO_ENABLED=0 go build -o bin/darwin-$(MAC_ARCH)/ ./cmd/qfa-server ./cmd/qfa'

@@ -1,0 +1,161 @@
+[qfa](../README.md) › Crashes and memory
+
+# Crashes and memory
+
+## Crash triage: crash_report and repro_run
+
+`crash_report` turns a crash event into what is needed to act on it:
+
+- a **title** and a stable **signature** (no addresses, task ids or
+  timestamps), so equal signatures mean the same bug, across runs and VMs;
+  `seen` counts the reports with that signature since the server started;
+- the **culprit** frame, the first one that is not part of the reporting or
+  trap machinery (`dump_stack`, `kasan_report`, `asm_exc_page_fault`...), with
+  a few **source lines** around it;
+- the **stack** resolved to `file:line`, with inlined callers (Linux:
+  `addr2line` on the kernel build's `vmlinux` and the module builds' `.ko`;
+  module sources map from the build container's `/work` back to the
+  workspace), plus KASAN's allocation and free stacks;
+- on Windows, the bugcheck code, name and parameters, and, when a kd session
+  is open (e.g. after `kd_dump`), `!analyze -v`'s failure bucket and stack,
+  plus the stop code's own documentation from the debugger (`!analyze -show
+  CODE P1..P4`): a description and the meaning of every parameter, with the
+  matching entry decoded when a parameter is one of a list of values. For
+  `0x109` (PatchGuard), `args[3].decoded` reads e.g. `0x1: Modification of a
+  function or .pdata`, and `0x1c` is a hooked `DRIVER_OBJECT`.
+
+An oops followed by the panic it caused is one crash, reported where it
+started. The report is read once the kernel has finished printing it (its end
+marker, or the console going quiet).
+
+`repro_run` runs a reproducer many times from one VM state and reports the
+crash rate and the distinct signatures, for races and other intermittent bugs:
+
+```sh
+bin/qfa call repro_run '{"vm_id":"<id>","shell":"/root/stress.sh","runs":32,"parallel":4,"keep_crashed":true}'
+# -> runs 32, crashes 7, crash_rate 0.22, signatures: [{signature, count, runs, example}], kept_clone
+```
+
+The VM is forked into `parallel` clones; each saves a snapshot and restores
+it before each of its runs, so every run starts at the same instant. Outcomes
+are `crash`, `ok`, `failed` (non-zero exit), `timeout` (a hang) or `error`.
+The source VM is not touched; the clones are destroyed, except the first one
+that crashed with `keep_crashed`, left paused at its crash for inspection.
+Note that runs restored from one snapshot share the kernel's random state:
+use the clock, not `/dev/urandom`, to vary them.
+
+## Windows crash dumps (kd_dump)
+
+`kd_dump` has QEMU write a Windows crash dump of the target from outside the
+guest (`dump-guest-memory -w`, ~1 s), wraps it in a one-file exFAT disk image
+that qfa writes itself (metadata plus one in-kernel copy), hot-plugs that into
+the debugger VM as a read-only SCSI disk and opens it with `kd -z`; kd reads
+only the pages it needs. No debug link, any transport,
+Hyper-V enlightenments kept; the target is not modified (it may stay on its
+blue screen, keep running, or be restored from a snapshot meanwhile):
+
+```sh
+bin/qfa call events_wait '{"vm_id":"<target>","types":["crash"],"timeout_s":600}'  # guest_panicked
+bin/qfa call kd_dump '{"vm_id":"<target>","debugger_vm_id":"<dbg>","command":"!analyze -v"}'
+bin/qfa call kd_command '{"vm_id":"<target>","command":"!process 0 0"}'
+bin/qfa call kd_detach '{"vm_id":"<target>"}'
+```
+
+Measured on a 4 GB target (NotMyFault, bugcheck 0xD1): dump written in 1.1 s,
+disk image built in 2–6 s, mounted in ~2.5 s, kd at its prompt in 10–15 s in
+all; `!analyze -v` in 7–17 s with a warm symbol cache (32 s cold). If the
+hot-plug fails, the dump is copied over the file port instead (~70 s per
+4 GB). It needs VMs created by this qfa version (vmcoreinfo device, file
+port, `qfascsi` controller) and the guest's fwcfg driver, which the virtio-win
+guest tools install. The image (`run/dump.img` of the debugger VM, as large as
+the target's RAM) is removed on `kd_detach`.
+
+kd opens a QEMU dump on processor 0, which on a multiprocessor guest is
+usually just frozen in the bugcheck NMI. `kd_dump` finds the processor whose
+thread called `KeBugCheckEx` (`!running -t`), switches kd to it, and returns
+that thread's stack with source lines as `bugcheck_stack`. For bugchecks that
+carry an exception context (0x7E, 0x3B, 0x50, 0xD1...) `!analyze -v` gets the
+culprit right by itself; for those without one, notably Driver Verifier's
+(0xC1, 0xC4, 0xD6), it analyzes the dump's event thread on processor 0 and
+blames the wrong code (e.g. `nt!KiCheckStall`): read the frame below
+`KeBugCheckEx` in `bugcheck_stack` instead.
+
+## Linux crash dumps
+
+`linux_dump` has QEMU write the VM's memory as an ELF dump (a few seconds for
+4 GB, from outside the guest: no kdump, works on a panicked or wedged VM) and
+analyzes it inside qfa-server with [crash](https://github.com/crash-utility/crash)
+9 and [drgn](https://github.com/osandov/drgn), against the kernel build's
+`vmlinux` and the `.ko` files of `module_builds`. The dump is kept in the VM's
+run dir, so follow-up calls take ~6 s and the VM may be restored meanwhile
+(`new: true` takes another).
+
+```sh
+# in the guest first, so the faulting task stays frozen in the dump:
+#   echo 1 > /proc/sys/kernel/panic_on_oops
+bin/qfa call linux_dump '{"vm_id":"<id>","module_builds":["<module_build>"]}'
+#  -> fault: {rip: "qfa_hello_init+0x76/0xff0 [qfa_hello]", line: "Line 15 of qfa_hello.c", source: ...}
+#     outputs: sys, bt (insmod -> load_module -> do_one_initcall -> exception RIP), log | tail
+bin/qfa call linux_dump '{"vm_id":"<id>","commands":["bt -a","kmem -i","ps -m"]}'
+bin/qfa call linux_dump '{"vm_id":"<id>","drgn":"for t in for_each_task(prog): print(t.pid.value_(), t.comm.string_())"}'
+```
+
+Kernel builds from this qfa version set `CONFIG_FW_CFG_SYSFS`, and Linux VMs get
+a `vmcoreinfo` device, so the dump carries VMCOREINFO. Without
+`panic_on_oops` an oops kills only the task, which is gone from the dump; the
+log (and `fault`) still has the trace. Dumps are as large as the VM's RAM:
+on a slow disk, a snapshot restore right after one competes with it for I/O.
+
+Tip: `dbg_break oops_begin` stops the guest at any oops; `dbg_backtrace`
+continues past the exception entry using the saved `pt_regs` and reports the
+faulting line. `mem_read` reads virtual/physical memory without gdb.
+
+The `debian12-dbg` image is produced by qfa itself from `debian12` with
+[images/linux-debian-dbg/prepare.sh](../images/linux-debian-dbg/prepare.sh)
+and `image_create_from_vm`.
+
+## Memory forensics (Volatility 3)
+
+`mem_analyze` runs Volatility 3 plugins over a dump of a VM's memory: the
+last one `kd_dump` or `linux_dump` wrote, or a new one taken from outside the
+guest. It sees what the OS itself may hide or no longer report: processes and
+drivers found by scanning memory (`windows.psscan`, `windows.driverscan`),
+IRP/SSDT/callback hooks (`windows.driverirp`, `windows.ssdt`,
+`windows.callbacks`), injected code (`windows.malfind`), handles, sockets,
+registry keys; `linux.pslist`, `linux.lsmod`, `linux.check_syscall`,
+`linux.check_modules`, `linux.malfind` on Linux.
+
+```sh
+bin/qfa call mem_analyze '{"vm_id":"<id>","plugins":["windows.pslist","windows.driverscan"]}'
+bin/qfa call mem_analyze '{"vm_id":"<id>","plugins":["linux.lsmod","linux.check_syscall"]}'
+```
+
+Windows symbols are fetched by Volatility from Microsoft's symbol server once
+per kernel and cached in `data/volatility/cache` (the server needs internet
+access the first time). Linux symbols are generated from the kernel build's
+vmlinux with dwarf2json (about 30 s the first time, then cached with the
+build); module symbols are not included.
+
+## Memory diffs and packet capture
+
+`mem_diff` shows what changed in guest memory, before and after a command
+(`shell`) or between snapshots (`from`, `to`; default now, and the VM
+returns to its current state afterwards), for regions given as kernel
+symbols (`jiffies`, `my_dev+0x40`), virtual or physical addresses: changed
+byte runs and changed 64-bit values. "Which fields did this IOCTL touch?"
+
+`net_capture` records a VM's traffic from QEMU (`filter-dump`, invisible to
+the guest) into a pcap file and summarizes it: protocols, flows, and the
+first packets one line each. With `shell` it captures around a command;
+otherwise `action` `start` and `stop`. The pcap opens in Wireshark.
+
+## Session timeline
+
+`session_timeline` (and the **Timeline** button on a VM's page in the web
+UI, `/ui/api/vms/<id>/timeline?format=html|md|json`) exports what happened
+to a VM for a human: every agent tool call about it, from the audit log,
+with arguments, duration and errors, and its events (crashes, reboots,
+snapshots, devices) in time order. Both survive server restarts: each VM
+keeps its last 1000 events in `vms/<id>/events.jsonl` (sequence numbers
+continue, so `events_wait` cursors stay valid), and the audit log rotates
+at 64 MiB (`audit.jsonl.1` to `.3`), which the timeline reads too.

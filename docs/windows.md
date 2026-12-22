@@ -1,0 +1,266 @@
+[qfa](../README.md) › Windows kernel and driver development
+
+# Windows kernel and driver development
+
+Set `QFA_WORKSPACES` first, as for [Linux](linux.md#building-kernels-and-modules).
+
+## Building and loading Windows drivers
+
+`build_windows_driver` cross-compiles the `.c` files at the top of a source
+directory into a test-signed x64 `.sys` with a PDB (clang/lld from llvm-mingw,
+mingw-w64 DDK headers; `make build-images` builds `qfa/build-windows:dev`):
+
+```sh
+bin/qfa call build_windows_driver '{"src":"/path/to/ws/mydrv"}'
+bin/qfa call win_driver_load '{"vm_id":"<target>","build_id":"<id>","params":{"Boom":1}}'
+bin/qfa call kd_attach '{"vm_id":"<target>","debugger_vm_id":"<dbg>"}'
+bin/qfa call kd_command '{"vm_id":"<target>","command":"bu mydrv!DriverEntry"}'
+```
+
+Every successful build is published to the symbol cache (`<name>.pdb/<GUID><age>/`
+from the image's CodeView record, plus the `.sys` itself), so kd resolves
+`mydrv!...` and source lines with the default symbol path; `driver_builds` is
+no longer needed.
+
+**KMDF:** pass `"kmdf":"1.15"` (Windows 10 1507+) up to `"1.33"` (Windows 11).
+The build image carries Microsoft's public KMDF headers (MIT,
+[Windows-Driver-Frameworks](https://github.com/microsoft/Windows-Driver-Frameworks),
+patched for clang and a case-sensitive filesystem) and qfa's own loader stub
+in place of the WDK's `WdfDriverEntry.lib`: its `FxDriverEntry` binds to the
+in-box framework through `wdfldr.sys` (`WdfVersionBind`, bind info v2 for
+1.25+), calls your `DriverEntry` and unbinds on unload. For KMDF builds
+`win_driver_load` writes `params` to the `Parameters` subkey, where
+`WdfDriverOpenParametersRegistryKey` looks. See `examples/windows/qfa_kmdf`
+(non-PnP driver; `!wdfkd.wdfldr` lists it as a 1.33 client).
+
+**Driver Verifier** (`win_driver_load` with `"verifier":"standard"`, hex
+flags such as `"0x209bb"`, or `"off"`): bugs that pass silently otherwise
+(pool overruns, leaks at unload, IRQL violations, DDI misuse) bugcheck at
+the faulty call. Driver Verifier's settings take effect at boot, so qfa
+reboots the VM when they change (~1–3 min) and waits for the guest agent;
+later loads of that driver stay verified, and snapshots taken afterwards keep
+it, so snapshot once after the first verified load. `win_verifier` manages
+Verifier on its own: `set` for several drivers with named flags
+(`standard`, `low_resources` to fail pool allocations at random,
+`io`, `deadlock`, `dma`...) or hex, `query` for the counters (global and
+per driver: failed allocations, pool use, loads), `off`. (`verifier /dif ... /now`
+avoids the reboot, but only for drivers already loaded, and it is dropped
+when they unload.) `examples/windows/qfa_hello_win` has Verifier-only bugs:
+`Boom` 2 overruns a 13-byte pool block, which Verifier reports at the free as
+0xC1/0x24 with `qfa_hello_win!DriverEntry` under
+`nt!DifExFreePoolWithTagWrapper` (kd shows the line of the return address,
+just after the call); `Boom` 3 leaks pool, reported at unload (0xC4/0x62,
+`nt!VfPoolCheckForLeaks`; the driver is gone from the stack by then, and
+`!analyze -v` names it in the arguments).
+
+**PnP drivers** (`win_driver_load` with `"pnp":true`): qfa creates a
+root-enumerated test device (hardware id `Root\<name>`) whose `Service` is
+your driver, so PnP loads it as the function driver and runs `AddDevice` /
+`EvtDriverDeviceAdd` and the PnP/power callbacks, without an INF or a signed
+catalog. Reloading removes the device first, which unloads the driver. See
+`examples/windows/qfa_kmdf_pnp` (`Boom` 1 crashes in `EvtDriverDeviceAdd`,
+2 in `EvtDeviceD0Entry`).
+
+Not supported: KMDF class extensions (SpbCx, UcmCx, ...: their headers ship
+only with the WDK) and UMDF (the client-side loader stub is not public, and
+UMDF drivers install only through an INF).
+
+`params` become REG_DWORD values in the service key (the `RegistryPath`
+DriverEntry receives). See `examples/windows/qfa_hello_win`. The mingw-w64
+headers lack a few newer WDK definitions; define them in your source.
+
+Large uploads: `qfa call guest_file_write - < args.json`.
+
+## Driver packages (INF + catalog)
+
+Every Windows driver build also produces a driver package: `<name>.inf` (the
+source directory's own `.inf` if it has one, else a generated INF for a
+root-enumerated device `Root\<name>`, with the WDF sections for KMDF builds)
+and `<name>.cat`, a catalog generated in Go (`internal/wincat`, the version 2
+layout `inf2cat` writes: SHA-256 and SHA-1 members, Authenticode hashes for PE
+files, sorted by hash as Windows' lookup expects) and signed with the test
+certificate by osslsigncode. `win_driver_load` with `inf: true` installs it the
+way a vendor package installs: the certificate is added to the guest's Root and
+TrustedPublisher stores, the device is created and `UpdateDriverForPlugAndPlayDevices`
+stages the package into the driver store (catalog verified) and runs the INF
+(service, registry, WDF co-installer). The service then runs from
+`DriverStore\FileRepository`. With `no_start` the package is only staged
+(`pnputil /add-driver`). Failures are detailed in the guest's
+`C:\Windows\INF\setupapi.dev.log`.
+
+## Windows kernel debugging (kd over kdcom)
+
+Build the `windows-11-dbg` image once (unattended install, ~20 min, ~14 GB):
+
+```sh
+images/windows-11-dbg/build.sh "$QFA_ROOT"
+```
+
+**Evaluation license.** The image is Windows 11 Enterprise *Evaluation*. The
+install activates it online (`slmgr /ato`, while setup still has network), which
+starts a 90-day period; VMs created later run fine without network. An image
+built without activation stays in *Notification* mode (`LicenseStatus 5`, no
+grace period), and once an evaluation expires the WLMS service shuts Windows
+down every hour. To check and extend it:
+
+```sh
+# days left (GracePeriodRemaining is in minutes) and rearms left
+bin/qfa call guest_exec '{"vm_id":"<id>","path":"C:\\Windows\\System32\\cscript.exe","args":["//nologo","C:\\Windows\\System32\\slmgr.vbs","/dlv"]}'
+# activate (VM created with "network":"nat") or, near expiry, rearm: another
+# 90 days, a few times (see "Remaining Windows rearm count"); reboot after /rearm
+...slmgr.vbs","/ato"]   ...slmgr.vbs","/rearm"]
+```
+
+Do it in a VM made from the image and save it back with
+`image_create_from_vm`: snapshots and VMs inherit the license state of the
+image they were created from. When the rearms run out, rebuild the image.
+
+Then debug a target VM from a second VM of the same image (kd.exe runs there;
+qfa bridges the serial debug link, so the VMs share nothing):
+
+```sh
+bin/qfa call vm_create '{"image":"windows-11-dbg","name":"target","ram":"6G","cpus":4}'
+bin/qfa call vm_create '{"image":"windows-11-dbg","name":"dbg","ram":"4G"}'   # no network needed
+bin/qfa call kd_attach '{"vm_id":"<target>","debugger_vm_id":"<dbg>"}'
+bin/qfa call kd_break  '{"vm_id":"<target>"}'
+bin/qfa call kd_command '{"vm_id":"<target>","command":"bp nt!NtCreateUserProcess"}'
+bin/qfa call kd_command '{"vm_id":"<target>","command":"g"}'
+bin/qfa call kd_command '{"vm_id":"<target>","command":"","wait_s":60}'   # wait for the hit
+bin/qfa call events_wait '{"vm_id":"<target>","types":["crash"],"timeout_s":600}'  # bugchecks
+bin/qfa call kd_command '{"vm_id":"<target>","command":"!analyze -v","wait_s":1800}'
+```
+
+kdcom runs at 115200 baud (~10 KB/s): breakpoints, stacks and `lm` are
+instant, but `!analyze -v` reads ~9 MB of target memory and takes ~15 min.
+For memory-heavy work use **KDNET** (`!analyze -v` in ~66 s):
+
+```sh
+bin/qfa call vm_create '{"image":"windows-11-dbg","name":"target","ram":"6G","no_hyperv":true}'
+bin/qfa call kd_configure '{"vm_id":"<target>","transport":"net"}'   # bcdedit + reboot
+bin/qfa call kd_attach '{"vm_id":"<target>","debugger_vm_id":"<dbg>","transport":"net"}'
+```
+
+Every Windows VM has an e1000e on a unix-socket netdev; qfa bridges the two
+VMs' NICs into a private link (169.254.10.1 on the debugger, no DHCP).
+`no_hyperv` is required: with Hyper-V enlightenments Windows routes KDNET to
+the hypervisor's synthetic debugger (`kdnet.exe` lists `busparams=VM`), which
+QEMU does not provide, and the e1000e is never claimed.
+
+Alternatively keep the enlightenments with QEMU's Hyper-V synthetic debugger
+(`vm_create hv_syndbg:true`, then `kd_configure`/`kd_attach` with
+`transport:"syndbg"`): same speed (`!analyze -v` ~60 s), but QEMU cannot
+snapshot such a VM. qfa runs a small relay sidecar in the VM container's
+network namespace for it.
+
+| transport | target needs | `!analyze -v` | snapshots |
+|-----------|--------------|---------------|-----------|
+| `com` (default) | nothing | ~15 min | yes |
+| `net` (KDNET, e1000e) | `no_hyperv` | ~66 s | yes |
+| `syndbg` (KDNET, hv-syndbg) | `hv_syndbg` | ~60 s | **no** |
+
+## Symbols
+
+kd's default symbol path is `srv*C:\qfa\sym*@SYMSRV@`: `@SYMSRV@` is an HTTP
+symbol server that qfa-winhelper runs on 127.0.0.1 in the debugger VM,
+forwarding over the file port to qfa-server, which keeps everything in
+`$QFA_ROOT/symcache` and fetches misses from `QFA_SYM_UPSTREAM` (Microsoft's
+server by default; `off` for offline use). Symbols therefore survive debugger
+VMs, and those VMs need no network. `kd_symbols` shows the cache.
+
+## Windows Secure Kernel (VBS, VTL1)
+
+`vm_create vbs=true` exposes VT-x to a Windows guest (qemux hides it from
+Windows by default), so Windows can launch its hypervisor; `win_vbs
+action=enable` turns Virtualization-Based Security on (registry +
+`hypervisorlaunchtype auto`, one reboot) and reports Device Guard's state.
+qfa's Windows VMs (stealth ones aside) boot without Secure Boot, so `win_vbs` leaves out
+`RequirePlatformSecurityFeatures` (with it set to 1, VBS stays "configured,
+not running").
+
+NT's debugger cannot see VTL1, but QEMU's gdbstub sees every VTL.
+`win_securekernel` (kd attached) turns boot debugging on and reboots once:
+winload prints `SecureKernel virtual image base = 0x...` to the boot
+debugger, qfa records it (event `securekernel`), reads `securekernel.exe`'s
+PE timestamp from the guest, loads the PDB in kd with
+`.reload /f securekernel.exe=base,size,timestamp` and resolves names:
+
+```sh
+qfa call vm_create '{"profile":"securekernel","name":"ium"}'   # all of the below, ~6 min
+qfa call win_securekernel '{"vm_id":"<id>","symbols":["IumInvokeSecureService"]}'
+# -> base 0xfffff8062e429000, symbols {IumInvokeSecureService: 0xfffff8062e43c7f0}
+qfa call dbg_attach '{"vm_id":"<id>"}'
+qfa call dbg_break '{"vm_id":"<id>","location":"*0xfffff8062e43c7f0","hardware":true}'
+qfa call dbg_continue '{"vm_id":"<id>","wait_s":180}'   # -> breakpoint-hit in VTL1
+```
+
+Limits: hardware breakpoints only (4; software breakpoints do not work in
+VTL1), single-stepping in VTL1 is unreliable (set another breakpoint and
+continue), and the base changes at every boot (KASLR) but not across
+`snapshot_restore`. Snapshots of a VBS VM work (6 GiB: ~60 s to save, ~40 s
+to restore). The host needs nested virtualization (`kvm_intel nested=1`).
+Approach from J. Jagt, *Analysis of Windows Secure Kernel security bugs*
+(Radboud, 2025), and ntoseye's VBS notes.
+
+**Secure calls.** `win_sk_trace` counts the calls NT makes into VTL1 for a
+time window or while a guest command runs: a gdb hardware breakpoint on
+`nt!VslpEnterIumSecureMode` that never stops the guest reads the secure
+service call number (SSCN, in `rdx`) and the caller, and kd names the
+callers. SSCNs change between builds; this maps them on the guest's own:
+
+```sh
+qfa call win_sk_trace '{"vm_id":"<id>","seconds":30}'
+# -> 508 calls: sscn 241 from nt!VslFastFlushSecureRangeList+0xd8, ...
+qfa call win_sk_trace '{"vm_id":"<id>","shell":"sc stop beep & sc start beep"}'
+```
+
+**VTL1 memory after the fact.** At a VTL1 breakpoint, `dbg_registers`
+gives VTL1's CR3; `mem_translate` and `mem_read` with `cr3` walk those page
+tables later, from VTL0 (`mem_translate` shows each level's entry).
+
+**Replaying a secure call.** `snapshot_create` while gdb holds the guest at
+a breakpoint (e.g. `IumInvokeSecureService`) keeps the debugger attached
+and saves that exact stop; `snapshot_restore` brings it back paused there
+(the result says so): `dbg_attach`, change the input, `dbg_continue`, and
+restore again. That is the loop behind snapshot-based fuzzing of the secure
+call interface (Jagt §7.1; Amar & King, Black Hat 2020).
+
+## Debugging the Windows hypervisor (hvix64)
+
+`kd_configure hypervisor=on` sets `bcdedit /hypervisorsettings serial
+debugport:3` and `hypervisordebug on` on a VBS VM and reboots. Then
+`kd_attach target=hypervisor` with a second debugger VM (~2.5 min): a
+running hvix64 often ignores a new debugger, so qfa reboots the target and
+breaks in while the hypervisor starts (`hv+0x3a69e0`, one processor up, no
+public symbols); `g` lets Windows boot. A hypervisor already stopped (an
+earlier session) is taken as is, without a reboot. After that, `kd_break`,
+`kd_command` (`r`, `db`, `ba`, ...) and `g` work while Windows runs (break
+in 0.4 s, `db` of 4 KB in 0.3 s); `vm_status.hypervisor_kd` shows the link.
+
+hvix64 polls its UART and gives up on a kd packet that does not arrive
+within ~70 ms. QEMU's 16550 hands received bytes over a few at a time, one
+main-loop round trip each, so kd's larger packets (`SetContext`, 1.3 KB,
+sent on every `g` after a break-in) never made it and the VM hung in the
+hypervisor. qfa's QEMU therefore carries `patches/0002-serial-rx-fifo-size.patch`:
+`isa-serial,rx-fifo-size=N` buffers up to N received bytes whether or not
+the guest enabled the FIFO, and VBS VMs get `rx-fifo-size=4096` on COM3
+(VMs created before need recreating). The link also forwards whole kdcom
+packets, stops break-ins at the hypervisor's first exception state change
+(a break-in byte between packets makes kdcom ask for a resend), and resumes
+again when a `g` stops on a break-in byte left in the UART's buffer.
+
+**Over the network.** On a VM created with `vbs=true no_hyperv=true`,
+`kd_configure hypervisor=on transport=net` puts hvix64's debugger on the
+VM's e1000e (KDNET, `hypervisorbusparams` pinned, `hypervisordhcp no`) and
+`kd_attach target=hypervisor transport=net` reaches it through the same
+bridge as the kernel's KDNET; the kernel's kd then uses com. With QEMU's
+Hyper-V enlightenments hvix64 never sends on the e1000e (the boot just
+stalls ~4 min). Measured on the same build:
+
+| | serial (patched QEMU) | KDNET |
+|---|---|---|
+| `kd_attach` (reboot + break-in) | ~140 s | ~36 s |
+| break-in while Windows runs | 0.4 s | 0.1 s |
+| `db` 4 KB | 0.3 s | < 0.1 s |
+
+Serial works on any VBS VM (the `securekernel` profile keeps the
+enlightenments); KDNET is faster but needs `no_hyperv`.
