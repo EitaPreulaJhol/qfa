@@ -118,17 +118,41 @@ type process struct {
 	name         string
 }
 
-func findProcess(pid uint32, name string) (*process, error) {
+func processes() ([]process, error) {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer windows.CloseHandle(snap)
-	var found []process
+	var out []process
 	e := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
 	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
-		p := process{pid: e.ProcessID, threads: e.Threads, name: windows.UTF16ToString(e.ExeFile[:])}
-		if name == "" && p.pid == pid || name != "" && (strings.EqualFold(p.name, name) || strings.EqualFold(p.name, name+".exe")) {
+		out = append(out, process{pid: e.ProcessID, threads: e.Threads, name: windows.UTF16ToString(e.ExeFile[:])})
+	}
+	return out, nil
+}
+
+// psMain is "qfa-winhelper ps": a PID and a name per line (dbg_user).
+func psMain() int {
+	all, err := processes()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	for _, p := range all {
+		fmt.Println(p.pid, p.name)
+	}
+	return 0
+}
+
+func findProcess(pid uint32, name string) (*process, error) {
+	all, err := processes()
+	if err != nil {
+		return nil, err
+	}
+	var found []process
+	for _, p := range all {
+		if name == "" && p.pid == pid || name != "" && p.pid != 0 && (strings.EqualFold(p.name, name) || strings.EqualFold(p.name, name+".exe")) {
 			found = append(found, p)
 		}
 	}

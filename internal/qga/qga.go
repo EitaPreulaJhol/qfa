@@ -38,6 +38,9 @@ type Client struct {
 	mu     sync.Mutex
 	conn   conn
 	rd     *bufio.Reader
+
+	emu     sync.Mutex
+	pending map[int]*execStatus // commands whose result was not fetched; see begun
 }
 
 type conn interface {
@@ -305,30 +308,83 @@ func (c *Client) Start(ctx context.Context, path string, args []string, input []
 	if len(input) > 0 {
 		req["input-data"] = base64.StdEncoding.EncodeToString(input)
 	}
+	return c.begin(ctx, req)
+}
+
+// Launch is Start for a command whose output is not wanted.
+func (c *Client) Launch(ctx context.Context, path string, args []string) (int, error) {
+	return c.begin(ctx, map[string]any{"path": path, "arg": args, "capture-output": false})
+}
+
+type execStatus struct {
+	Exited   bool   `json:"exited"`
+	ExitCode *int   `json:"exitcode"`
+	Signal   *int   `json:"signal"`
+	OutData  string `json:"out-data"`
+	ErrData  string `json:"err-data"`
+	OutTrunc bool   `json:"out-truncated"`
+	ErrTrunc bool   `json:"err-truncated"`
+}
+
+// begin starts a command. The agent keeps the result of a command until it
+// is asked for it, by PID, the oldest first. Where nobody asked (it timed
+// out, or ran in the background) and the guest gives the PID to another
+// command, as Windows soon does, that one would get the old result.
+func (c *Client) begin(ctx context.Context, req map[string]any) (int, error) {
 	var started struct {
 		PID int `json:"pid"`
 	}
-	err := c.Call(ctx, "guest-exec", req, &started)
-	return started.PID, err
+	if err := c.Call(ctx, "guest-exec", req, &started); err != nil {
+		return started.PID, err
+	}
+	pid := started.PID
+	c.emu.Lock()
+	_, reused := c.pending[pid]
+	if c.pending == nil {
+		c.pending = map[int]*execStatus{}
+	}
+	c.pending[pid] = nil
+	c.emu.Unlock()
+	if !reused {
+		return pid, nil
+	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	var st, next execStatus
+	if c.Call(sctx, "guest-exec-status", map[string]any{"pid": pid}, &st) != nil || !st.Exited {
+		return pid, nil
+	}
+	// That was the old one, unless the agent had forgotten it (the guest
+	// rebooted): then there is no other, and it is the new one's result.
+	var unknown *Error
+	if err := c.Call(sctx, "guest-exec-status", map[string]any{"pid": pid}, &next); errors.As(err, &unknown) {
+		next = st
+	} else if err != nil || !next.Exited {
+		return pid, nil
+	}
+	c.emu.Lock()
+	c.pending[pid] = &next
+	c.emu.Unlock()
+	return pid, nil
 }
 
 // ExecStatus reports on a command begun with Start. The agent gives its
 // output only once it has exited, and only once: it then forgets the PID.
 func (c *Client) ExecStatus(ctx context.Context, pid, maxOut int) (*ExecResult, error) {
 	res := &ExecResult{PID: pid}
-	var st struct {
-		Exited   bool   `json:"exited"`
-		ExitCode *int   `json:"exitcode"`
-		Signal   *int   `json:"signal"`
-		OutData  string `json:"out-data"`
-		ErrData  string `json:"err-data"`
-		OutTrunc bool   `json:"out-truncated"`
-		ErrTrunc bool   `json:"err-truncated"`
-	}
-	if err := c.Call(ctx, "guest-exec-status", map[string]any{"pid": pid}, &st); err != nil {
+	var st execStatus
+	c.emu.Lock()
+	early := c.pending[pid]
+	c.emu.Unlock()
+	if early != nil {
+		st = *early
+	} else if err := c.Call(ctx, "guest-exec-status", map[string]any{"pid": pid}, &st); err != nil {
 		return res, err
 	}
 	if st.Exited {
+		c.emu.Lock()
+		delete(c.pending, pid)
+		c.emu.Unlock()
 		res.Exited, res.ExitCode, res.Signal = true, st.ExitCode, st.Signal
 		res.Stdout, res.StdoutTruncated = decodeCapped(st.OutData, maxOut, st.OutTrunc)
 		res.Stderr, res.StderrTruncated = decodeCapped(st.ErrData, maxOut, st.ErrTrunc)

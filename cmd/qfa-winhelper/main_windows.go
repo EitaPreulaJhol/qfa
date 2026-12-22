@@ -49,8 +49,15 @@ func openPort(name string) (*port, error) {
 	if err != nil {
 		return nil, err
 	}
-	h, err := windows.CreateFile(path, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil,
-		windows.OPEN_EXISTING, windows.FILE_FLAG_OVERLAPPED, 0)
+	var h windows.Handle
+	for range 100 { // it may have just been plugged in
+		h, err = windows.CreateFile(path, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil,
+			windows.OPEN_EXISTING, windows.FILE_FLAG_OVERLAPPED, 0)
+		if !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", name, err)
 	}
@@ -114,11 +121,18 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "procdump" {
 		os.Exit(procdumpMain(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "ps" {
+		os.Exit(psMain())
+	}
+	if len(os.Args) > 1 && os.Args[1] == "memsearch" {
+		os.Exit(memsearchMain(os.Args[2:]))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "modules" {
 		os.Exit(modulesMain())
 	}
 	portName := flag.String("port", "org.qfa.kd.0", "virtio-serial port name")
 	filesName := flag.String("files", "", "virtio-serial port of qfa-server's file service")
+	detach := flag.Bool("detach", false, "when the port goes, have the debugger (cdb) let go of its process")
 	var fetches []string
 	flag.Func("fetch", "HOSTPATH=LOCALPATH: copy a file from qfa-server before starting (repeatable)", func(v string) error {
 		fetches = append(fetches, v)
@@ -181,7 +195,7 @@ func main() {
 	// Ignore Ctrl+C ourselves; set after the child started, since the flag
 	// is inherited.
 	_ = setConsoleCtrlHandler(0, true)
-	go relayInput(stdin, p)
+	go relayInput(stdin, p, *detach)
 	err = cmd.Wait()
 	code := 0
 	if err != nil {
@@ -222,7 +236,7 @@ func setConsoleCtrlHandler(handler uintptr, add bool) error {
 
 // relayInput copies host input to the debugger's stdin, turning each 0x03
 // into a CTRL_C_EVENT for every process on our console (kd included).
-func relayInput(stdin io.WriteCloser, p io.Reader) {
+func relayInput(stdin io.WriteCloser, p io.Reader, detach bool) {
 	buf := make([]byte, 4096)
 	for {
 		n, err := p.Read(buf)
@@ -240,6 +254,11 @@ func relayInput(stdin io.WriteCloser, p io.Reader) {
 			chunk = chunk[i+1:]
 		}
 		if err != nil {
+			if detach {
+				procGenerateConsoleCtrl.Call(windows.CTRL_C_EVENT, 0)
+				time.Sleep(2 * time.Second)
+				_, _ = stdin.Write([]byte("bc *; ~*e r dr7=0\r\nqd\r\n"))
+			}
 			return
 		}
 	}

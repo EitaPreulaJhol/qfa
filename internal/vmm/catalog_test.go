@@ -110,7 +110,8 @@ func TestNativeCheck(t *testing.T) {
 		img *Image
 		o   CreateOptions
 	}{
-		"windows":  {&Image{Name: "w", OS: "windows"}, CreateOptions{}},
+		"windows":  {&Image{Name: "w", OS: "windows"}, CreateOptions{Accel: "tcg"}},
+		"win hvf":  {&Image{Name: "w", OS: "windows", BootMode: "uefi"}, CreateOptions{}},
 		"stealth":  {linux, CreateOptions{Stealth: true}},
 		"cpu":      {linux, CreateOptions{CPU: "x"}},
 		"firewall": {linux, CreateOptions{Network: "nat", Firewall: &Firewall{Enabled: true}}},
@@ -122,6 +123,9 @@ func TestNativeCheck(t *testing.T) {
 		}
 	}
 	if err := m.nativeCheck(linux, &CreateOptions{Network: "nat", Accel: "tcg"}); err != nil {
+		t.Error(err)
+	}
+	if err := m.nativeCheck(&Image{Name: "w", OS: "windows", BootMode: "uefi"}, &CreateOptions{Network: "nat", Accel: "tcg"}); err != nil {
 		t.Error(err)
 	}
 }

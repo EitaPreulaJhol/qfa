@@ -36,11 +36,13 @@ type DebuggedProcess struct {
 	Output  string `json:"output,omitempty"`  // guest file with what it prints
 }
 
-const (
-	userDbgPort = "org.qfa.gdb.0"
-	userDbgID   = "qfa_gdb"
-	userDbgDir  = "/run/qfa-dbg"
-)
+const userDbgDir = "/run/qfa-dbg"
+
+// userPort is a virtio-serial port plugged in for a session: its id in
+// QEMU, its name in the guest and its socket on the host.
+type userPort struct{ id, name, sock string }
+
+var userDbgMain = userPort{"qfa_gdb", "org.qfa.gdb.0", "gdbuser.sock"}
 
 // userDbgFind prints "server PATH", then "pid PID" for each process that
 // matches $1 (pid or name) $2. $PPID is the guest agent.
@@ -116,14 +118,12 @@ func (t userTarget) pick(o UserDebugOptions) (*DebuggedProcess, error) {
 	return &t.found[0], nil
 }
 
-// DebugUser attaches gdb to a process of a Linux guest, or starts one.
+// DebugUser attaches gdb (Windows: cdb, dbgcdb.go) to a process of the guest,
+// or starts one.
 func (m *Manager) DebugUser(ctx context.Context, id string, o UserDebugOptions) (*AttachResult, error) {
 	vm, err := m.Get(id)
 	if err != nil {
 		return nil, err
-	}
-	if vm.OS == "windows" {
-		return nil, errors.New("dbg_user debugs Linux processes only, so far; on Windows: proc_dump, or cdb.exe in the guest (windows-11-dbg images have it)")
 	}
 	n := 0
 	for _, given := range []bool{o.PID != 0, o.Name != "", len(o.Command) > 0} {
@@ -138,13 +138,12 @@ func (m *Manager) DebugUser(ctx context.Context, id string, o UserDebugOptions) 
 		return nil, err
 	}
 	if vm.Debugging() {
-		return nil, errors.New("gdb is attached already: dbg_detach first")
+		return nil, errors.New("a debugger is attached already: dbg_detach first")
+	}
+	if vm.OS == "windows" {
+		return m.debugUserWindows(ctx, vm, o)
 	}
 	gdb, err := findGDB()
-	if err != nil {
-		return nil, err
-	}
-	q, err := vm.QMP()
 	if err != nil {
 		return nil, err
 	}
@@ -194,15 +193,9 @@ func (m *Manager) DebugUser(ctx context.Context, id string, o UserDebugOptions) 
 	}
 
 	// The host's end first: gdbserver gives up on a port with nobody there.
-	sock := "gdbuser.sock"
-	if err := q.Execute(ctx, "chardev-add", map[string]any{"id": userDbgID, "backend": map[string]any{"type": "socket", "data": map[string]any{
-		"addr": map[string]any{"type": "unix", "data": map[string]any{"path": vm.inRun(sock)}}, "server": true, "wait": false}}}, nil); err != nil {
+	if err := vm.plugUserDbg(ctx, userDbgMain); err != nil {
 		vm.unplugUserDbg(ctx)
-		return nil, fmt.Errorf("chardev-add: %w", err)
-	}
-	if err := q.Execute(ctx, "device_add", map[string]any{"driver": "virtserialport", "id": userDbgID, "chardev": userDbgID, "name": userDbgPort}, nil); err != nil {
-		vm.unplugUserDbg(ctx)
-		return nil, fmt.Errorf("this VM cannot get another virtio-serial port, which dbg_user needs (stealth VMs have none): %w", err)
+		return nil, err
 	}
 	dbg, err := m.startGDB(vm, vm.RunDir(), gdb, false)
 	if err != nil {
@@ -261,14 +254,14 @@ func (m *Manager) DebugUser(ctx context.Context, id string, o UserDebugOptions) 
 	lctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	go func() {
-		out, err := dbg.s.Console(lctx, "target remote | "+self+" unixpipe "+filepath.Join(vm.RunDir(), sock))
+		out, err := dbg.s.Console(lctx, "target remote | "+self+" unixpipe "+filepath.Join(vm.RunDir(), userDbgMain.sock))
 		linked <- outcome{out, err}
 	}()
-	if err := waitChardev(lctx, vm, userDbgID); err != nil {
+	if err := waitChardev(lctx, vm, userDbgMain.id); err != nil {
 		return fail(fmt.Errorf("gdb did not connect: %w", err))
 	}
 	log := fmt.Sprintf("%s/%s.log", userDbgDir, newID())
-	args := []string{"-c", ownGroup, "sh", helper, "gdbserver", userDbgPort, log}
+	args := []string{"-c", ownGroup, "sh", helper, "gdbserver", userDbgMain.name, log}
 	if proc.Started {
 		args = append(args, o.Command...)
 		proc.Output = log
@@ -348,7 +341,7 @@ func (vm *VM) claimUserDbg(ctx context.Context) error {
 	}
 	if q, err := vm.QMP(); err == nil && q.Execute(ctx, "query-chardev", nil, &list) == nil {
 		for _, c := range list {
-			if c.Label == userDbgID {
+			if c.Label == userDbgMain.id || c.Label == cdbFileID {
 				vm.unplugUserDbg(ctx)
 				return vm.claimUserDbg(ctx)
 			}
@@ -399,7 +392,7 @@ func waitChardev(ctx context.Context, vm *VM, id string) error {
 	}
 }
 
-// unplugUserDbg removes dbg_user's port.
+// unplugUserDbg removes dbg_user's ports.
 func (vm *VM) unplugUserDbg(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
@@ -412,15 +405,33 @@ func (vm *VM) unplugUserDbg(ctx context.Context) {
 	if err != nil {
 		return // the VM is gone
 	}
-	_ = q.Execute(ctx, "device_del", map[string]any{"id": userDbgID}, nil)
-	// QEMU lets go of the port a moment later.
-	for ctx.Err() == nil {
-		err := q.Execute(ctx, "chardev-remove", map[string]any{"id": userDbgID}, nil)
-		if err == nil || strings.Contains(err.Error(), "not found") {
-			return
+	for _, id := range []string{userDbgMain.id, cdbFileID} {
+		_ = q.Execute(ctx, "device_del", map[string]any{"id": id}, nil)
+		// QEMU lets go of the port a moment later.
+		for ctx.Err() == nil {
+			err := q.Execute(ctx, "chardev-remove", map[string]any{"id": id}, nil)
+			if err == nil || strings.Contains(err.Error(), "not found") {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
 		}
-		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// plugUserDbg plugs a port in.
+func (vm *VM) plugUserDbg(ctx context.Context, p userPort) error {
+	q, err := vm.QMP()
+	if err != nil {
+		return err
+	}
+	if err := q.Execute(ctx, "chardev-add", map[string]any{"id": p.id, "backend": map[string]any{"type": "socket", "data": map[string]any{
+		"addr": map[string]any{"type": "unix", "data": map[string]any{"path": vm.inRun(p.sock)}}, "server": true, "wait": false}}}, nil); err != nil {
+		return fmt.Errorf("chardev-add: %w", err)
+	}
+	if err := q.Execute(ctx, "device_add", map[string]any{"driver": "virtserialport", "id": p.id, "chardev": p.id, "name": p.name}, nil); err != nil {
+		return fmt.Errorf("this VM cannot get another virtio-serial port, which dbg_user needs (stealth VMs have none): %w", err)
+	}
+	return nil
 }
 
 // interruptUser stops a debugged process that gdbserver's own SIGINT does
@@ -438,5 +449,5 @@ func (m *Manager) interruptUser(ctx context.Context, vm *VM, dbg *Debugger) {
 // userDebugging reports whether gdb is on a process, not on the kernel.
 func (vm *VM) userDebugging() bool {
 	dbg, err := vm.debugger()
-	return err == nil && dbg.Process != nil
+	return err == nil && dbg.Process != nil || vm.cdbSession() != nil
 }

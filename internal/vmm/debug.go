@@ -111,7 +111,7 @@ func (vm *VM) debugger() (*Debugger, error) {
 // Debugging reports whether a debugger is attached.
 func (vm *VM) Debugging() bool {
 	_, err := vm.debugger()
-	return err == nil
+	return err == nil || vm.cdbSession() != nil
 }
 
 // AttachOptions configures dbg_attach.
@@ -295,6 +295,11 @@ func (m *Manager) DebugDetach(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	if c := vm.cdbSession(); c != nil {
+		c.detach(ctx)
+		vm.Events.Publish(events.Event{Class: ClassDebug, Type: "detached", Source: "cdb", Detail: "process " + c.Process.Name + " released"})
+		return nil
+	}
 	vm.mu.Lock()
 	dbg := vm.dbg
 	vm.dbg = nil
@@ -330,6 +335,9 @@ func (m *Manager) DebugDetach(ctx context.Context, id string) error {
 }
 
 func (vm *VM) killDebugger() {
+	if c := vm.cdbSession(); c != nil {
+		c.con.Close()
+	}
 	vm.mu.Lock()
 	dbg := vm.dbg
 	vm.dbg = nil
@@ -353,6 +361,13 @@ func (m *Manager) DebugCommand(ctx context.Context, id, cli string, wait time.Du
 	vm, err := m.Get(id)
 	if err != nil {
 		return nil, err
+	}
+	if c := vm.cdbSession(); c != nil {
+		res, err := c.run(ctx, cli, wait)
+		if err == nil {
+			res.Output = capText(res.Output, maxOut)
+		}
+		return res, err
 	}
 	dbg, err := vm.debugger()
 	if err != nil {
@@ -452,6 +467,9 @@ func (m *Manager) DebugContinue(ctx context.Context, id string, wait time.Durati
 	if err != nil {
 		return nil, err
 	}
+	if c := vm.cdbSession(); c != nil {
+		return c.proceed(ctx, wait)
+	}
 	dbg, err := vm.debugger()
 	if err != nil {
 		return nil, err
@@ -469,6 +487,9 @@ func (m *Manager) DebugInterrupt(ctx context.Context, id string) (*DebugResult, 
 	vm, err := m.Get(id)
 	if err != nil {
 		return nil, err
+	}
+	if c := vm.cdbSession(); c != nil {
+		return c.interrupt(ctx), nil
 	}
 	dbg, err := vm.debugger()
 	if err != nil {
@@ -504,6 +525,9 @@ func (m *Manager) DebugBreak(ctx context.Context, id, location string, hw, temp 
 	vm, err := m.Get(id)
 	if err != nil {
 		return nil, err
+	}
+	if c := vm.cdbSession(); c != nil {
+		return c.breakpoint(ctx, location, hw, temp, cond)
 	}
 	dbg, err := vm.debugger()
 	if err != nil {
@@ -552,6 +576,9 @@ func (m *Manager) DebugFrames(ctx context.Context, id string, limit int) ([]Fram
 	vm, err := m.Get(id)
 	if err != nil {
 		return nil, err
+	}
+	if c := vm.cdbSession(); c != nil {
+		return c.frames(ctx, limit)
 	}
 	dbg, err := vm.debugger()
 	if err != nil {
@@ -640,6 +667,9 @@ func (m *Manager) DebugRegisters(ctx context.Context, id string, only []string) 
 	if err != nil {
 		return nil, err
 	}
+	if c := vm.cdbSession(); c != nil {
+		return c.registers(ctx, only)
+	}
 	dbg, err := vm.debugger()
 	if err != nil {
 		return nil, err
@@ -689,6 +719,9 @@ func (m *Manager) DebugEval(ctx context.Context, id, expr string) (string, error
 	vm, err := m.Get(id)
 	if err != nil {
 		return "", err
+	}
+	if c := vm.cdbSession(); c != nil {
+		return c.quick(ctx, "?? "+expr)
 	}
 	dbg, err := vm.debugger()
 	if err != nil {

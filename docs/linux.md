@@ -66,8 +66,8 @@ bin/qfa call dbg_detach '{"vm_id":"<id>"}'                    # the process runs
   stay pending until they load. What it prints is in the guest file `output`.
 - One debugger per VM: `dbg_detach` before `dbg_attach`. Snapshots, restores
   and `vm_fork` detach it.
-- Not on stealth VMs, which have no virtio-serial. Windows processes are not
-  supported yet.
+- Not on stealth VMs, which have no virtio-serial. For Windows guests see
+  [Debugging a Windows process](windows.md#debugging-a-windows-process-dbg_user).
 
 ## Tracing with breakpoints: dbg_trace
 

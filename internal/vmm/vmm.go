@@ -183,6 +183,7 @@ type VM struct {
 	qga     *qga.Client
 	dbg     *Debugger
 	userDbg bool          // dbg_user's port is in use
+	cdb     *cdb          // dbg_user on Windows
 	sk      *SecureKernel // where winload put securekernel.exe (seen by kd)
 	kd      *KD
 	hvkd    *KD // the hypervisor's debugger (kd target=hypervisor)

@@ -158,6 +158,30 @@ network namespace for it.
 | `net` (KDNET, e1000e) | `no_hyperv` | ~66 s | yes |
 | `syndbg` (KDNET, hv-syndbg) | `hv_syndbg` | ~60 s | **no** |
 
+## Debugging a Windows process: dbg_user
+
+`dbg_user` runs `cdb.exe` in the guest on one process, by `pid` or `name`, or
+on a `command` it starts. No debugger VM is involved, and only that process
+stops.
+
+```sh
+bin/qfa call dbg_user '{"vm_id":"<id>","command":["C:\\Windows\\System32\\whoami.exe"]}'
+bin/qfa call dbg_break '{"vm_id":"<id>","location":"KERNELBASE!CreateFileW"}'
+bin/qfa call dbg_continue '{"vm_id":"<id>"}'
+bin/qfa call dbg_command '{"vm_id":"<id>","command":"!analyze -v"}'
+bin/qfa call dbg_detach '{"vm_id":"<id>"}'                    # the process runs on
+```
+
+- The guest needs the Debugging Tools for Windows (`windows-11-dbg` has them);
+  `install: true` installs them, with network.
+- `dbg_break`, `dbg_continue`, `dbg_interrupt`, `dbg_backtrace`,
+  `dbg_registers` and `dbg_eval` (a C++ expression, `??`) are translated;
+  `dbg_command` takes cdb's own commands.
+- cdb's console and its symbols go over two virtio-serial ports plugged in for
+  the session. Symbols come from qfa's cache, so the guest needs no network.
+- Snapshots, restores and `vm_fork` detach it. Protected processes cannot be
+  debugged.
+
 ## Symbols
 
 kd's default symbol path is `srv*C:\qfa\sym*@SYMSRV@`: `@SYMSRV@` is an HTTP

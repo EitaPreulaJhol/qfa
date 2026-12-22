@@ -593,17 +593,13 @@ func (m *Manager) kdStart(ctx context.Context, tvm, dvm *VM, k *KD, kdArgs, fetc
 		return fmt.Errorf("debugger VM %s has no file port (created by an older qfa); create a new debugger VM", dvm.ID)
 	}
 	args = append(append(args, "--", kdExe), kdArgs...)
-	var started struct {
-		PID int `json:"pid"`
-	}
 	dvm.mu.Lock()
 	helper := dvm.kdHelper
 	dvm.mu.Unlock()
 	if helper == "" {
 		helper = winHelperPath()
 	}
-	execArgs := map[string]any{"path": helper, "arg": args, "capture-output": false}
-	err = dvm.QGA().Call(ctx, "guest-exec", execArgs, &started)
+	_, err = dvm.QGA().Launch(ctx, helper, args)
 	// The agent can be starved for a minute at a time while the host writes
 	// and copies a fresh multi-GB dump, more than once in a row. Retry while
 	// it comes back: if an earlier call did start the helper, a later one
@@ -613,7 +609,7 @@ func (m *Manager) kdStart(ctx context.Context, tvm, dvm *VM, k *KD, kdArgs, fetc
 		if errors.As(err, &qerr) || waitAgent(ctx, dvm, time.Until(until)) != nil {
 			break // the agent refused the command, or never came back
 		}
-		err = dvm.QGA().Call(ctx, "guest-exec", execArgs, &started)
+		_, err = dvm.QGA().Launch(ctx, helper, args)
 	}
 	if err != nil {
 		k.close()

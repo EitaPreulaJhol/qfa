@@ -11,6 +11,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"qfa/internal/memscan"
 	"qfa/internal/vmm"
 )
 
@@ -89,6 +90,30 @@ type memReadIn struct {
 	Format string `json:"format,omitempty" jsonschema:"hexdump (default), u64 (little-endian words) or base64"`
 }
 
+type memPatternIn struct {
+	Hex        string `json:"hex,omitempty" jsonschema:"bytes, e.g. '48 8b ?? 05'; ? is any hex digit"`
+	Text       string `json:"text,omitempty" jsonschema:"text, looked for as UTF-8 and as UTF-16"`
+	Pointer    string `json:"pointer,omitempty" jsonschema:"hex address or kernel symbol: aligned 64-bit values that hold it (who points to this?)"`
+	Regexp     string `json:"regexp,omitempty" jsonschema:"regular expression (Go syntax), for text; matches up to 1024 bytes"`
+	Span       uint64 `json:"span,omitempty" jsonschema:"pointer: also pointers into the span bytes from there on, e.g. an object's size"`
+	IgnoreCase bool   `json:"ignore_case,omitempty" jsonschema:"text: ignore the case of ASCII letters"`
+}
+
+type memSearchIn struct {
+	VMID     string         `json:"vm_id" jsonschema:"VM id"`
+	Patterns []memPatternIn `json:"patterns" jsonschema:"what to look for, 1 to 32; each has one of hex, text, pointer and regexp"`
+	PID      int            `json:"pid,omitempty" jsonschema:"search this guest process's memory"`
+	Name     string         `json:"name,omitempty" jsonschema:"or that of the process with this name"`
+	Addr     string         `json:"addr,omitempty" jsonschema:"with len: search this virtual range (hex or kernel symbol[+offset])"`
+	Len      uint64         `json:"len,omitempty" jsonschema:"bytes from addr on; what is not mapped is skipped"`
+	Phys     bool           `json:"phys,omitempty" jsonschema:"addr is a guest physical address"`
+	CR3      string         `json:"cr3,omitempty" jsonschema:"hex CR3: the address space that addr is in; without addr, all of its user half"`
+	CPU      int            `json:"cpu,omitempty" jsonschema:"without cr3: vCPU whose page tables translate addr (default 0)"`
+	Limit    int            `json:"limit,omitempty" jsonschema:"hits listed per pattern (default 20, max 500); all are counted"`
+	Context  int            `json:"context,omitempty" jsonschema:"bytes shown from each hit on (default 48, max 512)"`
+	Wait     *int           `json:"wait,omitempty" jsonschema:"wait up to this many seconds (default 30, 0: return the task at once, max 600); then follow it with task_info"`
+}
+
 type memReadOut struct {
 	Addr string   `json:"addr"`
 	Len  int      `json:"len"`
@@ -117,7 +142,7 @@ func (s *Server) registerDebug() {
 			return nil, res, err
 		})
 
-	addTool(s, &mcp.Tool{Name: "dbg_user", Description: "Debug one process of a Linux guest: attach to it by pid or name, or start a command. gdb runs on the host and gdbserver in the guest, over a virtio-serial port added for the session: no network needed. Then use the other dbg_* tools (dbg_break, dbg_continue, dbg_interrupt, dbg_backtrace, dbg_registers, dbg_eval, dbg_command e.g. 'thread apply all bt', 'info sharedlibrary') as with the kernel; only the process stops, the guest runs on. Symbols are read from the guest's files. dbg_detach leaves the process running (dbg_command kill ends it). Snapshots and vm_fork detach it. Works with HVF."},
+	addTool(s, &mcp.Tool{Name: "dbg_user", Description: "Debug one process of a guest: attach to it by pid or name, or start a command. Linux: gdb runs on the host and gdbserver in the guest; Windows: cdb in the guest, so dbg_command takes cdb commands (~*k, !analyze -v, sxe ld) and dbg_break module!function. Over virtio-serial ports added for the session: no network needed. Then use the other dbg_* tools (dbg_break, dbg_continue, dbg_interrupt, dbg_backtrace, dbg_registers, dbg_eval, dbg_command e.g. 'thread apply all bt', 'info sharedlibrary') as with the kernel; only the process stops, the guest runs on. Symbols are read from the guest's files (Windows: from qfa's symbol cache). dbg_detach leaves the process running (dbg_command kill ends it). Snapshots and vm_fork detach it. Works with HVF."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in dbgUserIn) (*mcp.CallToolResult, *vmm.AttachResult, error) {
 			res, err := s.mgr.DebugUser(ctx, in.VMID, vmm.UserDebugOptions{PID: in.PID, Name: in.Name, Command: in.Command, Install: in.Install})
 			return nil, res, err
@@ -131,7 +156,7 @@ func (s *Server) registerDebug() {
 			return nil, okOut{OK: true, Message: "detached; the target runs on"}, nil
 		})
 
-	addTool(s, &mcp.Tool{Name: "dbg_command", Description: "Run any gdb CLI command in the attached debugger and return its output. Execution commands (next, step, stepi, finish, until, continue) wait up to wait_s for the guest to stop."},
+	addTool(s, &mcp.Tool{Name: "dbg_command", Description: "Run any gdb CLI command (a Windows process: cdb command) in the attached debugger and return its output. Execution commands (next, step, stepi, finish, until, continue) wait up to wait_s for the guest to stop."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in dbgCommandIn) (*mcp.CallToolResult, *vmm.DebugResult, error) {
 			res, err := s.mgr.DebugCommand(ctx, in.VMID, in.Command, time.Duration(capInt(in.WaitSecs, 10, 3600))*time.Second, capInt(in.MaxBytes, 16<<10, 256<<10))
 			return nil, res, err
@@ -326,6 +351,26 @@ type memTranslateIn struct {
 }
 
 func (s *Server) registerPageWalk() {
+	addTool(s, &mcp.Tool{Name: "mem_search", Description: "Find bytes (with wildcards), text (UTF-8 and UTF-16), pointers to an address or object, or regexps in guest memory, without a dump. By default in all physical memory, read from outside the guest while it runs (or after a panic): the addresses found are physical (mem_read phys=true). With addr and len, in a virtual range; with cr3, in that address space; with pid or name, in one process, through the guest agent. For YARA rules: mem_analyze with yarascan. A task."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in memSearchIn) (*mcp.CallToolResult, *vmm.Task, error) {
+			o := vmm.MemSearchOptions{PID: in.PID, Name: in.Name, Addr: in.Addr, Len: in.Len, Phys: in.Phys, CPU: in.CPU}
+			o.Limit, o.Context = capInt(in.Limit, 20, 500), capInt(in.Context, 48, 512)
+			for _, p := range in.Patterns {
+				o.Patterns = append(o.Patterns, memscan.Pattern(p))
+			}
+			if in.CR3 != "" {
+				var err error
+				if o.CR3, err = parseHex(in.CR3); err != nil {
+					return nil, nil, err
+				}
+			}
+			t, err := s.mgr.MemSearch(ctx, in.VMID, o)
+			if err != nil {
+				return nil, nil, err
+			}
+			t, err = s.waitTask(ctx, t, collectWait(in.Wait))
+			return nil, t, err
+		})
 	addTool(s, &mcp.Tool{Name: "mem_translate", Description: "Walk the x86-64 page tables for a virtual address, from outside the guest: the physical address, page size, writable/user/NX, and each paging entry (PML4E..PTE). With cr3, in any address space: e.g. the Secure Kernel's (VTL1), whose memory NT cannot see; read it then with mem_read cr3=... or phys=true.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in memTranslateIn) (*mcp.CallToolResult, *vmm.PageWalk, error) {
 			va, err := parseHex(in.Addr)

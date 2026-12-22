@@ -159,8 +159,10 @@ func (m *Manager) nativeCheck(img *Image, o *CreateOptions) error {
 		return no("network isolated", "its firewall runs in the VM container; use nat (the guest also reaches this host and its networks) or none")
 	case o.Firewall != nil && o.Firewall.Enabled:
 		return no("the VM firewall", "forwarded ports only listen on the addresses you bind")
-	case img.OS == "windows":
-		return no("a Windows guest", linux)
+	case img.OS == "windows" && img.BootMode != "uefi" && img.BootMode != "legacy":
+		return no("this Windows image", linux)
+	case img.OS == "windows" && m.accelOf(*o) == "hvf":
+		return no("a Windows guest", "it crashes under HVF; accel=tcg emulates it (slow), or use a Linux host with KVM")
 	case o.Stealth || o.CPU != "":
 		return no("stealth and CPU profiles", linux)
 	case o.Record || o.replay != nil:
@@ -201,6 +203,9 @@ func (m *Manager) nativeSpec(ctx context.Context, id, dir string, img *Image, o 
 	a := []string{q.Bin, "-name", "qfa-" + id, "-nodefaults",
 		"-machine", "q35,vmport=off", "-accel", accel, "-cpu", cpu,
 		"-smp", fmt.Sprint(o.CPUs), "-m", o.RAM, "-display", "none", "-vga", "std"}
+	if img.OS == "windows" {
+		a = append(a, "-rtc", "base=localtime")
+	}
 	if img.BootMode != "legacy" {
 		vars := filepath.Join(dir, "disk", "uefi.vars")
 		if _, err := os.Stat(vars); errors.Is(err, os.ErrNotExist) {

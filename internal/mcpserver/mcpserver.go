@@ -108,7 +108,7 @@ Kernel/driver development:
    dbg_continue, dbg_backtrace, dbg_registers, dbg_eval and dbg_command (any gdb command,
    e.g. lx-dmesg, lx-lsmod, 'x/16gx $rsp'). Pass module_builds so breakpoints in your module
    resolve when it loads. mem_read reads memory without a debugger.
- - dbg_user puts gdb on one process of a Linux guest (pid, name or a command to start); the same
+ - dbg_user puts gdb (Windows: cdb) on one process of a guest (pid, name or a command to start); the same
    dbg_* tools then work on it while the guest runs on.
  - linux_dump: post-mortem without a live debugger. QEMU dumps the VM's memory (seconds, works
    on a panicked or hung VM) and crash/drgn analyze it on the host; the result names the faulting

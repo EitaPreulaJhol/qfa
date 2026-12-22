@@ -207,6 +207,29 @@ access the first time). Linux symbols are generated from the kernel build's
 vmlinux with dwarf2json (about 30 s the first time, then cached with the
 build); module symbols are not included.
 
+## Searching memory: mem_search
+
+`mem_search` finds bytes, text, pointers and regular expressions in guest
+memory, without a dump. Up to 32 patterns are searched for at once:
+
+```sh
+bin/qfa call mem_search '{"vm_id":"<id>","patterns":[{"text":"password=","ignore_case":true}]}'
+bin/qfa call mem_search '{"vm_id":"<id>","name":"nginx","patterns":[{"hex":"48 8b ?? 05"},{"regexp":"key=[0-9a-f]{32}"}]}'
+bin/qfa call mem_search '{"vm_id":"<id>","patterns":[{"pointer":"0xffff888004a1c000","span":512}]}'
+```
+
+- Where: all physical memory by default; a virtual range with `addr` and
+  `len`; an address space with `cr3`; one process with `pid` or `name`.
+- All but the last are read from outside the guest, also after a panic. The
+  guest runs on, so memory that changes meanwhile may be missed; pause it for
+  an exact answer. What is swapped out is not found.
+- `text` is found as UTF-8 and UTF-16. `pointer` finds aligned 64-bit values
+  that point to an address, or with `span` anywhere into an object.
+- Each hit has its address and a hexdump. `limit` hits are listed per pattern,
+  all are counted. In physical memory a match that spans two pages of a
+  process may be missed: use `pid` or `cr3`.
+- YARA rules: `mem_analyze` with the plugin `yarascan`, on a dump.
+
 ## Memory diffs and packet capture
 
 `mem_diff` shows what changed in guest memory, before and after a command
