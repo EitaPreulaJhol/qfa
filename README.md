@@ -6,7 +6,15 @@ work, controlled by agents over MCP. VMs run in
 control plane: copy-on-write disks, sub-5-second snapshot restore, crash
 detection, serial/guest-agent access and an audit log.
 
-See [docs/PLAN.md](docs/PLAN.md) for the design and roadmap.
+See [docs/PLAN.md](docs/PLAN.md) (in Portuguese) for the design and roadmap.
+
+> [!WARNING]
+> **Experimental.** qfa is a personal project, without releases or a stable
+> API. The macOS (HVF) path was tested live only on an Intel Mac with
+> Debian 13. The Linux (KVM) path has not been run end to end since VMs also
+> learned to run without Docker; if it breaks, please open an issue. Access
+> control is off by default: keep the server on localhost, or read
+> `deploy/.env.example` before you expose it.
 
 ## Quick start
 
@@ -173,6 +181,13 @@ For malware analysis and anything else that checks whether it runs in a VM,
 `cpu=<profile>` presents a real processor instead of the host's. The
 `windows-11-stealth` image goes further: no virtio device or software in
 the guest at all.
+
+> [!IMPORTANT]
+> Stealth is for security research and testing on systems and software you
+> own or are authorized to examine: malware that refuses to run in a VM,
+> drivers that check their hardware. It is not meant for getting around
+> anti-cheat, licensing or fraud checks, issues asking for that will be
+> closed, and nothing here promises that a VM goes undetected.
 
 ```sh
 bin/qfa call vm_cpu_profiles '{}'
@@ -1342,3 +1357,18 @@ The web UI's icons (`internal/webui/static/icons`) come from the **Silk**
 icons by Mark James ([FamFamFam](http://www.famfamfam.com/lab/icons/silk/)),
 licensed under [Creative Commons Attribution 2.5](https://creativecommons.org/licenses/by/2.5/),
 in the SVG versions DeepLook uses.
+
+## License
+
+qfa is licensed under the [Apache License 2.0](LICENSE), except:
+
+- `patches/`: changes to QEMU, its guest agent (`patches/qga`) and edk2/OVMF
+  (`patches/ovmf`). They are under the license of the upstream files they
+  change: for QEMU mostly GPL-2.0-or-later, for edk2 BSD-2-Clause-Patent.
+- Files that name another license in their header, such as
+  `examples/linux/qfa_hello/qfa_hello.c` (GPL-2.0).
+- The icons, see [Credits](#credits).
+
+Windows, the distributions' images, QEMU, noVNC and the other software qfa
+downloads or builds are not part of this repository and keep their own
+licenses.
