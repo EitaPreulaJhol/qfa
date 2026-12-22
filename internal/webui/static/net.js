@@ -1,4 +1,4 @@
-// A VM's network from the host and its first boot, as in Proxmox's web UI:
+// A VM's network from the host and its first boot:
 // forwarded ports (in the Network tab), the Firewall and Cloud-Init tabs,
 // and the Network page (every VM's addresses, ports and firewall).
 // Everything goes through the MCP tools.
@@ -293,8 +293,7 @@ export function networkPage(box0) {
 
 // ------------------------------------------------------------------ a VM's permissions
 
-// vmAccessPanel: who may use the VM (access control on), as Proxmox's
-// VM → Permissions: its owner and the users it is shared with.
+// vmAccessPanel: who may use the VM (access control on): its owner and the users it is shared with.
 export function vmAccessPanel(id, vmByID, me) {
   const g = grid('Permissions', [{ label: 'User' }, { label: 'Role on this VM' }, { label: 'Actions' }]);
   const user = text({ class: 'dl-field dl-field--mid', required: true, pattern: '[a-z][a-z0-9._\\-]{0,31}', placeholder: 'user name', 'aria-label': 'User to share with', autocapitalize: 'none' });

@@ -19,7 +19,7 @@ import (
 	"qfa/internal/events"
 )
 
-// A VM's network from the host, as Proxmox's firewall and port forwards:
+// A VM's network from the host, its firewall and port forwards:
 //   - Ports publishes guest ports on the host (Docker publishes the VM
 //     container's port; qemux forwards every port of the container to the
 //     guest). Changing them makes the container again: the VM is stopped.

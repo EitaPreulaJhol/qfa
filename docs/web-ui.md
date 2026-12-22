@@ -3,8 +3,7 @@
 # Web UI
 
 `http://127.0.0.1:7700/ui/` (the server's own port) shows what the VMs and
-the agents working with them are doing. It follows DeepLook's visual model
-(the HP Service Manager look): a blue top bar with host usage and a "Go to"
+the agents working with them are doing. It has a blue top bar with host usage and a "Go to"
 field (Ctrl+K), a flat navigator (Overview, New VM or ISO deploy, Storage,
 Network, Tasks, Agent activity, Tools, Builds: no folders; the VMs and builds are listed in their
 pages, and a VM's page opens in a tab of its own), document tabs for the open pages, and record pages whose
@@ -27,7 +26,7 @@ back to the system's returns to following it. The pages:
 - **New VM:** pick a system, a size and a name; the page follows the
   download, creation and first boot, then shows how to sign in, or hands the
   task to an agent. **All options** opens
-  a wizard, as Proxmox's *Create: Virtual Machine*. Its steps
+  a wizard. Its steps
   are *General*, *OS*, *System*, *Hardware*, *Network*, *Cloud-Init* and
   *Confirm*; a step appears only when it applies.
   - A VM is made from an image, or from an installation ISO: the OS step

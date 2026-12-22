@@ -12,8 +12,7 @@ import (
 )
 
 // A VM's hardware beyond what qemux gives it (its disk, NIC, display): extra
-// disks and a CD-ROM drive, on a VM made again with them (rebuild), like
-// Proxmox's Hardware tab.
+// disks and a CD-ROM drive, on a VM made again with them (rebuild).
 
 // Disk is an extra disk of a VM: a qcow2 file in its disk directory.
 type Disk struct {

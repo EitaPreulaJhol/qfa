@@ -38,7 +38,7 @@ same actions.
 
 ## Hardware, options, clones and storage
 
-What Proxmox's web UI does by hand, as tools (and in the web UI: a VM's
+VM and storage administration, as tools (and in the web UI: a VM's
 *Hardware* and *Options* tabs, the *Storage* page):
 
 | Tool | What it does |
@@ -54,8 +54,8 @@ Hardware changes make the VM's container again from its settings (as
 `vm_reconfigure` does), so the VM must be stopped; the web UI stops a
 running VM, changes it and starts it again after asking. Extra disks and
 the CD drive go to QEMU through `QFA_ARGS_FILE` (qfa's QEMU container: not
-a Windows ISO install in `dockurr/windows`). A template, in Proxmox's
-sense, is an image: *Options → Save as image* (`image_create_from_vm`).
+a Windows ISO install in `dockurr/windows`). A template is
+an image: *Options → Save as image* (`image_create_from_vm`).
 
 ## Hot-plug: device_add / device_del
 

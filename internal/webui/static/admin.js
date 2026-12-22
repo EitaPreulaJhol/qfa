@@ -1,4 +1,4 @@
-// Administering VMs and storage from the UI, as Proxmox's web UI does: the
+// Administering VMs and storage from the UI: the
 // Storage page (images, ISOs, what takes the disk) and a VM's Hardware
 // (processor, memory, disks, CD drive, hot-plugged devices) and Options
 // (name, notes, tags, autostart, protection, lifetime, clone, save as an
@@ -479,7 +479,7 @@ export function vmOptionsPanel(id, vmByID, refresh, go) {
     el('p', { class: 'dl-form__hint', text: 'A full, independent copy: disks (overlays keep sharing the base image), hardware, notes and tags, with an identity of its own and no snapshots. The clone boots; a running VM is stopped for the copy and started again.' }),
     cloneForm,
     el('h2', { class: 'dl-subhead', text: 'Save as image (template)' }),
-    el('p', { class: 'dl-form__hint', text: 'Flattens the VM\'s disk into a new base image that VMs are made from, like a Proxmox template. Extra disks are not part of it.' }),
+    el('p', { class: 'dl-form__hint', text: 'Flattens the VM\'s disk into a new base image that VMs are made from. Extra disks are not part of it.' }),
     imForm);
   return { root, load };
 }

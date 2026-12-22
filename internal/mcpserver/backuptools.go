@@ -11,8 +11,7 @@ import (
 	"qfa/internal/vmm"
 )
 
-// Backups, the task log and usage history (Proxmox's vzdump, task list
-// and graphs).
+// Backups, the task log and usage history.
 
 type backupCreateIn struct {
 	VMID string `json:"vm_id" jsonschema:"VM id"`

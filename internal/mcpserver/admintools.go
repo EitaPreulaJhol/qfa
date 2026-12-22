@@ -11,8 +11,8 @@ import (
 	"qfa/internal/vmm"
 )
 
-// Tools that administer VMs, images and storage (what Proxmox's web UI does
-// by hand: hardware, options, clones, the storage view).
+// Tools that administer VMs, images and storage: hardware,
+// options, clones, the storage view.
 
 type imageManageIn struct {
 	Action      string  `json:"action" jsonschema:"list, delete, rename, copy, update or import"`

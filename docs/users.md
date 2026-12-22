@@ -26,7 +26,7 @@ may do everything. With `QFA_AUTH=users` in `deploy/.env`, qfa has users:
   user's role, and may expire. `QFA_TOKEN` itself stays an admin token.
 - Disabling a user, changing their password or deleting them signs them
   out at once. A role change also applies at once.
-- **Per VM**, as Proxmox's VM permissions: a VM belongs to the user who
+- **Per VM:** a VM belongs to the user who
   made it (also through a restore, a clone, a fork or an ISO deploy).
   Operators and viewers see and use only their VMs and the VMs shared with
   them; a share is `operator` or `viewer` and gives at most the user's own

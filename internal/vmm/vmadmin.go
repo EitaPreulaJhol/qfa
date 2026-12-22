@@ -16,7 +16,7 @@ import (
 	"qfa/internal/events"
 )
 
-// A VM's options (Proxmox's Options tab) and full clones.
+// A VM's options and full clones.
 
 // VMOptions change a VM's options; nil fields stay.
 type VMOptions struct {
@@ -143,7 +143,7 @@ type CloneOptions struct {
 type cloneSpec struct{ of, dir string }
 
 // Clone makes a new VM from a stopped VM's disks and settings: a full,
-// independent copy (Proxmox's full clone), with an identity of its own
+// independent copy, with an identity of its own
 // (MACs, a stealth VM's serial numbers) and no snapshots (they hold the
 // source's device state). Its disks share the source's base image.
 func (m *Manager) Clone(ctx context.Context, id string, c CloneOptions) (*VM, error) {

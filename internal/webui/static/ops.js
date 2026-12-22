@@ -1,4 +1,4 @@
-// Operations, as in Proxmox's web UI: the task log (Tasks page), backups (a
+// Operations: the task log (Tasks page), backups (a
 // VM's Backup tab, Storage → Backups) and usage graphs (a VM's Graphs tab,
 // the host's on the Tasks page). Everything goes through the MCP tools.
 

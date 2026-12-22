@@ -12,8 +12,8 @@ HVF.
   the culprit and its source lines.
 - **Kernel tools included:** gdb and kd, crash dumps, Volatility, fault
   injection, tracing, coverage, record/replay, bisection.
-- **Runs as a small Proxmox:** backups, networks and firewall, users and
-  per-VM permissions, an audit log of what each agent did.
+- **Full VM management:** backups, networks and firewall,
+  users and per-VM permissions, an audit log of what each agent did.
 
 > [!WARNING]
 > **Experimental.** qfa is a personal project, without releases or a stable
@@ -27,6 +27,7 @@ HVF.
 
 You need a Linux host with KVM (`/dev/kvm`) and Docker; everything, builds
 included, runs in containers. On a Mac, see [macOS](docs/macos.md).
+Not tested on Windows hosts (yet).
 
 ```sh
 cp deploy/.env.example deploy/.env       # set QFA_ROOT (absolute path)
@@ -73,17 +74,14 @@ lists every tool.
 |---|---|
 | [Development](docs/development.md) | tests, checks, the end-to-end suite |
 | [qfa's QEMU](docs/qemu.md) | the patches, and building your own QEMU |
-| [Design and roadmap](docs/PLAN.md) | in Portuguese |
 
 ## Credits
 
-On Linux, VMs run in [qemus/qemu](https://github.com/qemus/qemu) containers, with
-qfa's own build of QEMU.
+On Linux, VMs run in [qemus/qemu](https://github.com/qemus/qemu) containers.
 
 The web UI's icons (`internal/webui/static/icons`) come from the **Silk**
 icons by Mark James ([FamFamFam](http://www.famfamfam.com/lab/icons/silk/)),
-licensed under [Creative Commons Attribution 2.5](https://creativecommons.org/licenses/by/2.5/),
-in the SVG versions DeepLook uses.
+licensed under [Creative Commons Attribution 2.5](https://creativecommons.org/licenses/by/2.5/).
 
 ## License
 

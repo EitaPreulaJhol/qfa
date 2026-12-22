@@ -17,7 +17,7 @@ import (
 	"qfa/internal/events"
 )
 
-// Backups (Proxmox's vzdump): a VM's disks, flattened (independent of its
+// Backups: a VM's disks, flattened (independent of its
 // base image) and compressed, with its firmware variables and settings, in
 // QFA_ROOT/backups/<vm>/<time>/. A running VM is paused only while its disk
 // files are copied (crash-consistent, like a power cut); the compression

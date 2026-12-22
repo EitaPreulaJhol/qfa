@@ -18,7 +18,7 @@ import (
 )
 
 // Tasks are qfa's long operations (backups, restores, copies, clones,
-// deploys, downloads), as in Proxmox's task log: a state, a progress, a
+// deploys, downloads): a state, a progress, a
 // log, and a way to cancel them. Finished tasks are kept in
 // QFA_ROOT/tasks.jsonl (the last tasksKept).
 

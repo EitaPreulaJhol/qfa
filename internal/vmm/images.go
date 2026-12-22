@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// Images and storage (Proxmox's storage view): what an image is used by,
+// Images and storage: what an image is used by,
 // deleting, renaming, copying and describing images, and what each kind
 // of content takes on disk.
 

@@ -19,7 +19,7 @@ import (
 	"qfa/internal/events"
 )
 
-// cloud-init (Proxmox's Cloud-Init tab) for Linux cloud images: qfa writes
+// cloud-init for Linux cloud images: qfa writes
 // a NoCloud seed (user-data, meta-data) on an ISO 9660 volume labelled
 // "cidata" and attaches it to the VM as a read-only disk; cloud-init in
 // the guest creates the user, installs the SSH keys and packages and runs

@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// Usage history (Proxmox's graphs): every metricStep, each running VM's CPU,
+// Usage history: every metricStep, each running VM's CPU,
 // memory, network and disk rates, and the host's CPU, memory and load,
 // averaged into three ranges: an hour of 10 s points, a day of 5 min
 // points, a week of 30 min points. Kept in QFA_ROOT/metrics.json.

@@ -1,7 +1,4 @@
-/* qfa web UI in DeepLook's visual model (the HP Service Manager look): the
-   tokens and component rules come from deeplook/apps/web/src/styles
-   (_tokens.scss, hpsm.scss, auth.scss), trimmed to what this UI uses, plus
-   a dark theme of the same look. */
+/* qfa web UI: tokens and component rules, with a light and a dark theme. */
 
 :root {
   /* typography */
@@ -9,8 +6,8 @@
   --dl-font-size: 0.75rem;
   --dl-font-mono: Consolas, Menlo, 'Courier New', monospace;
 
-  /* Colors: light-dark(<DeepLook's light value>, <dark value>). The dark
-     palette keeps the HPSM structure (blue bar, gradient heads, blue panel
+  /* Colors: light-dark(<light value>, <dark value>). The dark
+     palette keeps the light one's structure (blue bar, gradient heads, blue panel
      borders) on dark slate surfaces. light-dark() follows the computed
      color-scheme, so the theme toggle (a <meta> override, below) needs no
      second list of tokens. */
@@ -471,7 +468,7 @@ input[type="checkbox"] { accent-color: var(--dl-accent); margin: 0; }
 @media (prefers-reduced-motion: reduce) { .hpsm-grid tr.is-new > * { animation: none; } }
 .hpsm-grid__empty td { color: var(--dl-text-muted); white-space: normal; }
 
-/* selection column and DeepLook's mass-update bar */
+/* selection column and the mass-update bar */
 .hpsm-grid .hpsm-grid-check { inline-size: 1.75rem; padding-inline: 0.5rem; text-align: center; vertical-align: middle; }
 .hpsm-grid-check input { margin: 0; vertical-align: middle; cursor: pointer; }
 .hpsm-bulkbar {

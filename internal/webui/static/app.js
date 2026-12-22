@@ -1,4 +1,4 @@
-// qfa web UI, in DeepLook's visual model: blue top bar, a navigator tree,
+// qfa web UI: blue top bar, a navigator tree,
 // document tabs for the open pages, and record pages made of sections and
 // grids. Plain modules, no build step. Server data reaches the DOM through
 // textContent only, never as HTML.
@@ -297,7 +297,7 @@ function overviewPage(box) {
   const vg = grid('Virtual machines', [
     { label: 'Select', cls: 'hpsm-grid-check' }, { label: 'Name' }, { label: 'ID' }, { label: 'Image' }, { label: 'Status' }, { label: 'vCPU', cls: 'num' },
     { label: 'RAM' }, { label: 'CPU', cls: 'num' }, { label: 'Memory', cls: 'num' }, { label: 'Flags' }]);
-  // Selection for bulk actions (DeepLook's mass-update bar).
+  // Selection for bulk actions (the mass-update bar).
   const selected = new Set();
   const all = el('input', { type: 'checkbox', 'aria-label': 'Select all VMs' });
   vg.wrap.querySelector('th').replaceChildren(all);

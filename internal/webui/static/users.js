@@ -1,4 +1,4 @@
-// Users, roles and API tokens (QFA_AUTH=users), as Proxmox's Permissions:
+// Users, roles and API tokens (QFA_AUTH=users):
 // admins manage every user; everyone manages their own password and tokens.
 // Everything goes through the MCP tools user_manage and account.
 

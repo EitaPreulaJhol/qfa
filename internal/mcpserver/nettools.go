@@ -11,7 +11,7 @@ import (
 	"qfa/internal/vmm"
 )
 
-// The network from the host (Proxmox's firewall, port forwards and network
+// The network from the host (firewall, port forwards and network
 // view) and cloud-init.
 
 type portsIn struct {

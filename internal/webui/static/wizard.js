@@ -1,4 +1,4 @@
-// The New VM wizard, as Proxmox's "Create: Virtual Machine": one step at a
+// The New VM wizard: one step at a
 // time (General, OS, System, Hardware, Network, Cloud-Init, Confirm), with
 // the common settings only unless Advanced is checked. A VM comes from an
 // image, from an installation ISO (installed, saved as an image, then a VM
