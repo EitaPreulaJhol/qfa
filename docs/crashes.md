@@ -146,9 +146,12 @@ mutexes, not for condition variables or a runtime's own locks (Go, Java).
 On Windows the names come from the PDBs, through qfa's symbol cache, or from
 a PDB next to the program in the guest. Who has a lock is known for critical
 sections, mutexes, `SendMessage`, ALPC and COM, not for SRW locks. In 32-bit
-programs, callers of functions without a frame pointer can be missing. Kernel
-stacks need kd: `!process <pid> 17`. Of protected processes only the wait
-reasons are shown.
+programs, callers of functions without a frame pointer can be missing.
+Kernel stacks are read from outside the guest while it runs, without kd, so
+protected processes and `System` (pid 4) have them too, but no user stacks.
+A thread that is running has no kernel stack to read, nor one whose stack is
+in the page file. The kernel side is
+taken last; a note says if the thread ran in between.
 
 ## Is this code what is on disk: module_dump
 

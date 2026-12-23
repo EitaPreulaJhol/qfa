@@ -134,7 +134,7 @@ func stacks(pid uint32, name string, limit int) (*procstack.Sample, error) {
 	wow := false // a 32-bit process
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_INFORMATION|windows.PROCESS_VM_READ, false, p.pid)
 	if err != nil {
-		res.Notes = append(res.Notes, fmt.Sprintf("no stacks: the process cannot be opened (%v; protected? SeDebugPrivilege: %v)", err, debugErr))
+		res.Notes = append(res.Notes, fmt.Sprintf("no user stacks: the process cannot be opened (%v; protected? SeDebugPrivilege: %v)", err, debugErr))
 	} else {
 		defer windows.CloseHandle(h)
 		res.Modules = processModules(p.pid)

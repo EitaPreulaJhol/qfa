@@ -56,7 +56,7 @@ type procDumpIn struct {
 
 type procStacksIn struct {
 	VMID         string   `json:"vm_id" jsonschema:"VM id"`
-	PID          int      `json:"pid,omitempty" jsonschema:"the process (on Linux a kernel thread too)"`
+	PID          int      `json:"pid,omitempty" jsonschema:"the process (on Linux a kernel thread too, on Windows 4 for System)"`
 	Name         string   `json:"name,omitempty" jsonschema:"or its name, when only one process has it"`
 	IntervalMS   *int     `json:"interval_ms,omitempty" jsonschema:"take a second sample this much later and tell which threads ran in between (default 1000, 0: one sample, max 60000)"`
 	Frames       int      `json:"frames,omitempty" jsonschema:"per stack (default 64, max 512)"`
@@ -153,7 +153,7 @@ func (s *Server) registerCollect() {
 			t, err = s.waitTask(ctx, t, collectWait(in.Wait))
 			return nil, t, err
 		})
-	addTool(s, &mcp.Tool{Name: "proc_stacks", Description: "Why does this process hang? The stack of every thread of a guest process, with names and source lines where there are symbols, threads with the same stack together: what each waits in (system call and file, wait reason), the thread that has the lock it waits for, deadlocks, and whether it ran between two samples. On Linux the kernel stacks too, also of threads in uninterruptible sleep; on Windows those need kd (!process PID 17). The process stops for a moment only. Needs nothing in the guest but the agent; no debugger."},
+	addTool(s, &mcp.Tool{Name: "proc_stacks", Description: "Why does this process hang? The stack of every thread of a guest process, with names and source lines where there are symbols, threads with the same stack together: what each waits in (system call and file, wait reason), the thread that has the lock it waits for, deadlocks, and whether it ran between two samples. The kernel stacks too, on Linux also of threads in uninterruptible sleep, on Windows also of protected processes and System (pid 4). The process stops for a moment only. Needs nothing in the guest but the agent; no debugger."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in procStacksIn) (*mcp.CallToolResult, *vmm.ProcStacks, error) {
 			o := vmm.ProcStacksOptions{PID: in.PID, Name: in.Name, Interval: time.Second, Frames: in.Frames, ModuleBuilds: in.ModuleBuilds}
 			if in.IntervalMS != nil {

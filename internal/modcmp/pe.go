@@ -79,6 +79,9 @@ func ParsePE(b []byte) (*PE, error) {
 	return p, nil
 }
 
+// Dir is where a data directory is, by its number.
+func (p *PE) Dir(i int) (rva, size uint32) { return p.dirs[i][0], p.dirs[i][1] }
+
 // view reads the mapped image without going past its end.
 type view struct {
 	b []byte

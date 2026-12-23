@@ -20,7 +20,7 @@ import (
 )
 
 // proc_stacks: the stacks of every thread of a guest process, in user space
-// and (Linux) in the kernel. qfa's helper takes them in the guest; symbols of
+// and in the kernel. qfa's helper takes them in the guest; symbols of
 // Windows modules and source lines of qfa kernels are added here. A second
 // sample tells which threads ran meanwhile.
 
@@ -92,6 +92,9 @@ func (m *Manager) ProcStacks(ctx context.Context, id string, o ProcStacksOptions
 		}
 	}
 	if vm.OS == "windows" {
+		if err := m.windowsKernelStacks(ctx, vm, helper, s, o.Frames); err != nil {
+			s.Notes = append(s.Notes, "no kernel stacks: "+err.Error())
+		}
 		m.nameWindowsFrames(ctx, vm, s)
 	} else {
 		m.demangle(ctx, s)
@@ -269,23 +272,30 @@ func (m *Manager) demangle(ctx context.Context, s *procstack.Sample) {
 // nameWindowsFrames finds the modules of the frames and names them from the
 // PDBs, which come through the symbol cache.
 func (m *Manager) nameWindowsFrames(ctx context.Context, vm *VM, s *procstack.Sample) {
-	of := map[int][]*procstack.Frame{}
+	var frames []*procstack.Frame
 	for _, t := range s.Threads {
 		for i := range t.User {
-			f := &t.User[i]
-			n := slices.IndexFunc(s.Modules, func(x procstack.Module) bool { return f.PC >= x.Base && f.PC < x.Base+x.Size })
-			if n < 0 {
-				f.Module = "[no module]"
-				continue
-			}
-			x := s.Modules[n]
-			f.Module = filepath.Base(strings.ReplaceAll(x.Path, `\`, "/"))
-			f.Offset = fmt.Sprintf("+0x%x", f.PC-x.Base)
-			of[n] = append(of[n], f)
+			frames = append(frames, &t.User[i])
 		}
 	}
+	m.nameModuleFrames(ctx, vm, s.Modules, frames, &s.Notes)
+}
+
+func (m *Manager) nameModuleFrames(ctx context.Context, vm *VM, mods []procstack.Module, all []*procstack.Frame, notes *[]string) {
+	of := map[int][]*procstack.Frame{}
+	for _, f := range all {
+		n := slices.IndexFunc(mods, func(x procstack.Module) bool { return f.PC >= x.Base && f.PC < x.Base+x.Size })
+		if n < 0 {
+			f.Module = "[no module]"
+			continue
+		}
+		x := mods[n]
+		f.Module = filepath.Base(strings.ReplaceAll(x.Path, `\`, "/"))
+		f.Offset = fmt.Sprintf("+0x%x", f.PC-x.Base)
+		of[n] = append(of[n], f)
+	}
 	if m.cfg.SymCache == nil {
-		s.Notes = append(s.Notes, "this server has no symbol cache: no names")
+		*notes = append(*notes, "this server has no symbol cache: no names")
 		return
 	}
 	var wg sync.WaitGroup
@@ -297,15 +307,15 @@ func (m *Manager) nameWindowsFrames(ctx context.Context, vm *VM, s *procstack.Sa
 			defer wg.Done()
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			if err := m.nameFrames(ctx, vm, s.Modules[n], frames); err != nil {
+			if err := m.nameFrames(ctx, vm, mods[n], frames); err != nil {
 				mu.Lock()
-				s.Notes = append(s.Notes, fmt.Sprintf("no names in %s: %v", frames[0].Module, err))
+				*notes = append(*notes, fmt.Sprintf("no names in %s: %v", frames[0].Module, err))
 				mu.Unlock()
 			}
 		}()
 	}
 	wg.Wait()
-	slices.Sort(s.Notes)
+	slices.Sort(*notes)
 }
 
 // guestPDB opens the PDB next to an image, if it is the image's.

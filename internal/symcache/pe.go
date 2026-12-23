@@ -49,7 +49,7 @@ func KeysFrom(r io.ReaderAt, name string) (PEKeys, error) {
 		return PEKeys{}, errors.New("no optional header")
 	}
 	k := PEKeys{Image: fmt.Sprintf("%s/%08X%X/%s", name, f.FileHeader.TimeDateStamp, size, name)}
-	// Debug directory entries (28 bytes each); type 2 is CodeView.
+	// Debug directory entries (28 bytes each).
 	off, ok := rvaToOffset(f, dbg.VirtualAddress)
 	if !ok || dbg.Size > 28*64 {
 		return k, nil
@@ -58,14 +58,37 @@ func KeysFrom(r io.ReaderAt, name string) (PEKeys, error) {
 	if _, err := r.ReadAt(dir, int64(off)); err != nil {
 		return k, err
 	}
-	for ; len(dir) >= 28; dir = dir[28:] {
+	k.PDB, err = pdbKey(dir, 24, func(at uint32, b []byte) error {
+		_, err := r.ReadAt(b, int64(at))
+		return err
+	})
+	return k, err
+}
+
+// MappedPDB is the key of the PDB of an image in memory, whose debug
+// directory is given. read reads by RVA.
+func MappedPDB(rva, size uint32, read func(rva uint32, b []byte) error) (string, error) {
+	if rva == 0 || size > 28*64 {
+		return "", nil
+	}
+	dir := make([]byte, size)
+	if err := read(rva, dir); err != nil {
+		return "", err
+	}
+	return pdbKey(dir, 20, read)
+}
+
+// pdbKey finds the CodeView record of a debug directory. field is where an
+// entry says how to read it.
+func pdbKey(dir []byte, field int, read func(at uint32, b []byte) error) (string, error) {
+	for ; len(dir) >= 28; dir = dir[28:] { // type 2 is CodeView
 		size := binary.LittleEndian.Uint32(dir[16:])
 		if binary.LittleEndian.Uint32(dir[12:]) != 2 || size < 24 || size > 64<<10 {
 			continue
 		}
 		cv := make([]byte, size)
-		if _, err := r.ReadAt(cv, int64(binary.LittleEndian.Uint32(dir[24:]))); err != nil {
-			return k, err
+		if err := read(binary.LittleEndian.Uint32(dir[field:]), cv); err != nil {
+			return "", err
 		}
 		if string(cv[:4]) != "RSDS" {
 			continue
@@ -79,10 +102,9 @@ func KeysFrom(r io.ReaderAt, name string) (PEKeys, error) {
 		}
 		id := fmt.Sprintf("%08X%04X%04X%X%X", binary.LittleEndian.Uint32(g[0:]), binary.LittleEndian.Uint16(g[4:]),
 			binary.LittleEndian.Uint16(g[6:]), g[8:16], age)
-		k.PDB = pdb + "/" + id + "/" + pdb
-		break
+		return pdb + "/" + id + "/" + pdb, nil
 	}
-	return k, nil
+	return "", nil
 }
 
 func rvaToOffset(f *pe.File, rva uint32) (uint32, bool) {

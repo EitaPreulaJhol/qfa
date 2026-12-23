@@ -1,6 +1,7 @@
 package symcache
 
 import (
+	"bytes"
 	"encoding/binary"
 	"os"
 	"path/filepath"
@@ -58,6 +59,24 @@ func TestKeysAndAddPE(t *testing.T) {
 	}
 	if k.Image != "mydrv.sys/5F5E12343000/mydrv.sys" || k.PDB != "mydrv.pdb/123456789ABCDEF001020304050607081/mydrv.pdb" {
 		t.Fatalf("keys %+v", k)
+	}
+	// In memory the record is where its RVA says, not its file offset.
+	raw := minimalPE(t)
+	at := bytes.Index(raw, []byte("RSDS"))
+	entry := make([]byte, 28)
+	binary.LittleEndian.PutUint32(entry[12:], 2)
+	binary.LittleEndian.PutUint32(entry[16:], 64)
+	binary.LittleEndian.PutUint32(entry[20:], 0x5000)
+	key, err := MappedPDB(0x4000, 28, func(rva uint32, b []byte) error {
+		if rva == 0x4000 {
+			copy(b, entry)
+		} else if rva == 0x5000 {
+			copy(b, raw[at:])
+		}
+		return nil
+	})
+	if err != nil || key != k.PDB {
+		t.Errorf("in memory: %q, %v", key, err)
 	}
 	c := New(filepath.Join(dir, "cache"), "off")
 	if _, err := c.AddPE(img, pdb); err != nil {
