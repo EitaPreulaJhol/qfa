@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"qfa/internal/auth"
+	"qfa/internal/bpf"
 	"qfa/internal/vmm"
 )
 
@@ -61,6 +63,26 @@ type procStacksIn struct {
 	IntervalMS   *int     `json:"interval_ms,omitempty" jsonschema:"take a second sample this much later and tell which threads ran in between (default 1000, 0: one sample, max 60000)"`
 	Frames       int      `json:"frames,omitempty" jsonschema:"per stack (default 64, max 512)"`
 	ModuleBuilds []string `json:"module_builds,omitempty" jsonschema:"Linux: module builds to resolve kernel frames with, as in crash_report"`
+}
+
+type bpfRunIn struct {
+	VMID     string `json:"vm_id" jsonschema:"VM id (Linux)"`
+	Program  string `json:"program,omitempty" jsonschema:"the program, in bpftrace's language, e.g. kprobe:vfs_read /TRACED/ { @[kstack(5)] = count(); }. TRACED is true for the command in shell and all its children"`
+	Shell    string `json:"shell,omitempty" jsonschema:"a command (/bin/sh -c) to run once the probes are there; the program ends with it"`
+	Seconds  int    `json:"seconds,omitempty" jsonschema:"instead of a command: watch the guest for this long (max 600)"`
+	List     string `json:"list,omitempty" jsonschema:"run nothing, list the probes there are: tracepoint:net:*, kprobe:vfs_*, uprobe:/bin/bash:*; or the fields of a type: struct sock"`
+	Args     bool   `json:"args,omitempty" jsonschema:"with list: the probes' arguments, too"`
+	Install  bool   `json:"install,omitempty" jsonschema:"install bpftrace from the guest's distribution if it is missing (the VM needs a network)"`
+	Unsafe   bool   `json:"unsafe,omitempty" jsonschema:"allow system(), override() and signal() in the program"`
+	Top      int    `json:"top,omitempty" jsonschema:"entries returned per map, the largest first (default 50, max 1000)"`
+	MaxBytes int    `json:"max_bytes,omitempty" jsonschema:"cap on what printf and the like return (default 32768, max 1 MiB)"`
+	TimeoutS int    `json:"timeout_s,omitempty" jsonschema:"the command is stopped after this long, and the maps are returned as they are then (default 60, max 1800)"`
+	Wait     *int   `json:"wait,omitempty" jsonschema:"wait up to this many seconds (default 120, 0: return the task at once, max 600); then follow it with task_info"`
+}
+
+type bpfRunOut struct {
+	Task   *vmm.Task `json:"task,omitempty"`
+	Probes []string  `json:"probes,omitempty"`
 }
 
 type winTraceIn struct {
@@ -189,6 +211,27 @@ func (s *Server) registerCollect() {
 			}
 			r, err := s.mgr.ProcStacks(ctx, in.VMID, o)
 			return nil, r, err
+		})
+	addTool(s, &mcp.Tool{Name: "bpf_run", Description: "Ask a running Linux kernel anything: runs a bpftrace program in the guest around a command, or for some seconds, and returns its maps as structured data (counts, histograms, stacks as lists, largest first), what it printed, and the command's result. For questions trace_run cannot answer: arguments and return values, latency histograms, who calls what with which stack, user-space functions (uprobe), CPU profiles (profile:hz:99). Write TRACED in a filter to see only the command and its children: tracepoint:syscalls:sys_enter_openat /TRACED/ { @[str(args.filename)] = count(); }. list shows the probes there are. Needs bpftrace in the guest (install=true) and a kernel with BPF: distributions' and those qfa builds. A task."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in bpfRunIn) (*mcp.CallToolResult, bpfRunOut, error) {
+			if in.List != "" {
+				if in.Program != "" || in.Shell != "" || in.Seconds != 0 {
+					return nil, bpfRunOut{}, errors.New("list runs nothing: leave out program, shell and seconds")
+				}
+				l, err := s.mgr.BPFProbes(ctx, in.VMID, in.List, in.Args, 200)
+				return nil, bpfRunOut{Probes: l}, err
+			}
+			t, err := s.mgr.BPFRun(ctx, in.VMID, vmm.BPFOptions{Install: in.Install, Spec: bpf.Spec{Program: in.Program, Shell: in.Shell, Seconds: min(max(in.Seconds, 0), 600), Unsafe: in.Unsafe,
+				Top: capInt(in.Top, 50, 1000), MaxBytes: capInt(in.MaxBytes, 32<<10, 1<<20), TimeoutS: capInt(in.TimeoutS, 60, 1800)}})
+			if err != nil {
+				return nil, bpfRunOut{}, err
+			}
+			wait := 120
+			if in.Wait != nil {
+				wait = collectWait(in.Wait)
+			}
+			t, err = s.waitTask(ctx, t, wait)
+			return nil, bpfRunOut{Task: t}, err
 		})
 	addTool(s, &mcp.Tool{Name: "win_trace", Description: "What does this command do? Runs it in a Windows guest under Event Tracing for Windows and sums up its events, and those of its children: files, registry keys, network, image loads with paths, results and times; on request system calls (by name), kernel pool by tag with what was not freed, DPC and interrupt routines, handles, a CPU profile, and any provider's events, such as a driver's own (find_providers lists them). stacks shows where they come from, with symbols. failed_only is the quick way to why a program fails. Then again=true looks at the same trace in another way without running the command again. Needs nothing in the guest but the agent. Drivers' events from worker threads are System's: pids [4]. A task. For Linux: trace_run."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in winTraceIn) (*mcp.CallToolResult, winTraceOut, error) {

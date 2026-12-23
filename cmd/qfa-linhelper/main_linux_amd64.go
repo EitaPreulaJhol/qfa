@@ -1,5 +1,5 @@
 // Command qfa-linhelper runs in Linux guests (proc_dump, fuzz_run, dbg_user,
-// mem_search, ioctl_send, proc_stacks, module_dump), needing nothing from them:
+// mem_search, ioctl_send, proc_stacks, module_dump, bpf_run), needing nothing from them:
 //
 //	qfa-linhelper dump -pid N | -name NAME -out FILE [-mini]
 //	qfa-linhelper core DIR PID NAME < core   (kernel.core_pattern's handler)
@@ -10,6 +10,7 @@
 //	qfa-linhelper stacks PID LIMIT [NAME]    (proc_stacks)
 //	qfa-linhelper module PID OUT WHAT [NAME] (module_dump)
 //	qfa-linhelper kmodule MODULE FILE OUT    (module_dump)
+//	qfa-linhelper bpf < SPEC                 (bpf_run)
 //
 // and in the containers that build Windows drivers:
 //
@@ -52,6 +53,8 @@ func main() {
 		err = ioctlMain()
 	case len(os.Args) == 2 && os.Args[1] == "ioctl-run":
 		err = ioctlRun()
+	case len(os.Args) == 2 && os.Args[1] == "bpf":
+		err = bpfMain()
 	case len(os.Args) > 1 && os.Args[1] == "mkcat":
 		os.Exit(mkcatMain(os.Args[2:]))
 	case len(os.Args) == 4 && os.Args[1] == "cover":

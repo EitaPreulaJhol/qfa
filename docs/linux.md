@@ -181,6 +181,44 @@ per-event) counts and total time, and the raw trace. Kernels built by qfa
 have the function tracers in the baseline. For Windows guests there is
 [`win_trace`](windows.md#what-a-program-or-driver-does-win_trace).
 
+## Asking a running kernel: bpf_run
+
+`bpf_run` runs a [bpftrace](https://bpftrace.org) program in the guest, around
+a command or for some seconds, and returns its maps as data: values,
+histograms, and stacks as lists, the largest entries first. It answers what
+`trace_run` cannot: arguments and return values, latencies, who calls what.
+
+```sh
+# which files does it open? TRACED: only the command and its children
+bin/qfa call bpf_run '{"vm_id":"<id>","install":true,"shell":"nginx -t",
+  "program":"tracepoint:syscalls:sys_enter_openat /TRACED/ { @[str(args.filename)] = count(); }"}'
+# how long do a module's ioctls take?
+bin/qfa call bpf_run '{"vm_id":"<id>","shell":"/root/test-ioctl",
+  "program":"kprobe:mydrv_ioctl { @t[tid] = nsecs; } kretprobe:mydrv_ioctl /@t[tid]/ { @ns = hist(nsecs - @t[tid]); delete(@t[tid]); }"}'
+# where does the guest spend its time?
+bin/qfa call bpf_run '{"vm_id":"<id>","seconds":5,"program":"profile:hz:99 { @[comm, kstack(8)] = count(); }"}'
+# which probes are there, with which arguments?
+bin/qfa call bpf_run '{"vm_id":"<id>","list":"tracepoint:kmem:*","args":true}'
+```
+
+The guest needs bpftrace; `install=true` installs its distribution's. The
+kernel needs BPF: those of distributions have it, and so do those qfa builds
+since `bpf_run` exists (rebuild older ones), with type information (BTF) so
+that programs can use the kernel's structures without headers.
+
+- The command starts once the probes are attached. It runs in a cgroup of its
+  own, which is what `TRACED` tests, so work that the kernel does for it in
+  other threads (workqueues, interrupts) is not `TRACED`. Use it instead of
+  bpftrace's `cpid`, which is not there.
+- `maps` has each map as last printed; what `print` in an `interval` probe
+  showed before is in `earlier`. After `timeout_s` the command is stopped and
+  the maps are returned all the same.
+- Hundreds of probes (`kprobe:vfs_*`, `sys_enter_*`) take long to detach, and
+  the maps come after that: 20 seconds for 360.
+- User stacks have names only for processes still alive when the map is
+  printed, only for functions a stripped program still has symbols of, and go
+  only as far as programs were built with frame pointers.
+
 ## Code coverage and fuzzing support (KCOV)
 
 Kernels built with preset `fuzz` have KASAN, KCOV (with comparison

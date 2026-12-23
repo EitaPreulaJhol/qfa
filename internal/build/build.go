@@ -201,6 +201,10 @@ var baseline = []string{
 	"CONFIG_DEVTMPFS_MOUNT=y", "CONFIG_FW_CFG_SYSFS=y",
 	// ftrace (trace_run): function and function_graph tracers.
 	"CONFIG_FUNCTION_TRACER=y", "CONFIG_FUNCTION_GRAPH_TRACER=y", "CONFIG_DYNAMIC_FTRACE=y",
+	// BPF (bpf_run): kprobes, uprobes, tracepoints, system calls, and the
+	// kernel's types (BTF, made by pahole).
+	"CONFIG_BPF_SYSCALL=y", "CONFIG_BPF_JIT=y", "CONFIG_KPROBES=y", "CONFIG_UPROBES=y", "CONFIG_UPROBE_EVENTS=y", "CONFIG_BPF_EVENTS=y",
+	"CONFIG_FTRACE_SYSCALLS=y", "CONFIG_CGROUPS=y", "CONFIG_CGROUP_BPF=y", "CONFIG_DEBUG_INFO_BTF=y",
 }
 
 // kernelScript runs inside the build container. /obj persists between
