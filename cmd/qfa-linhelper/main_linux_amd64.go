@@ -1,13 +1,15 @@
 // Command qfa-linhelper runs in Linux guests (proc_dump, fuzz_run, dbg_user,
-// mem_search, ioctl_send, proc_stacks), needing nothing from them:
+// mem_search, ioctl_send, proc_stacks, module_dump), needing nothing from them:
 //
 //	qfa-linhelper dump -pid N | -name NAME -out FILE [-mini]
 //	qfa-linhelper core DIR PID NAME < core   (kernel.core_pattern's handler)
 //	qfa-linhelper fuzz DIR                   (fuzz_run)
 //	qfa-linhelper gdbserver PORT LOG ARG...  (dbg_user)
-//	qfa-linhelper memsearch PID NAME SPEC    (mem_search)
+//	qfa-linhelper memsearch PID SPEC [NAME]  (mem_search)
 //	qfa-linhelper ioctl < SPEC               (ioctl_send)
 //	qfa-linhelper stacks PID LIMIT [NAME]    (proc_stacks)
+//	qfa-linhelper module PID OUT WHAT [NAME] (module_dump)
+//	qfa-linhelper kmodule MODULE FILE OUT    (module_dump)
 //
 // and in the containers that build Windows drivers:
 //
@@ -38,8 +40,12 @@ func main() {
 		err = fuzzMain(os.Args[2])
 	case len(os.Args) > 4 && os.Args[1] == "gdbserver":
 		err = gdbserverMain(os.Args[2], os.Args[3], os.Args[4:])
-	case len(os.Args) == 5 && os.Args[1] == "memsearch":
-		err = memsearchMain(os.Args[2], os.Args[3], os.Args[4])
+	case len(os.Args) > 3 && os.Args[1] == "memsearch":
+		err = memsearchMain(os.Args[2], strings.Join(os.Args[4:], " "), os.Args[3])
+	case len(os.Args) > 4 && os.Args[1] == "module":
+		err = moduleMain(os.Args[2], os.Args[3], os.Args[4], strings.Join(os.Args[5:], " "))
+	case len(os.Args) == 5 && os.Args[1] == "kmodule":
+		err = kmoduleMain(os.Args[2], os.Args[3], os.Args[4])
 	case len(os.Args) > 3 && os.Args[1] == "stacks":
 		err = stacksMain(os.Args[2], os.Args[3], strings.Join(os.Args[4:], " "))
 	case len(os.Args) == 2 && os.Args[1] == "ioctl":

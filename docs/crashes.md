@@ -150,6 +150,44 @@ programs, callers of functions without a frame pointer can be missing. Kernel
 stacks need kd: `!process <pid> 17`. Of protected processes only the wait
 reasons are shown.
 
+## Is this code what is on disk: module_dump
+
+`module_dump` compares the code and constants of a loaded module with its file
+and lists every patch: address, function, the bytes before and after, and
+where a hook jumps to. The module, as it is in memory, is kept as an artifact
+that disassemblers load (`no_dump=true`: only compare).
+
+```sh
+bin/qfa call module_dump '{"vm_id":"<id>","module":"tcpip.sys"}'               # a driver; nt: the kernel
+bin/qfa call module_dump '{"vm_id":"<id>","module":"e1000"}'                   # a Linux kernel module
+bin/qfa call module_dump '{"vm_id":"<id>","name":"app.exe"}'                   # all modules of a process
+bin/qfa call module_dump '{"vm_id":"<id>","name":"app.exe","module":"ntdll.dll"}'
+```
+
+- Without `module`, a process's modules are compared and none is dumped;
+  `code_outside_modules` lists executable memory that belongs to none of them:
+  a JIT's, or code that was unpacked or injected. `module="0x..."` dumps it.
+- What loading changes is left out: relocations, imports, Control Flow Guard,
+  the kernel's retpolines and randomized addresses, and on Linux
+  alternatives, ftrace, static calls and jump labels. An untouched module has
+  no patches. Bytes in those places are not checked, so an import table hook
+  does not show up.
+- Windows' system call table is checked entry by entry
+  (`system call 432 goes to 0x..., was 0x...`).
+- Writable data is not compared.
+- Kernel memory is read from outside the guest, by its page tables, so a
+  rootkit cannot hide a patch from it. The file, the module list and the
+  memory of processes come from inside the guest, which one could.
+- The file must be the build that is loaded. A Linux module that is not in
+  `/lib/modules` needs `file=<guest path>`, unless qfa built it for this VM.
+- `unread_bytes` were not in memory: paged out, or never used. win32k's memory
+  is only mapped while a process of its session runs on a vCPU. A Linux
+  kernel itself (vmlinux) cannot be checked, only its modules.
+
+A dumped driver has its sections at the addresses they had; a dumped `.ko` is
+linked to where it was loaded, with its symbols. Programs that unpack
+themselves in place show as a section that differs nearly everywhere.
+
 ## Windows crash dumps (kd_dump)
 
 `kd_dump` has QEMU write a Windows crash dump of the target from outside the

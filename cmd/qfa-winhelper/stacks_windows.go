@@ -172,19 +172,10 @@ func stacks(pid uint32, name string, limit int) (*procstack.Sample, error) {
 		}
 		res.Threads = append(res.Threads, t)
 	}
-	for i := range res.Modules {
-		m := &res.Modules[i]
+	nameable(res.Modules, func(m *procstack.Module) bool {
 		used := func(f procstack.Frame) bool { return f.PC >= m.Base && f.PC < m.Base+m.Size }
-		if slices.ContainsFunc(res.Threads, func(t procstack.Thread) bool { return slices.ContainsFunc(t.User, used) }) {
-			if k, err := symcache.Keys(m.Path); err == nil {
-				m.PDB = k.PDB
-				local := filepath.Join(filepath.Dir(m.Path), filepath.Base(k.PDB))
-				if st, err := os.Stat(local); err == nil && k.PDB != "" && st.Mode().IsRegular() {
-					m.Local, m.LocalSize = local, st.Size()
-				}
-			}
-		}
-	}
+		return slices.ContainsFunc(res.Threads, func(t procstack.Thread) bool { return slices.ContainsFunc(t.User, used) })
+	})
 	time.Sleep(50 * time.Millisecond) // they go back to waiting
 	if ts, err = systemThreads(p.pid); err == nil {
 		for _, st := range ts {
@@ -196,6 +187,22 @@ func stacks(pid uint32, name string, limit int) (*procstack.Sample, error) {
 		}
 	}
 	return res, nil
+}
+
+// nameable says where the PDBs of the used modules are.
+func nameable(mods []procstack.Module, used func(m *procstack.Module) bool) {
+	for i := range mods {
+		m := &mods[i]
+		if used(m) {
+			if k, err := symcache.Keys(m.Path); err == nil {
+				m.PDB = k.PDB
+				local := filepath.Join(filepath.Dir(m.Path), filepath.Base(k.PDB))
+				if st, err := os.Stat(local); err == nil && k.PDB != "" && st.Mode().IsRegular() {
+					m.Local, m.LocalSize = local, st.Size()
+				}
+			}
+		}
+	}
 }
 
 func systemThreads(pid uint32) ([]systemThread, error) {
@@ -236,7 +243,10 @@ func processModules(pid uint32) (out []procstack.Module) {
 	defer windows.CloseHandle(snap)
 	e := windows.ModuleEntry32{Size: uint32(unsafe.Sizeof(windows.ModuleEntry32{}))}
 	for err = windows.Module32First(snap, &e); err == nil; err = windows.Module32Next(snap, &e) {
-		out = append(out, procstack.Module{Base: uint64(e.ModBaseAddr), Size: uint64(e.ModBaseSize), Path: windows.UTF16ToString(e.ExePath[:])})
+		base := uint64(e.ModBaseAddr)
+		if !slices.ContainsFunc(out, func(m procstack.Module) bool { return m.Base == base }) { // a 32-bit program is listed twice
+			out = append(out, procstack.Module{Base: base, Size: uint64(e.ModBaseSize), Path: windows.UTF16ToString(e.ExePath[:])})
+		}
 	}
 	return out
 }

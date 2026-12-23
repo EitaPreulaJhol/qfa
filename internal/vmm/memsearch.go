@@ -199,7 +199,11 @@ func (m *Manager) searchProcess(ctx context.Context, vm *VM, o MemSearchOptions,
 	if err != nil {
 		return nil, err
 	}
-	pid, err := vm.QGA().Start(ctx, helper, []string{"memsearch", fmt.Sprint(o.PID), o.Name, string(spec)}, nil)
+	args := []string{"memsearch", fmt.Sprint(o.PID), string(spec)}
+	if o.Name != "" { // the Windows agent loses empty arguments
+		args = append(args, o.Name)
+	}
+	pid, err := vm.QGA().Start(ctx, helper, args, nil)
 	if err != nil {
 		return nil, err
 	}

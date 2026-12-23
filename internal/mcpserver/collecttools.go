@@ -63,6 +63,17 @@ type procStacksIn struct {
 	ModuleBuilds []string `json:"module_builds,omitempty" jsonschema:"Linux: module builds to resolve kernel frames with, as in crash_report"`
 }
 
+type moduleDumpIn struct {
+	VMID   string `json:"vm_id" jsonschema:"VM id"`
+	Module string `json:"module,omitempty" jsonschema:"the module: a file name (tcpip.sys, nt, e1000, libc.so.6, notepad.exe), a path, or an address in it, 0x... In a process an address outside of the modules dumps that memory region; without module, all the process's modules are compared and none is dumped"`
+	PID    int    `json:"pid,omitempty" jsonschema:"a program or library of this process (default: a kernel module)"`
+	Name   string `json:"name,omitempty" jsonschema:"or of the only process with this name"`
+	File   string `json:"file,omitempty" jsonschema:"Linux kernel modules that are not in /lib/modules: the guest path of the .ko"`
+	NoDump bool   `json:"no_dump,omitempty" jsonschema:"only compare"`
+	Note   string `json:"note,omitempty" jsonschema:"a note kept with the dump"`
+	Wait   *int   `json:"wait,omitempty" jsonschema:"wait up to this many seconds (default 30, 0: return the task at once, max 600); then follow it with task_info"`
+}
+
 type procCrashIn struct {
 	VMID   string `json:"vm_id" jsonschema:"VM id"`
 	Enable bool   `json:"enable" jsonschema:"true: keep a dump of every process that crashes from now on; false: as before"`
@@ -150,6 +161,15 @@ func (s *Server) registerCollect() {
 			}
 			r, err := s.mgr.ProcStacks(ctx, in.VMID, o)
 			return nil, r, err
+		})
+	addTool(s, &mcp.Tool{Name: "module_dump", Description: "Is this code what is on disk? Takes a loaded module out of memory (a Windows driver or nt, a Linux kernel module, a program or library of a process), compares its code and constants with its file, and keeps it as an artifact that disassemblers load. Lists every patch: address, function, the bytes before and after, and where a hook jumps to. What loading changes (relocations, imports, the kernel's own patching) is left out. For a process without module: checks all of its modules and lists executable memory outside of them (unpacked or injected code, JITs), which module=0x... then dumps. Kernel memory is read from outside the guest. A task."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in moduleDumpIn) (*mcp.CallToolResult, *vmm.Task, error) {
+			t, err := s.mgr.ModuleDump(ctx, in.VMID, vmm.ModuleDumpOptions{Module: in.Module, PID: in.PID, Name: in.Name, File: in.File, NoDump: in.NoDump, Note: in.Note})
+			if err != nil {
+				return nil, nil, err
+			}
+			t, err = s.waitTask(ctx, t, collectWait(in.Wait))
+			return nil, t, err
 		})
 	addTool(s, &mcp.Tool{Name: "proc_crash_dumps", Description: "Have the guest keep a dump of every user process that crashes (Linux: kernel.core_pattern, until it reboots; Windows: Windows Error Reporting's LocalDumps), or stop that. Returns the path to give guest_file_pull."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in procCrashIn) (*mcp.CallToolResult, *vmm.CrashDumps, error) {

@@ -140,6 +140,7 @@ Kernel/driver development:
  - After a crash, crash_collect packs all there is to know about it (report, registers, memory, serial log)
    into one artifact, before you restore a snapshot. proc_dump dumps a live user process, proc_stacks
    shows where its threads hang and who has the locks; sym_lookup resolves Windows symbols without kd.
+   module_dump finds hooks and patches: it compares a driver or program in memory with its file.
  - dbg_trace logs registers, memory and callers at kernel functions without stopping for you, on distro kernels
    and Windows too. vm_rules has the server act on events by itself: on a crash collect it, restore, run again.
  - guest_file_pull copies guest files of any size (dumps, drivers, logs) to the host as artifacts, which

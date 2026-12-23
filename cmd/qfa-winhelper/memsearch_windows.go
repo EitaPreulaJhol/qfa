@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -12,14 +13,14 @@ import (
 	"qfa/internal/memscan"
 )
 
-// memsearchMain is "qfa-winhelper memsearch PID NAME SPEC": it searches the
+// memsearchMain is "qfa-winhelper memsearch PID SPEC [NAME]": it searches the
 // memory of a process, which runs on meanwhile.
 func memsearchMain(args []string) int {
-	if len(args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: qfa-winhelper memsearch PID NAME SPEC")
+	if len(args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: qfa-winhelper memsearch PID SPEC [NAME]")
 		return 2
 	}
-	r, err := memsearch(args[0], args[1], args[2])
+	r, err := memsearch(args[0], strings.Join(args[2:], " "), args[1])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1

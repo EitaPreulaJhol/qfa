@@ -30,12 +30,15 @@ func (e *Error) Error() string { return "qga: " + e.Class + ": " + e.Desc }
 // syncTimeout bounds the initial handshake with the agent.
 var syncTimeout = 5 * time.Second
 
+// readTimeout bounds one guest-file-read (at most 1 MiB).
+var readTimeout = 30 * time.Second
+
 // Client talks to qemu-ga. Calls are serialized.
 type Client struct {
 	path   string
 	pipe   bool
-	maxReq int // bytes per request; 0: unlimited
-	mu     sync.Mutex
+	maxReq int           // bytes per request; 0: unlimited
+	turn   chan struct{} // full while somebody uses what follows and maxReq
 	conn   conn
 	rd     *bufio.Reader
 
@@ -49,7 +52,7 @@ type conn interface {
 }
 
 // New returns a client for the guest agent socket at path. It connects lazily.
-func New(path string) *Client { return &Client{path: path} }
+func New(path string) *Client { return &Client{path: path, turn: make(chan struct{}, 1)} }
 
 // ErrTooLarge is a request bigger than the channel carries in one piece.
 var ErrTooLarge = errors.New("qga: request too large for the agent's serial channel")
@@ -66,14 +69,14 @@ const SerialRequestMax = 3000
 // scripts too big for a guest-exec are staged in a file, and other
 // requests that do not fit fail with ErrTooLarge.
 func (c *Client) SetMaxRequest(n int) {
-	c.mu.Lock()
+	c.turn <- struct{}{}
 	c.maxReq = n
-	c.mu.Unlock()
+	<-c.turn
 }
 
 func (c *Client) maxRequest() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.turn <- struct{}{}
+	defer func() { <-c.turn }()
 	return c.maxReq
 }
 
@@ -82,7 +85,9 @@ func (c *Client) maxRequest() int {
 // the chardev stays open whether or not a client is there, so connecting
 // and disconnecting changes nothing the guest sees (which record/replay
 // needs: QEMU does not log a socket's connection events).
-func NewPipe(base string) *Client { return &Client{path: base, pipe: true} }
+func NewPipe(base string) *Client {
+	return &Client{path: base, pipe: true, turn: make(chan struct{}, 1)}
+}
 
 // pipeConn is the two FIFOs of a pipe chardev.
 type pipeConn struct{ in, out *os.File }
@@ -114,8 +119,8 @@ func dialPipe(base string) (conn, error) {
 
 // Close drops the connection.
 func (c *Client) Close() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.turn <- struct{}{}
+	defer func() { <-c.turn }()
 	c.reset()
 }
 
@@ -137,17 +142,23 @@ func withDefaultDeadline(ctx context.Context, d time.Duration) (context.Context,
 func (c *Client) Call(ctx context.Context, cmd string, args any, out any) error {
 	ctx, cancel := withDefaultDeadline(ctx, 30*time.Second)
 	defer cancel()
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	select {
+	case c.turn <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("qga: the guest agent is busy with another call: %w", ctx.Err())
+	}
+	defer func() { <-c.turn }()
 	if c.conn == nil {
 		if err := c.connect(ctx); err != nil {
 			c.reset()
 			return err
 		}
 	}
+	conn := c.conn
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) }) // a canceled call lets the next one in
 	err := c.call(ctx, cmd, args, out)
 	var qerr *Error
-	if err != nil && !errors.As(err, &qerr) {
+	if !stop() || err != nil && !errors.As(err, &qerr) {
 		c.reset() // resync on the next call
 	}
 	return err
@@ -462,8 +473,22 @@ func (c *Client) CopyFile(ctx context.Context, path string, off, max int64, w io
 			Buf   string `json:"buf-b64"`
 			EOF   bool   `json:"eof"`
 		}
-		if err := c.Call(ctx, "guest-file-read", map[string]any{"handle": h, "count": min(max-done, 1<<20)}, &r); err != nil {
-			return false, err
+		// An answer can get lost. The agent keeps the file open, so ask
+		// again on a new connection, from the same place.
+		for try := 1; ; try++ {
+			rctx, cancel := context.WithTimeout(ctx, readTimeout)
+			err := c.Call(rctx, "guest-file-read", map[string]any{"handle": h, "count": min(max-done, 1<<20)}, &r)
+			cancel()
+			var qerr *Error
+			if err == nil {
+				break
+			}
+			if errors.As(err, &qerr) || ctx.Err() != nil || try == 3 {
+				return false, err
+			}
+			if _, serr := seek(off+done, "set"); serr != nil {
+				return false, err
+			}
 		}
 		b, err := base64.StdEncoding.DecodeString(r.Buf)
 		if err != nil {

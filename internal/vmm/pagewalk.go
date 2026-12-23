@@ -161,17 +161,32 @@ var hmpCR3Re = regexp.MustCompile(`\bCR3=([0-9a-fA-F]+)`) // mid-line: "CR0=.. C
 
 // cpuCR3 reads a vCPU's CR3 from the monitor.
 func (m *Manager) cpuCR3(ctx context.Context, vm *VM, cpu int) (uint64, error) {
-	q, err := vm.QMP()
+	all, err := m.allCR3(ctx, vm)
 	if err != nil {
 		return 0, err
 	}
-	var out string
-	if err := q.Execute(ctx, "human-monitor-command", map[string]any{"command-line": "info registers -a"}, &out); err != nil {
-		return 0, err
-	}
-	all := hmpCR3Re.FindAllStringSubmatch(out, -1)
 	if cpu < 0 || cpu >= len(all) {
 		return 0, fmt.Errorf("no CR3 for vCPU %d (%d vCPUs)", cpu, len(all))
 	}
-	return strconv.ParseUint(all[cpu][1], 16, 64)
+	return all[cpu], nil
+}
+
+// allCR3 reads every vCPU's CR3.
+func (m *Manager) allCR3(ctx context.Context, vm *VM) (all []uint64, err error) {
+	q, err := vm.QMP()
+	if err != nil {
+		return nil, err
+	}
+	var out string
+	if err := q.Execute(ctx, "human-monitor-command", map[string]any{"command-line": "info registers -a"}, &out); err != nil {
+		return nil, err
+	}
+	for _, mm := range hmpCR3Re.FindAllStringSubmatch(out, -1) {
+		v, err := strconv.ParseUint(mm[1], 16, 64)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, v)
+	}
+	return all, nil
 }
