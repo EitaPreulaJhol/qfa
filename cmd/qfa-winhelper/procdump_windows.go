@@ -175,18 +175,35 @@ func modulesMain() int {
 	if err := enableDebug(); err != nil {
 		fmt.Fprintln(os.Stderr, "SeDebugPrivilege:", err)
 	}
+	l := drivers()
+	if len(l) == 0 {
+		fmt.Fprintln(os.Stderr, "EnumDeviceDrivers found nothing")
+		return 1
+	}
+	for _, d := range l {
+		fmt.Printf("%x\t%s\n", d.base, d.path)
+	}
+	return 0
+}
+
+type driver struct {
+	base uintptr
+	path string
+}
+
+// drivers are the kernel's modules, in the order they were loaded.
+func drivers() (out []driver) {
 	bases := make([]uintptr, 4096)
 	var need uint32
 	size := uint32(len(bases)) * uint32(unsafe.Sizeof(bases[0]))
-	if r, _, err := procEnumDrivers.Call(uintptr(unsafe.Pointer(&bases[0])), uintptr(size), uintptr(unsafe.Pointer(&need))); r == 0 {
-		fmt.Fprintln(os.Stderr, "EnumDeviceDrivers:", err)
-		return 1
+	if r, _, _ := procEnumDrivers.Call(uintptr(unsafe.Pointer(&bases[0])), uintptr(size), uintptr(unsafe.Pointer(&need))); r == 0 {
+		return nil
 	}
 	for _, b := range bases[:min(need, size)/uint32(unsafe.Sizeof(bases[0]))] {
 		var name [windows.MAX_PATH]uint16
 		if n, _, _ := procDriverFileW.Call(b, uintptr(unsafe.Pointer(&name[0])), uintptr(len(name))); n > 0 {
-			fmt.Printf("%x\t%s\n", b, windows.UTF16ToString(name[:]))
+			out = append(out, driver{b, windows.UTF16ToString(name[:])})
 		}
 	}
-	return 0
+	return out
 }

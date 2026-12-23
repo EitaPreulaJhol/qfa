@@ -184,6 +184,7 @@ type VM struct {
 	console *serial.Console
 	qga     *qga.Client
 	dbg     *Debugger
+	traceMu sync.Mutex    // win_trace: one at a time
 	userDbg bool          // dbg_user's port is in use
 	cdb     *cdb          // dbg_user on Windows
 	sk      *SecureKernel // where winload put securekernel.exe (seen by kd)

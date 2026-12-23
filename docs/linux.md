@@ -178,7 +178,8 @@ with times (`function_graph`), `functions` takes filter patterns, `events`
 tracepoints (`kmem:kmalloc`, `irq:*`) and `probes` kprobes in kprobe_events
 syntax (`p:open do_sys_openat2 dfd=%di`). It returns per-function (or
 per-event) counts and total time, and the raw trace. Kernels built by qfa
-have the function tracers in the baseline.
+have the function tracers in the baseline. For Windows guests there is
+[`win_trace`](windows.md#what-a-program-or-driver-does-win_trace).
 
 ## Code coverage and fuzzing support (KCOV)
 

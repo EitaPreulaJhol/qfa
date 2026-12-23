@@ -68,7 +68,8 @@ Typical loop:
  vm_fork clones a VM's current state into up to 8 VMs continuing from the same instant: try
  several hypotheses in parallel instead of restoring in series.
  fault_inject fails allocations/copies/functions to exercise error paths (sweep: every call
- one at a time); trace_run traces one command with ftrace and summarizes it; win_verifier
+ one at a time); trace_run traces one command with ftrace and summarizes it, win_trace one in
+ Windows with ETW (files, registry, system calls, pool, a driver's own events); win_verifier
  drives Driver Verifier (including low resources simulation).
  mem_diff shows what a command (or the time between snapshots) changed in guest memory.
  net_capture records a VM's traffic (pcap) from outside the guest and summarizes it.

@@ -63,7 +63,7 @@ func (m *Manager) TraceRun(ctx context.Context, id string, o TraceOptions) (*Tra
 		return nil, err
 	}
 	if vm.OS != "linux" {
-		return nil, errors.New("trace_run is for Linux guests")
+		return nil, errors.New("trace_run is for Linux guests; win_trace for Windows")
 	}
 	if o.Shell == "" {
 		return nil, errors.New("shell: the command to trace")

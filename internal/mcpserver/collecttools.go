@@ -63,6 +63,34 @@ type procStacksIn struct {
 	ModuleBuilds []string `json:"module_builds,omitempty" jsonschema:"Linux: module builds to resolve kernel frames with, as in crash_report"`
 }
 
+type winTraceIn struct {
+	VMID      string   `json:"vm_id" jsonschema:"VM id (Windows)"`
+	Shell     string   `json:"shell,omitempty" jsonschema:"the command to trace, run with cmd.exe /c; its processes and their children are shown"`
+	Seconds   int      `json:"seconds,omitempty" jsonschema:"instead of a command: trace what runs already for this long (with pids, names or all_processes; max 600)"`
+	Again     bool     `json:"again,omitempty" jsonschema:"no new trace: look at the last one again, with other all_processes, pids, names, match, failed_only, skip"`
+	Kernel    []string `json:"kernel,omitempty" jsonschema:"kernel events: process, thread, image (loads), syscall, file, registry, network, disk, memory (VirtualAlloc, hard page faults), dpc (DPCs and interrupts, with their routine and time), profile (samples of what runs), pool (kernel allocations by tag, and what was not freed), handle. Default, when there are no providers either: process, image, file, registry, network"`
+	Providers []string `json:"providers,omitempty" jsonschema:"event providers, NAME[:LEVEL[:KEYWORDS]]: a registered name (Microsoft-Windows-DNS-Client), a {GUID}, or *Name for a TraceLogging provider; level 1-5 (default 5), keywords such as 0x10 (default all)"`
+	Find      *string  `json:"find_providers,omitempty" jsonschema:"trace nothing, list the registered providers that match this regexp"`
+	Stacks    bool     `json:"stacks,omitempty" jsonschema:"record the kernel and user stack of each event and show the most frequent ones"`
+	All       bool     `json:"all_processes,omitempty" jsonschema:"show the events of all processes, not only the command's"`
+	PIDs      []int    `json:"pids,omitempty" jsonschema:"show these processes too (4: System, for what drivers do in their own threads)"`
+	Names     []string `json:"names,omitempty" jsonschema:"or processes of these names"`
+	Match     string   `json:"match,omitempty" jsonschema:"only events whose line in the trace matches this regexp (case ignored), in summary and stacks too"`
+	Failed    bool     `json:"failed_only,omitempty" jsonschema:"only operations that failed (system calls, files, registry)"`
+	Skip      int      `json:"skip,omitempty" jsonschema:"leave out this many events at the start of trace (next_skip of an earlier result)"`
+	KeepETL   bool     `json:"keep_etl,omitempty" jsonschema:"keep the .etl file as an artifact, for other tools"`
+	Note      string   `json:"note,omitempty" jsonschema:"what this trace is, kept with the artifact"`
+	MaxBytes  int      `json:"max_bytes,omitempty" jsonschema:"cap on the trace returned (default 32768, max 1 MiB)"`
+	MaxMB     int      `json:"max_mb,omitempty" jsonschema:"cap on the trace file in the guest (default 256, max 4096)"`
+	TimeoutS  int      `json:"timeout_s,omitempty" jsonschema:"the command is ended after this long (default 60, max 1800)"`
+	Wait      *int     `json:"wait,omitempty" jsonschema:"wait up to this many seconds (default 120, 0: return the task at once, max 600); then follow it with task_info"`
+}
+
+type winTraceOut struct {
+	Task      *vmm.Task `json:"task,omitempty"`
+	Providers []string  `json:"providers,omitempty"`
+}
+
 type moduleDumpIn struct {
 	VMID   string `json:"vm_id" jsonschema:"VM id"`
 	Module string `json:"module,omitempty" jsonschema:"the module: a file name (tcpip.sys, nt, e1000, libc.so.6, notepad.exe), a path, or an address in it, 0x... In a process an address outside of the modules dumps that memory region; without module, all the process's modules are compared and none is dumped"`
@@ -161,6 +189,25 @@ func (s *Server) registerCollect() {
 			}
 			r, err := s.mgr.ProcStacks(ctx, in.VMID, o)
 			return nil, r, err
+		})
+	addTool(s, &mcp.Tool{Name: "win_trace", Description: "What does this command do? Runs it in a Windows guest under Event Tracing for Windows and sums up its events, and those of its children: files, registry keys, network, image loads with paths, results and times; on request system calls (by name), kernel pool by tag with what was not freed, DPC and interrupt routines, handles, a CPU profile, and any provider's events, such as a driver's own (find_providers lists them). stacks shows where they come from, with symbols. failed_only is the quick way to why a program fails. Then again=true looks at the same trace in another way without running the command again. Needs nothing in the guest but the agent. Drivers' events from worker threads are System's: pids [4]. A task. For Linux: trace_run."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in winTraceIn) (*mcp.CallToolResult, winTraceOut, error) {
+			if in.Find != nil {
+				l, err := s.mgr.EventProviders(ctx, in.VMID, *in.Find)
+				return nil, winTraceOut{Providers: l}, err
+			}
+			t, err := s.mgr.WinTrace(ctx, in.VMID, vmm.WinTraceOptions{Shell: in.Shell, Seconds: min(max(in.Seconds, 0), 600), Again: in.Again, Kernel: in.Kernel, Providers: in.Providers,
+				Stacks: in.Stacks, All: in.All, PIDs: in.PIDs, Names: in.Names, Match: in.Match, Failed: in.Failed, Skip: max(in.Skip, 0), KeepETL: in.KeepETL, Note: in.Note,
+				MaxBytes: capInt(in.MaxBytes, 32<<10, 1<<20), MaxMB: capInt(in.MaxMB, 256, 4096), Timeout: time.Duration(capInt(in.TimeoutS, 60, 1800)) * time.Second})
+			if err != nil {
+				return nil, winTraceOut{}, err
+			}
+			wait := 120
+			if in.Wait != nil {
+				wait = collectWait(in.Wait)
+			}
+			t, err = s.waitTask(ctx, t, wait)
+			return nil, winTraceOut{Task: t}, err
 		})
 	addTool(s, &mcp.Tool{Name: "module_dump", Description: "Is this code what is on disk? Takes a loaded module out of memory (a Windows driver or nt, a Linux kernel module, a program or library of a process), compares its code and constants with its file, and keeps it as an artifact that disassemblers load. Lists every patch: address, function, the bytes before and after, and where a hook jumps to. What loading changes (relocations, imports, the kernel's own patching) is left out. For a process without module: checks all of its modules and lists executable memory outside of them (unpacked or injected code, JITs), which module=0x... then dumps. Kernel memory is read from outside the guest. A task."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in moduleDumpIn) (*mcp.CallToolResult, *vmm.Task, error) {

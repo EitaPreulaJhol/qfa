@@ -226,6 +226,64 @@ bin/qfa call dbg_detach '{"vm_id":"<id>"}'                    # the process runs
 - Snapshots, restores and `vm_fork` detach it. Protected processes cannot be
   debugged.
 
+## What a program or driver does: win_trace
+
+`win_trace` runs a command in the guest under Event Tracing for Windows and
+sums up what it and its children did. Nothing is installed in the guest.
+
+```sh
+bin/qfa call win_trace '{"vm_id":"<id>","shell":"C:\\app\\setup.exe /quiet"}'
+bin/qfa call win_trace '{"vm_id":"<id>","again":true,"failed_only":true}'     # why does it fail?
+bin/qfa call win_trace '{"vm_id":"<id>","again":true,"match":"File/Write.*\\.ini"}'
+```
+
+Without `kernel` or `providers` it records processes, image loads, files, the
+registry and the network, with paths, results and times. `summary` counts the
+events by kind, `trace` lists them:
+
+```
+58.118 cmd.exe(5324) 3320 Registry/QueryValue HKLM\...\Session Manager\ResourcePolicies 193us = OBJECT_NAME_NOT_FOUND
+```
+
+that is, milliseconds since the command started, process, thread, event, how
+long it took and, unless it succeeded, its status. The trace stays in the
+guest until the next one: `again=true` filters it in another way (`match`,
+`failed_only`, `pids`, `names`, `all_processes`, `skip`) without running the
+command again.
+
+`kernel` picks other kernel events:
+
+| | |
+|---|---|
+| `syscall` | system calls by name, with their status and time |
+| `pool` | kernel allocations by tag; `pool_left` is what the command's processes allocated and nobody freed before the trace ended |
+| `dpc` | DPCs and interrupts with their routine and time; they belong to no process, so give `all_processes` |
+| `handle`, `thread`, `disk`, `memory` | handles with their object, threads, disk transfers, `VirtualAlloc` and hard page faults |
+| `profile` | samples of the running code by function; needs a VM whose processor has performance counters, so not TCG or HVF |
+
+`providers` listens to event providers: registered ones by name
+(`find_providers` searches), any by GUID, and TraceLogging ones, which are
+not registered, as `*Name`. A level and keywords may follow:
+
+```sh
+bin/qfa call win_trace '{"vm_id":"<id>","find_providers":"dns"}'
+bin/qfa call win_trace '{"vm_id":"<id>","shell":"C:\\test.exe","providers":["*Contoso.MyDriver","Microsoft-Windows-DNS-Client:4"],"pids":[4]}'
+bin/qfa call win_trace '{"vm_id":"<id>","shell":"sc start mydrv","kernel":["pool"],"names":["System"],"match":"MyTg","stacks":true}'
+```
+
+What a driver does in system threads belongs to System, PID 4, not to the
+command; `other_processes` counts provider events that were left out for such
+a reason. `stacks=true` records each event's kernel and user stack and
+returns the most frequent, with symbols. `seconds` instead of `shell` watches
+what already runs.
+
+- Classic WPP messages (`DoTraceMessage`) show as raw data.
+- System calls are the busiest events by far: `lost_events` and a note say
+  when the trace could not keep up or reached `max_mb`.
+- `keep_etl=true` keeps the `.etl` file as an artifact. Windows Performance
+  Analyzer has no symbols for it, since the guest's image information was not
+  merged into it.
+
 ## Symbols
 
 kd's default symbol path is `srv*C:\qfa\sym*@SYMSRV@`: `@SYMSRV@` is an HTTP
