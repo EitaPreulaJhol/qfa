@@ -1,5 +1,5 @@
 // Command qfa-linhelper runs in Linux guests (proc_dump, fuzz_run, dbg_user,
-// mem_search, ioctl_send), needing nothing from them:
+// mem_search, ioctl_send, proc_stacks), needing nothing from them:
 //
 //	qfa-linhelper dump -pid N | -name NAME -out FILE [-mini]
 //	qfa-linhelper core DIR PID NAME < core   (kernel.core_pattern's handler)
@@ -7,6 +7,7 @@
 //	qfa-linhelper gdbserver PORT LOG ARG...  (dbg_user)
 //	qfa-linhelper memsearch PID NAME SPEC    (mem_search)
 //	qfa-linhelper ioctl < SPEC               (ioctl_send)
+//	qfa-linhelper stacks PID LIMIT [NAME]    (proc_stacks)
 //
 // and in the containers that build Windows drivers:
 //
@@ -39,6 +40,8 @@ func main() {
 		err = gdbserverMain(os.Args[2], os.Args[3], os.Args[4:])
 	case len(os.Args) == 5 && os.Args[1] == "memsearch":
 		err = memsearchMain(os.Args[2], os.Args[3], os.Args[4])
+	case len(os.Args) > 3 && os.Args[1] == "stacks":
+		err = stacksMain(os.Args[2], os.Args[3], strings.Join(os.Args[4:], " "))
 	case len(os.Args) == 2 && os.Args[1] == "ioctl":
 		err = ioctlMain()
 	case len(os.Args) == 2 && os.Args[1] == "ioctl-run":

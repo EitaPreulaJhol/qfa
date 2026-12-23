@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -51,6 +52,15 @@ type procDumpIn struct {
 	Mini bool   `json:"mini,omitempty" jsonschema:"a small dump: threads, stacks and data, without the contents of code and other read-only files (default: all its memory)"`
 	Note string `json:"note,omitempty" jsonschema:"a note kept with the dump"`
 	Wait *int   `json:"wait,omitempty" jsonschema:"wait up to this many seconds (default 30, 0: return the task at once, max 600); then follow it with task_info"`
+}
+
+type procStacksIn struct {
+	VMID         string   `json:"vm_id" jsonschema:"VM id"`
+	PID          int      `json:"pid,omitempty" jsonschema:"the process (on Linux a kernel thread too)"`
+	Name         string   `json:"name,omitempty" jsonschema:"or its name, when only one process has it"`
+	IntervalMS   *int     `json:"interval_ms,omitempty" jsonschema:"take a second sample this much later and tell which threads ran in between (default 1000, 0: one sample, max 60000)"`
+	Frames       int      `json:"frames,omitempty" jsonschema:"per stack (default 64, max 512)"`
+	ModuleBuilds []string `json:"module_builds,omitempty" jsonschema:"Linux: module builds to resolve kernel frames with, as in crash_report"`
 }
 
 type procCrashIn struct {
@@ -131,6 +141,15 @@ func (s *Server) registerCollect() {
 			}
 			t, err = s.waitTask(ctx, t, collectWait(in.Wait))
 			return nil, t, err
+		})
+	addTool(s, &mcp.Tool{Name: "proc_stacks", Description: "Why does this process hang? The stack of every thread of a guest process, with names and source lines where there are symbols, threads with the same stack together: what each waits in (system call and file, wait reason), the thread that has the lock it waits for, deadlocks, and whether it ran between two samples. On Linux the kernel stacks too, also of threads in uninterruptible sleep; on Windows those need kd (!process PID 17). The process stops for a moment only. Needs nothing in the guest but the agent; no debugger."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in procStacksIn) (*mcp.CallToolResult, *vmm.ProcStacks, error) {
+			o := vmm.ProcStacksOptions{PID: in.PID, Name: in.Name, Interval: time.Second, Frames: in.Frames, ModuleBuilds: in.ModuleBuilds}
+			if in.IntervalMS != nil {
+				o.Interval = time.Duration(min(max(*in.IntervalMS, 0), 60000)) * time.Millisecond
+			}
+			r, err := s.mgr.ProcStacks(ctx, in.VMID, o)
+			return nil, r, err
 		})
 	addTool(s, &mcp.Tool{Name: "proc_crash_dumps", Description: "Have the guest keep a dump of every user process that crashes (Linux: kernel.core_pattern, until it reboots; Windows: Windows Error Reporting's LocalDumps), or stop that. Returns the path to give guest_file_pull."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in procCrashIn) (*mcp.CallToolResult, *vmm.CrashDumps, error) {

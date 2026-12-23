@@ -112,6 +112,16 @@ func (f *File) directory() error {
 	return nil
 }
 
+// GUID is the PDB's, as in its path on a symbol server.
+func (f *File) GUID() string {
+	b, err := f.stream(1)
+	if err != nil || len(b) < 28 {
+		return ""
+	}
+	g := b[12:28]
+	return fmt.Sprintf("%08X%04X%04X%X", le.Uint32(g), le.Uint16(g[4:]), le.Uint16(g[6:]), g[8:])
+}
+
 func u32s(b []byte) []uint32 {
 	out := make([]uint32, len(b)/4)
 	for i := range out {

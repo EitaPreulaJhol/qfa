@@ -24,6 +24,9 @@ func open(t *testing.T) (*File, []byte) {
 // are llvm-objdump's and the lines llvm-symbolizer's.
 func TestLookup(t *testing.T) {
 	f, _ := open(t)
+	if g := f.GUID(); len(g) != 32 {
+		t.Errorf("GUID %q", g)
+	}
 	s, n := f.Find("entry", 10)
 	if n != 1 || s[0].RVA != 0x1000 || !s[0].Func || s[0].Size == 0 {
 		t.Fatalf("entry: %d %+v", n, s)

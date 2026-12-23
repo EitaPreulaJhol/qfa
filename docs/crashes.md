@@ -115,6 +115,41 @@ crashes, and returns the path to give `guest_file_pull`. On Linux it sets
 `kernel.core_pattern` until the guest reboots (cores are kept whatever
 `ulimit -c` says); on Windows, Windows Error Reporting's `LocalDumps`.
 
+## Why a process hangs: proc_stacks
+
+`proc_stacks` shows the stack of every thread of a guest process, by `pid` or
+`name`, without a debugger; the guest needs nothing but its agent. Threads with
+the same stack come as one entry, the rare ones first.
+
+```sh
+bin/qfa call proc_stacks '{"vm_id":"<id>","name":"nginx"}'
+```
+
+- `wait` is what a thread waits in or for (`read(fd 3: pipe:[6820])`, a
+  Windows wait reason), `waits_for` the thread that has the lock, and
+  `deadlocks` the threads that wait for each other in a circle.
+- `ran` tells whether the thread ran between two samples, `interval_ms`
+  (default 1000) apart. All false: it hangs. True with the same stack: it
+  spins, or wakes up now and then.
+- The process stops for some milliseconds while its stacks are walked.
+
+On Linux each thread has its kernel stack too, with source lines on a kernel
+built by qfa. Threads in uninterruptible sleep (state D) and kernel threads
+work as well. User stacks are walked with the programs' unwind tables, so
+programs built without frame pointers are fine; a caller that had to be found
+by its frame pointer is marked `[guessed caller]`. Names come from the symbol
+tables in the guest, including `/usr/lib/debug`; a function of a stripped
+library appears as `libc.so.6+0x9a5ae`. Lock owners are known for pthread
+mutexes, not for condition variables or a runtime's own locks (Go, Java).
+32-bit programs work too.
+
+On Windows the names come from the PDBs, through qfa's symbol cache, or from
+a PDB next to the program in the guest. Who has a lock is known for critical
+sections, mutexes, `SendMessage`, ALPC and COM, not for SRW locks. In 32-bit
+programs, callers of functions without a frame pointer can be missing. Kernel
+stacks need kd: `!process <pid> 17`. Of protected processes only the wait
+reasons are shown.
+
 ## Windows crash dumps (kd_dump)
 
 `kd_dump` has QEMU write a Windows crash dump of the target from outside the

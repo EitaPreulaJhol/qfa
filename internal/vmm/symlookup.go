@@ -110,25 +110,36 @@ func (m *Manager) SymLookup(ctx context.Context, o SymLookupOptions) (*SymLookup
 		return nil, fmt.Errorf("%s names no PDB (no CodeView record)", res.Module)
 	}
 	res.PDB = key
-	st, size, body := m.cfg.SymCache.Get(ctx, key)
-	if st != 200 {
-		return nil, fmt.Errorf("no symbols for %s: %s is not on the symbol server or cannot be fetched (status %d)", res.Module, key, st)
-	}
-	defer body.Close()
-	r, ok := body.(io.ReaderAt)
-	if !ok {
-		return nil, errors.New("the symbol cache's file cannot be read at random")
-	}
-	f, err := pdb.Open(r, size)
+	f, done, err := m.openPDB(ctx, key)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("no symbols for %s: %w", res.Module, err)
 	}
+	defer done()
 	res.Symbols = len(f.Symbols())
 	if o.Base != 0 {
 		res.Base = fmt.Sprintf("0x%x", o.Base)
 	}
 	lookupSymbols(f, o, res)
 	return res, nil
+}
+
+// openPDB opens a PDB of the symbol cache, which fetches it if need be.
+func (m *Manager) openPDB(ctx context.Context, key string) (*pdb.File, func(), error) {
+	st, size, body := m.cfg.SymCache.Get(ctx, key)
+	if st != 200 {
+		return nil, nil, fmt.Errorf("%s is not on the symbol server or cannot be fetched (status %d)", key, st)
+	}
+	r, ok := body.(io.ReaderAt)
+	if !ok {
+		body.Close()
+		return nil, nil, errors.New("the symbol cache's file cannot be read at random")
+	}
+	f, err := pdb.Open(r, size)
+	if err != nil {
+		body.Close()
+		return nil, nil, err
+	}
+	return f, func() { body.Close() }, nil
 }
 
 func lookupSymbols(f *pdb.File, o SymLookupOptions, res *SymLookupResult) {
