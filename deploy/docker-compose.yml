@@ -40,6 +40,7 @@ services:
       # Windows symbols: kd in debugger VMs fetches through qfa-server, which
       # keeps them in $QFA_ROOT/symcache. "off" serves only what is cached.
       QFA_SYM_UPSTREAM: ${QFA_SYM_UPSTREAM:-https://msdl.microsoft.com/download/symbols}
+      QFA_DEBUGINFOD_URLS: ${QFA_DEBUGINFOD_URLS:-}
       # Limits, VM lifetime and cleanup (see .env.example; empty: defaults).
       QFA_MAX_VMS: ${QFA_MAX_VMS:-}
       QFA_MAX_RAM_MIB: ${QFA_MAX_RAM_MIB:-}

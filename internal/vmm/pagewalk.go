@@ -16,7 +16,8 @@ import (
 // read from outside the guest. QEMU's memsave translates with a vCPU's
 // current page tables only, so the Secure Kernel's memory (VTL1) is
 // unreadable once the vCPU is back in VTL0; with VTL1's CR3 (dbg_registers
-// at a VTL1 breakpoint) it stays readable. 4-level paging (x86-64).
+// at a VTL1 breakpoint) it stays readable. x86-64, with 4 levels or, where the
+// CPU has LA57 and the guest uses it (Linux does), 5.
 
 const (
 	pteAddrMask = 0x000ffffffffff000
@@ -29,7 +30,7 @@ const (
 
 // PageWalkStep is one paging-structure entry.
 type PageWalkStep struct {
-	Level     string `json:"level"` // PML4E, PDPTE, PDE, PTE
+	Level     string `json:"level"` // PML5E, PML4E, PDPTE, PDE, PTE
 	Index     int    `json:"index"`
 	EntryAddr string `json:"entry_addr"` // physical
 	Entry     string `json:"entry"`
@@ -67,15 +68,16 @@ func (m *Manager) readPhys(ctx context.Context, vm *VM, pa uint64, n int) ([]byt
 	return b, err
 }
 
-// walk translates va with the page tables at cr3. read returns 8 bytes of
-// physical memory.
-func walk(cr3, va uint64, read func(pa uint64) (uint64, error)) (*PageWalk, error) {
+// walk translates va with the page tables at cr3, which have 4 levels or 5.
+// read returns 8 bytes of physical memory.
+func walk(cr3, va uint64, depth int, read func(pa uint64) (uint64, error)) (*PageWalk, error) {
 	w := &PageWalk{VA: fmt.Sprintf("0x%x", va), CR3: fmt.Sprintf("0x%x", cr3), Writable: true, User: true}
 	table := cr3 & pteAddrMask
 	levels := []struct {
 		name  string
 		shift uint
-	}{{"PML4E", 39}, {"PDPTE", 30}, {"PDE", 21}, {"PTE", 12}}
+	}{{"PML5E", 48}, {"PML4E", 39}, {"PDPTE", 30}, {"PDE", 21}, {"PTE", 12}}
+	levels = levels[len(levels)-depth:]
 	for i, l := range levels {
 		idx := int(va>>l.shift) & 0x1ff
 		ea := table + uint64(idx)*8
@@ -92,7 +94,7 @@ func walk(cr3, va uint64, read func(pa uint64) (uint64, error)) (*PageWalk, erro
 		w.User = w.User && e&pteUser != 0
 		w.NX = w.NX || e&pteNX != 0
 		last := i == len(levels)-1
-		if !last && e&ptePS != 0 && l.shift != 39 {
+		if !last && e&ptePS != 0 && l.shift < 39 {
 			size := uint64(1) << l.shift
 			w.PA = fmt.Sprintf("0x%x", (e&pteAddrMask&^(size-1))|va&(size-1))
 			w.PageSize = map[uint]string{30: "1G", 21: "2M"}[l.shift]
@@ -120,7 +122,15 @@ func (m *Manager) WalkPage(ctx context.Context, id string, cr3, va uint64, cpu i
 			return nil, err
 		}
 	}
-	return walk(cr3, va, func(pa uint64) (uint64, error) {
+	depth, err := m.pagingDepth(ctx, vm)
+	if err != nil {
+		return nil, err
+	}
+	return m.walkVM(ctx, vm, cr3, va, depth)
+}
+
+func (m *Manager) walkVM(ctx context.Context, vm *VM, cr3, va uint64, depth int) (*PageWalk, error) {
+	return walk(cr3, va, depth, func(pa uint64) (uint64, error) {
 		b, err := m.readPhys(ctx, vm, pa, 8)
 		if err != nil {
 			return 0, err
@@ -134,9 +144,17 @@ func (m *Manager) ReadVirtualCR3(ctx context.Context, id string, cr3, va uint64,
 	if n <= 0 || n > 1<<20 {
 		return nil, errors.New("len must be 1..1048576")
 	}
+	vm, err := m.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	depth, err := m.pagingDepth(ctx, vm)
+	if err != nil {
+		return nil, err
+	}
 	var out []byte
 	for n > 0 {
-		w, err := m.WalkPage(ctx, id, cr3, va, 0)
+		w, err := m.walkVM(ctx, vm, cr3, va, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -145,7 +163,6 @@ func (m *Manager) ReadVirtualCR3(ctx context.Context, id string, cr3, va uint64,
 		}
 		pa, _ := strconv.ParseUint(w.PA[2:], 16, 64)
 		chunk := min(n, int(0x1000-va&0xfff))
-		vm, _ := m.Get(id)
 		b, err := m.readPhys(ctx, vm, pa, chunk)
 		if err != nil {
 			return nil, err
@@ -171,14 +188,38 @@ func (m *Manager) cpuCR3(ctx context.Context, vm *VM, cpu int) (uint64, error) {
 	return all[cpu], nil
 }
 
-// allCR3 reads every vCPU's CR3.
-func (m *Manager) allCR3(ctx context.Context, vm *VM) (all []uint64, err error) {
+// registers reads every vCPU's registers, as the monitor prints them.
+func registers(ctx context.Context, vm *VM) (out string, err error) {
 	q, err := vm.QMP()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	var out string
-	if err := q.Execute(ctx, "human-monitor-command", map[string]any{"command-line": "info registers -a"}, &out); err != nil {
+	err = q.Execute(ctx, "human-monitor-command", map[string]any{"command-line": "info registers -a"}, &out)
+	return out, err
+}
+
+var hmpCR4Re = regexp.MustCompile(`\bCR4=([0-9a-fA-F]+)`)
+
+// pagingDepth is how many levels the guest's page tables have.
+func (m *Manager) pagingDepth(ctx context.Context, vm *VM) (int, error) {
+	out, err := registers(ctx, vm)
+	if err != nil {
+		return 0, err
+	}
+	return depthOf(out), nil
+}
+
+func depthOf(regs string) int {
+	if hexMatch(hmpCR4Re, regs)&(1<<12) != 0 { // LA57
+		return 5
+	}
+	return 4
+}
+
+// allCR3 reads every vCPU's CR3.
+func (m *Manager) allCR3(ctx context.Context, vm *VM) (all []uint64, err error) {
+	out, err := registers(ctx, vm)
+	if err != nil {
 		return nil, err
 	}
 	for _, mm := range hmpCR3Re.FindAllStringSubmatch(out, -1) {

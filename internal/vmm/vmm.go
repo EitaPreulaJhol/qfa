@@ -58,6 +58,9 @@ type Config struct {
 	// SymCache serves symbols to kd in debugger VMs (nil: kd uses
 	// Microsoft's symbol server directly).
 	SymCache *symcache.Cache
+	// Debuginfod servers for the symbols of distributions' kernels (none:
+	// those of the distributions; "off": fetch nothing).
+	Debuginfod []string
 	// Limits bound the VMs' resources and lifetime.
 	Limits Limits
 }
@@ -221,8 +224,9 @@ type Manager struct {
 	// imgMu serializes changes to the images directory (images.go).
 	imgMu sync.Mutex
 	// store: the last Storage measurement.
-	storeMu sync.Mutex
-	store   *Storage
+	storeMu     sync.Mutex
+	debuginfoMu sync.Mutex // one kernel's symbols at a time
+	store       *Storage
 	// tasks: long operations (tasks.go); metrics: usage history
 	// (metrics.go); backupSem: one backup or restore at a time.
 	tasks     taskBook
@@ -1342,6 +1346,9 @@ var crashPatterns = []struct {
 }
 
 func (vm *VM) onSerialLine(line string, end int64) {
+	if strings.Contains(line, "---[ end ") {
+		return // repeats what the report began with
+	}
 	for _, p := range crashPatterns {
 		if p.re.MatchString(line) {
 			cur := end - int64(len(line)) - 1

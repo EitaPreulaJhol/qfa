@@ -65,6 +65,20 @@ type procStacksIn struct {
 	ModuleBuilds []string `json:"module_builds,omitempty" jsonschema:"Linux: module builds to resolve kernel frames with, as in crash_report"`
 }
 
+type kernelSymbolsIn struct {
+	VMID    string `json:"vm_id,omitempty" jsonschema:"VM id (Linux) whose running kernel's symbols to fetch"`
+	BuildID string `json:"build_id,omitempty" jsonschema:"the kernel's GNU build ID, for a guest without an agent (default: the guest is asked)"`
+	List    bool   `json:"list,omitempty" jsonschema:"only list the kernel symbols that are here"`
+	Remove  string `json:"remove,omitempty" jsonschema:"delete these symbols (the kernel_build of a listed one)"`
+	Wait    *int   `json:"wait,omitempty" jsonschema:"wait up to this many seconds (default 300, 0: return the task at once, max 600); then follow it with task_info"`
+}
+
+type kernelSymbolsOut struct {
+	Task    *vmm.Task           `json:"task,omitempty"`
+	Symbols []vmm.KernelSymbols `json:"symbols,omitempty"`
+	OK      bool                `json:"ok,omitempty"`
+}
+
 type bpfRunIn struct {
 	VMID     string `json:"vm_id" jsonschema:"VM id (Linux)"`
 	Program  string `json:"program,omitempty" jsonschema:"the program, in bpftrace's language, e.g. kprobe:vfs_read /TRACED/ { @[kstack(5)] = count(); }. TRACED is true for the command in shell and all its children"`
@@ -211,6 +225,37 @@ func (s *Server) registerCollect() {
 			}
 			r, err := s.mgr.ProcStacks(ctx, in.VMID, o)
 			return nil, r, err
+		})
+	addTool(s, &mcp.Tool{Name: "kernel_symbols", Description: "Fetch the vmlinux with debug information of the kernel a Linux VM runs when qfa did not build it (vm_quick_create, cloud images, installed systems): from debuginfod servers by build ID, or the debug package of Debian or Ubuntu; 300 MB to 2 GB, a minute or more, once per kernel. From then on dbg_attach (names, types, source lines, KASLR undone), dbg_trace, linux_dump, mem_analyze and crash_report use it for every VM that runs that kernel, recognized by its memory. list shows what is here, remove deletes. A task."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in kernelSymbolsIn) (*mcp.CallToolResult, kernelSymbolsOut, error) {
+			n := 0
+			for _, x := range []bool{in.VMID != "", in.List, in.Remove != ""} {
+				if x {
+					n++
+				}
+			}
+			switch {
+			case n != 1:
+				return nil, kernelSymbolsOut{}, errors.New("give one of vm_id, list and remove")
+			case in.List:
+				return nil, kernelSymbolsOut{Symbols: s.mgr.KernelSymbolsList(), OK: true}, nil
+			case in.Remove != "":
+				err := adminOnly(ctx, "delete kernel symbols, which all users share")
+				if err == nil {
+					err = s.mgr.RemoveKernelSymbols(in.Remove)
+				}
+				return nil, kernelSymbolsOut{OK: err == nil}, err
+			}
+			t, err := s.mgr.FetchKernelSymbols(ctx, in.VMID, vmm.KernelSymbolsOptions{BuildID: strings.ToLower(in.BuildID)})
+			if err != nil {
+				return nil, kernelSymbolsOut{}, err
+			}
+			wait := 300
+			if in.Wait != nil {
+				wait = collectWait(in.Wait)
+			}
+			t, err = s.waitTask(ctx, t, wait)
+			return nil, kernelSymbolsOut{Task: t}, err
 		})
 	addTool(s, &mcp.Tool{Name: "bpf_run", Description: "Ask a running Linux kernel anything: runs a bpftrace program in the guest around a command, or for some seconds, and returns its maps as structured data (counts, histograms, stacks as lists, largest first), what it printed, and the command's result. For questions trace_run cannot answer: arguments and return values, latency histograms, who calls what with which stack, user-space functions (uprobe), CPU profiles (profile:hz:99). Write TRACED in a filter to see only the command and its children: tracepoint:syscalls:sys_enter_openat /TRACED/ { @[str(args.filename)] = count(); }. list shows the probes there are. Needs bpftrace in the guest (install=true) and a kernel with BPF: distributions' and those qfa builds. A task."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in bpfRunIn) (*mcp.CallToolResult, bpfRunOut, error) {

@@ -121,7 +121,7 @@ func main() {
 		log.Error("limits", "err", err)
 		os.Exit(1)
 	}
-	mgr, err := vmm.New(vmm.Config{Root: *root, QemuImage: *qemuImage, BuildImage: *buildImage, Runtime: vms, Native: qemu, Log: log, SymCache: syms, Limits: lim})
+	mgr, err := vmm.New(vmm.Config{Root: *root, QemuImage: *qemuImage, BuildImage: *buildImage, Runtime: vms, Native: qemu, Log: log, SymCache: syms, Debuginfod: strings.Fields(env("QFA_DEBUGINFOD_URLS", "")), Limits: lim})
 	if err != nil {
 		log.Error("vmm", "err", err)
 		os.Exit(1)

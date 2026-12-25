@@ -420,12 +420,13 @@ func (m *Manager) linuxCrash(ctx context.Context, vm *VM, ev events.Event, o Cra
 			r.OtherStacks[l] = p.stacks[l]
 		}
 	}
-	if vm.Kernel == "" {
-		r.Notes = append(r.Notes, "the VM runs a distro kernel: frames are not resolved to source lines (boot a qfa kernel build for that)")
+	kernel, err := m.kernelFor(ctx, vm, "", false)
+	if err != nil {
+		r.Notes = append(r.Notes, "frames are not resolved to source lines: "+err.Error())
 		r.Stack, r.Culprit = stack, p.culprit
 		return nil
 	}
-	sym := &symbolizer{m: m, kernel: vm.Kernel, modBuilds: o.ModuleBuilds}
+	sym := &symbolizer{m: m, kernel: kernel.ID, modBuilds: o.ModuleBuilds}
 	actx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	all := append([]CrashFrame(nil), stack...)
@@ -502,7 +503,7 @@ type symbolizer struct {
 }
 
 func (s *symbolizer) kdir() string {
-	return filepath.Join(s.m.cfg.Root, "artifacts", "kernels", s.kernel)
+	return s.m.kernelDir(s.kernel)
 }
 
 func (s *symbolizer) loadSysmap() {

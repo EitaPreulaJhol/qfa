@@ -236,6 +236,7 @@ var storageKinds = []struct{ kind, dir, note string }{
 	{"Artifacts", "artifacts", "build outputs: kernels, modules, QEMU builds"},
 	{"Download cache", "cache", "installers fetched for ISO deploys"},
 	{"Symbols", "symcache", "Windows symbol cache"},
+	{"Kernel symbols", "debuginfo", "of Linux distributions' kernels"},
 	{"Workspaces", "ws", "source trees"},
 	{"Forks and bisections", "forks", "fork state, bisection runs"},
 }

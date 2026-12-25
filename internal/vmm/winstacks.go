@@ -59,7 +59,7 @@ func (k *kernelMemory) phys(pa uint64, n int) ([]byte, error) {
 
 // translate finds where the page of va is.
 func (k *kernelMemory) translate(va uint64) (uint64, error) {
-	w, err := walk(k.cr3, va, func(pa uint64) (uint64, error) {
+	w, err := walk(k.cr3, va, 4, func(pa uint64) (uint64, error) {
 		t, ok := k.tables[pa&^0xfff]
 		if !ok {
 			var err error

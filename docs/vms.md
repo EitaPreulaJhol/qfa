@@ -165,7 +165,8 @@ none.
 
 `gc` frees disk: builds (kernels, modules, drivers, QEMU) and bisections
 finished more than `older_than` ago (default `QFA_GC_AGE`, 7d), and object
-directories no remaining build uses. It keeps builds a VM boots or runs
+directories no remaining build uses, and kernel symbols (`kernel_symbols`)
+unused for as long. It keeps builds a VM boots or runs
 on, modules' kernels, running work, and the latest successful build of
 each source tree and configuration. It is a dry run unless
 `dry_run=false`. The server runs it every `QFA_GC_INTERVAL` (6h) and when

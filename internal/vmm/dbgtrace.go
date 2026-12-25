@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -172,15 +173,27 @@ func (m *Manager) trace(ctx context.Context, vm *VM, o DebugTraceOptions, t *Tas
 
 	// Without vmlinux gdb knows no names: resolve them before it halts the
 	// guest, whose agent has to answer.
-	symbols := !o.noSymbols && (vm.Kernel != "" || o.KernelBuild != "")
 	names := &guestNames{m: m, vm: vm}
+	symbols, inKernel := false, func(string) bool { return true }
+	if !o.noSymbols {
+		k, err := m.kernelFor(ctx, vm, o.KernelBuild, true)
+		if err != nil && (o.KernelBuild != "" || vm.Kernel != "") {
+			return nil, err
+		}
+		if symbols = err == nil; symbols && k.Distro {
+			// Its modules' names are only in the guest.
+			s := &symbolizer{m: m, kernel: k.ID}
+			s.loadSysmap()
+			inKernel = func(name string) bool { _, ok := s.sysmap[name]; return ok || !symbolRe.MatchString(name) }
+		}
+	}
 	where := make([]string, len(o.Points))
 	for i, p := range o.Points {
 		addr := strings.TrimPrefix(p.Location, "*")
 		switch {
 		case strings.HasPrefix(addr, "0x") && hexAddrRe.MatchString(addr):
 			where[i] = "*" + addr
-		case symbols:
+		case symbols && inKernel(p.Location):
 			where[i] = p.Location
 		default:
 			va, err := names.addr(ctx, p.Location)
@@ -511,9 +524,17 @@ func (m *Manager) finishTrace(ctx context.Context, vm *VM, o DebugTraceOptions, 
 	}); err != nil {
 		return err
 	}
-	if !symbols && len(addrs) > 0 {
-		if err := names.resolve(ctx, addrs); err != nil {
+	unnamed := map[string]string{} // with symbols: modules'
+	for a, n := range addrs {
+		if !symbols || n == "" || n == "??" {
+			unnamed[a] = ""
+		}
+	}
+	if len(unnamed) > 0 {
+		if err := names.resolve(ctx, unnamed); err != nil {
 			res.Notes = append(res.Notes, "callers not named: "+err.Error())
+		} else {
+			maps.Copy(addrs, unnamed)
 		}
 	}
 	for i, c := range counts {
@@ -553,6 +574,9 @@ func (m *Manager) finishTrace(ctx context.Context, vm *VM, o DebugTraceOptions, 
 	res.Artifacts = []Artifact{*a}
 	return nil
 }
+
+// symbolRe matches a plain name, which file:line and name+offset are not.
+var symbolRe = regexp.MustCompile(`^[A-Za-z_][\w.]*$`)
 
 // guestNames resolves kernel symbols of a guest gdb has no symbols for:
 // with /proc/kallsyms on Linux, the modules' PDBs on Windows.

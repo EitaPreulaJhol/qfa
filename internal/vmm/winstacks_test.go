@@ -15,7 +15,7 @@ func TestTransition(t *testing.T) {
 		{0x12345000 | 0x80, 0, false},          // in the page file
 		{0, 0, false},
 	} {
-		w, err := walk(0x1000, 0xffff800000000000, func(pa uint64) (uint64, error) {
+		w, err := walk(0x1000, 0xffff800000000000, 4, func(pa uint64) (uint64, error) {
 			if pa&^0xfff == 0x4000 {
 				return c.pte, nil
 			}

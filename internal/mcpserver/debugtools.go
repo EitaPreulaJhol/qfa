@@ -17,7 +17,7 @@ import (
 
 type dbgAttachIn struct {
 	VMID         string   `json:"vm_id" jsonschema:"VM id"`
-	KernelBuild  string   `json:"kernel_build,omitempty" jsonschema:"kernel build whose vmlinux to load (default: the build the VM booted; distro kernels get no symbols)"`
+	KernelBuild  string   `json:"kernel_build,omitempty" jsonschema:"kernel build whose vmlinux to load (default: the build the VM booted, or its distribution's kernel if kernel_symbols fetched it)"`
 	ModuleBuilds []string `json:"module_builds,omitempty" jsonschema:"module build ids whose .ko symbols lx-symbols should load (also for modules loaded later)"`
 }
 
@@ -247,7 +247,7 @@ type linuxDumpIn struct {
 }
 
 func (s *Server) registerLinuxDump() {
-	addTool(s, &mcp.Tool{Name: "linux_dump", Description: "Linux crash dump analysis: QEMU writes an ELF dump of the VM's memory (taken from outside the guest; works on a panicked or hung VM, no kdump needed) and qfa analyzes it on the host with crash and/or drgn against the kernel build's vmlinux. The dump is kept, so follow-up calls reuse it (pass new=true for a fresh one) while the VM is restored or keeps running. Needs a VM booted from a qfa kernel build; builds made by this qfa version carry VMCOREINFO in the dump (CONFIG_FW_CFG_SYSFS)."},
+	addTool(s, &mcp.Tool{Name: "linux_dump", Description: "Linux crash dump analysis: QEMU writes an ELF dump of the VM's memory (taken from outside the guest; works on a panicked or hung VM, no kdump needed) and qfa analyzes it on the host with crash and/or drgn against the kernel build's vmlinux. The dump is kept, so follow-up calls reuse it (pass new=true for a fresh one) while the VM is restored or keeps running. Needs a VM booted from a qfa kernel build, or kernel_symbols for a distribution's kernel; builds made by this qfa version carry VMCOREINFO in the dump (CONFIG_FW_CFG_SYSFS)."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in linuxDumpIn) (*mcp.CallToolResult, *vmm.LinuxDumpResult, error) {
 			var dirs, srcs []string
 			for _, id := range in.ModuleBuilds {

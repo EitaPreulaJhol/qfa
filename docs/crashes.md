@@ -233,7 +233,8 @@ blames the wrong code (e.g. `nt!KiCheckStall`): read the frame below
 4 GB, from outside the guest: no kdump, works on a panicked or wedged VM) and
 analyzes it inside qfa-server with [crash](https://github.com/crash-utility/crash)
 9 and [drgn](https://github.com/osandov/drgn), against the kernel build's
-`vmlinux` and the `.ko` files of `module_builds`. The dump is kept in the VM's
+`vmlinux` (or a distribution's kernel's, from
+[kernel_symbols](linux.md#symbols-of-a-distributions-kernel-kernel_symbols)) and the `.ko` files of `module_builds`. The dump is kept in the VM's
 run dir, so follow-up calls take ~6 s and the VM may be restored meanwhile
 (`new: true` takes another).
 

@@ -36,7 +36,7 @@ type Options struct {
 
 // Item is something removed (or that would be).
 type Item struct {
-	Kind   string `json:"kind"` // kernel | module | windriver | qemu | objdir | bisect | orphan_vm_dir
+	Kind   string `json:"kind"` // kernel | module | windriver | qemu | objdir | bisect | kernel_symbols | orphan_vm_dir
 	ID     string `json:"id"`
 	Path   string `json:"path"`
 	Bytes  int64  `json:"bytes"`
@@ -216,6 +216,17 @@ func (c *Collector) Run(ctx context.Context, o Options) (*Report, error) {
 		p := c.Bis.Dir(b.ID)
 		it := Item{Kind: "bisect", ID: b.ID, Path: p, Bytes: du(p), Reason: fmt.Sprintf("bisection %s, finished %s ago", b.State, now.Sub(end).Round(time.Hour))}
 		c.remove(rep, it, o.DryRun, func() error { return c.Bis.Remove(b.ID) })
+	}
+
+	// Symbols of distributions' kernels, which can be fetched again.
+	for _, k := range c.Mgr.KernelSymbolsList() {
+		if k.Used.After(cutoff) {
+			keep("recent")
+			continue
+		}
+		p := filepath.Dir(k.Path)
+		it := Item{Kind: "kernel_symbols", ID: k.ID, Path: p, Bytes: du(p), Reason: fmt.Sprintf("symbols of %s, last used %s ago", k.Release, now.Sub(k.Used).Round(time.Hour))}
+		c.remove(rep, it, o.DryRun, func() error { return c.Mgr.RemoveKernelSymbols(k.ID) })
 	}
 
 	// VM directories without a VM (a failed removal, a container deleted

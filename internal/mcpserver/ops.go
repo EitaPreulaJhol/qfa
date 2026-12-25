@@ -92,7 +92,7 @@ func (s *Server) registerOps() {
 			return nil, out, nil
 		})
 
-	addTool(s, &mcp.Tool{Name: "gc", Description: "Free disk space: removes builds (kernels, modules, drivers, QEMU) and bisections that finished more than older_than ago, and the object directories no remaining build uses. Keeps builds a VM boots or runs on, running builds and bisections, modules' kernels, and the latest successful build of each source tree and configuration (the next build reuses it). VM directories without a VM are only reported. Dry run by default.", Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)}},
+	addTool(s, &mcp.Tool{Name: "gc", Description: "Free disk space: removes builds (kernels, modules, drivers, QEMU) and bisections that finished more than older_than ago, kernel_symbols unused for as long, and the object directories no remaining build uses. Keeps builds a VM boots or runs on, running builds and bisections, modules' kernels, and the latest successful build of each source tree and configuration (the next build reuses it). VM directories without a VM are only reported. Dry run by default.", Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)}},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in gcIn) (*mcp.CallToolResult, *gc.Report, error) {
 			if s.GC == nil {
 				return nil, nil, fmt.Errorf("gc is not configured on this server")

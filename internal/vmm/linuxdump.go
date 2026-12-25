@@ -77,19 +77,12 @@ func (m *Manager) LinuxDump(ctx context.Context, id string, o LinuxDumpOptions) 
 	if vm.OS == "windows" {
 		return nil, errors.New("Windows VM: use kd_dump")
 	}
-	if o.KernelBuild == "" {
-		o.KernelBuild = vm.Kernel
+	kernel, err := m.kernelFor(ctx, vm, o.KernelBuild, false)
+	if err != nil {
+		return nil, err
 	}
-	if o.KernelBuild == "" {
-		return nil, errors.New("the VM runs a distro kernel: pass kernel_build (a qfa kernel build with vmlinux), or boot one of your builds")
-	}
-	if !kernelBuildRe.MatchString(o.KernelBuild) {
-		return nil, fmt.Errorf("invalid kernel build id %q", o.KernelBuild)
-	}
-	vmlinux := filepath.Join(m.cfg.Root, "artifacts", "kernels", o.KernelBuild, "vmlinux")
-	if _, err := os.Stat(vmlinux); err != nil {
-		return nil, fmt.Errorf("kernel build %s has no vmlinux", o.KernelBuild)
-	}
+	o.KernelBuild = kernel.ID
+	vmlinux := kernel.vmlinux()
 	if o.MaxBytes <= 0 {
 		o.MaxBytes = 64 << 10
 	}
@@ -153,7 +146,13 @@ func (m *Manager) LinuxDump(ctx context.Context, id string, o LinuxDumpOptions) 
 		res.Outputs = outs
 	}
 	if o.Drgn != "" {
-		out, err := runDrgn(actx, vm.RunDir(), vmlinux, dump, mods, o.Drgn, o.MaxBytes)
+		script := filepath.Join(vm.RunDir(), "qfa_drgn_script.py")
+		if err := os.WriteFile(script, []byte(o.Drgn), 0o644); err != nil {
+			return nil, err
+		}
+		// What drgn imports by itself only when it is interactive. Errors
+		// keep the script's own line numbers.
+		out, err := runDrgn(actx, vm.RunDir(), vmlinux, dump, mods, fmt.Sprintf(drgnPrelude, script), o.MaxBytes)
 		res.Drgn = out
 		if err != nil {
 			res.Message = strings.TrimSpace(res.Message + "\ndrgn: " + err.Error())
@@ -233,6 +232,13 @@ func probeDump(ctx context.Context, runDir, vmlinux, dump string, mods []string)
 	}
 	return pre, fault
 }
+
+const drgnPrelude = `import drgn
+from drgn import *
+from drgn.helpers.common import *
+from drgn.helpers.linux import *
+exec(compile(open(%[1]q).read(), "script", "exec"))
+`
 
 const probeScript = `
 import re

@@ -42,6 +42,42 @@ bin/qfa call dbg_backtrace '{"vm_id":"<id>"}'
 bin/qfa call dbg_command '{"vm_id":"<id>","command":"next"}'
 ```
 
+## Symbols of a distribution's kernel: kernel_symbols
+
+VMs made by `vm_quick_create`, cloud images and installed systems run their
+distribution's kernel, whose `vmlinux` with debug information is elsewhere.
+`kernel_symbols` fetches it:
+
+```sh
+bin/qfa call kernel_symbols '{"vm_id":"<id>"}'
+#  -> kernel_build: "02630f13", kaslr_offset: "0x1200000", source: https://security.debian.org/...
+bin/qfa call dbg_attach '{"vm_id":"<id>"}'       # names, types, source lines
+bin/qfa call kernel_symbols '{"list":true}'      # what is here; remove deletes one
+```
+
+It asks debuginfod servers for the kernel's build ID (the distribution's, then
+elfutils', which asks others), then looks for the debug package of Debian
+(its archives, then snapshot.debian.org) or Ubuntu (Launchpad). Only a
+`vmlinux` with the very build ID is taken. That is 300 MB to 2 GB to download,
+once per kernel; `gc` removes what was not used for its `older_than`.
+
+From then on `dbg_attach`, `dbg_trace`, `linux_dump`, `mem_analyze` and
+`crash_report` use it by themselves for every VM that runs that kernel. They
+recognize it in the guest's memory, build ID and KASLR offset, so this works
+for a guest that hangs or panicked, too. For one without an agent, tell
+`kernel_symbols` the `build_id`: only the debuginfod servers are asked then, as
+the package's name is not known. A VM with an agent and the same kernel can
+fetch it for all.
+
+- Modules have no symbols in gdb and crash. `dbg_trace` finds their functions
+  in the guest's `/proc/kallsyms`.
+- The kernel's source is not fetched: lines have a file and a number.
+- Volatility (`mem_analyze`) finds nothing in guests with 5-level page tables,
+  which Linux uses on CPUs that have LA57, TCG's among them: `no5lvl` on the
+  kernel's command line turns them off.
+- `QFA_DEBUGINFOD_URLS` replaces the debuginfod servers (separated by spaces);
+  `off` fetches nothing.
+
 ## Debugging a process: dbg_user
 
 `dbg_user` puts gdb on one process of a Linux guest instead of its kernel;

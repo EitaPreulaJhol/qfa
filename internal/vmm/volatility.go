@@ -37,6 +37,7 @@ type VolResult struct {
 	Symbols     string        `json:"symbols,omitempty"`
 	Outputs     []CrashOutput `json:"outputs"`
 	Message     string        `json:"message,omitempty"`
+	Note        string        `json:"note,omitempty"`
 }
 
 var (
@@ -98,21 +99,20 @@ func (m *Manager) Volatility(ctx context.Context, id string, o VolOptions) (*Vol
 		args = append(args, "-s", filepath.Join(volDir, "symbols"))
 		res.Symbols = "Microsoft symbol server (cached in " + filepath.Join(volDir, "cache", "symbols") + ")"
 	} else {
-		if o.KernelBuild == "" {
-			o.KernelBuild = vm.Kernel
+		kernel, err := m.kernelFor(ctx, vm, o.KernelBuild, false)
+		if err != nil {
+			return nil, err
 		}
-		if o.KernelBuild == "" {
-			return nil, errors.New("the VM runs a distro kernel: pass kernel_build (a qfa kernel build with vmlinux), or boot one of your builds")
-		}
-		if !kernelBuildRe.MatchString(o.KernelBuild) {
-			return nil, fmt.Errorf("invalid kernel build id %q", o.KernelBuild)
-		}
+		o.KernelBuild = kernel.ID
 		symDir, err := m.linuxISF(ctx, o.KernelBuild)
 		if err != nil {
 			return nil, err
 		}
 		args = append(args, "--offline", "-s", symDir)
 		res.Symbols = "kernel build " + o.KernelBuild + " (dwarf2json)"
+		if n, err := m.pagingDepth(ctx, vm); err == nil && n == 5 {
+			res.Note = "this guest's page tables have 5 levels, which Volatility cannot follow: expect empty results. Boot it with no5lvl on its kernel's command line, or use linux_dump"
+		}
 	}
 	dump := ""
 	if !o.New {
@@ -177,7 +177,7 @@ func (w *capWriter) Write(p []byte) (int, error) {
 // generating its ISF from vmlinux and System.map with dwarf2json the first
 // time (a minute or two for a debug kernel).
 func (m *Manager) linuxISF(ctx context.Context, build string) (string, error) {
-	kdir := filepath.Join(m.cfg.Root, "artifacts", "kernels", build)
+	kdir := m.kernelDir(build)
 	symDir := filepath.Join(kdir, "volatility")
 	isf := filepath.Join(symDir, "linux", "vmlinux-"+build+".json.gz")
 	if _, err := os.Stat(isf); err == nil {

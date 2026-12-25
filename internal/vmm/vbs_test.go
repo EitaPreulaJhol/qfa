@@ -52,16 +52,20 @@ func TestWalk(t *testing.T) {
 	mem[0x3000+i2*8] = 0x4000 | 0x3
 	mem[0x4000+i1*8] = 0x8000000000777000 | 0x1 // read-only, NX
 	read := func(pa uint64) (uint64, error) { return mem[pa], nil }
-	w, err := walk(0x1002, va, read) // PCID bits in CR3 are ignored
+	w, err := walk(0x1002, va, 4, read) // PCID bits in CR3 are ignored
 	if err != nil || w.PA != "0x7777f0" || w.PageSize != "4K" || w.Writable || !w.NX || len(w.Steps) != 4 {
 		t.Fatalf("4K: %+v %v", w, err)
 	}
+	mem[0x9000+(va>>48&0x1ff)*8] = 0x1000 | 0x3
+	if w, err := walk(0x9000, va, 5, read); err != nil || w.PA != "0x7777f0" || len(w.Steps) != 5 || w.Steps[0].Level != "PML5E" {
+		t.Fatalf("5 levels: %+v %v", w, err)
+	}
 	mem[0x3000+i2*8] = 0x40000000 | 0x83 // 2M page
-	if w, _ := walk(0x1000, va, read); w.PA != fmt.Sprintf("0x%x", 0x40000000|va&0x1fffff) || w.PageSize != "2M" || !w.Writable {
+	if w, _ := walk(0x1000, va, 4, read); w.PA != fmt.Sprintf("0x%x", 0x40000000|va&0x1fffff) || w.PageSize != "2M" || !w.Writable {
 		t.Fatalf("2M: %+v", w)
 	}
 	delete(mem, 0x2000+i3*8)
-	if w, _ := walk(0x1000, va, read); w.PA != "" || w.Fault != "PDPTE not present" {
+	if w, _ := walk(0x1000, va, 4, read); w.PA != "" || w.Fault != "PDPTE not present" {
 		t.Fatalf("fault: %+v", w)
 	}
 }
@@ -79,6 +83,9 @@ func TestHMPCR3(t *testing.T) {
 	out := "CPU#0\nRAX=0 RBX=0\nCR0=80010031 CR2=000002f648912030 CR3=0000000100fc5000 CR4=000422e0\n" +
 		"CPU#1\nCR0=80010031 CR2=000001d2048b4000 CR3=0000000114736000 CR4=000422e0\n"
 	all := hmpCR3Re.FindAllStringSubmatch(out, -1)
+	if depthOf(out) != 4 || depthOf("CR3=0000000114736000 CR4=00771ef0") != 5 {
+		t.Error("the page tables' depth")
+	}
 	if len(all) != 2 || all[0][1] != "0000000100fc5000" || all[1][1] != "0000000114736000" {
 		t.Fatalf("got %v", all)
 	}

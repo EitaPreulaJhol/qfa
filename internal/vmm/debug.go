@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"qfa/internal/debuginfo"
 	"qfa/internal/events"
 	"qfa/internal/gdbmi"
 )
@@ -145,19 +146,14 @@ func (m *Manager) DebugAttach(ctx context.Context, id string, o AttachOptions) (
 	if _, err := vm.QMP(); err != nil {
 		return nil, err
 	}
-	if o.KernelBuild == "" {
-		o.KernelBuild = vm.Kernel
-	}
 	var kdir string
-	if o.KernelBuild != "" {
-		if !kernelBuildRe.MatchString(o.KernelBuild) {
-			return nil, fmt.Errorf("invalid kernel build id %q", o.KernelBuild)
-		}
-		kdir = filepath.Join(m.cfg.Root, "artifacts", "kernels", o.KernelBuild)
-		if _, err := os.Stat(filepath.Join(kdir, "vmlinux")); err != nil {
-			return nil, fmt.Errorf("kernel build %s has no vmlinux", o.KernelBuild)
-		}
+	kernel, err := m.kernelFor(ctx, vm, o.KernelBuild, true)
+	if err == nil {
+		o.KernelBuild, kdir = kernel.ID, kernel.Dir
+	} else if o.KernelBuild != "" || vm.Kernel != "" {
+		return nil, err
 	}
+	noSymbols := err
 	self, err := selfPath()
 	if err != nil {
 		return nil, err
@@ -181,6 +177,9 @@ func (m *Manager) DebugAttach(ctx context.Context, id string, o AttachOptions) (
 		return nil, err
 	}
 	var msgs strings.Builder
+	if noSymbols != nil && vm.OS != "windows" {
+		msgs.WriteString("no symbols: " + noSymbols.Error() + "\n")
+	}
 	run := func(cmd string, console bool) error {
 		var out string
 		var err error
@@ -197,7 +196,14 @@ func (m *Manager) DebugAttach(ctx context.Context, id string, o AttachOptions) (
 			return fail(err)
 		}
 		var ge *gdbmi.Error
-		if err := run("-file-exec-and-symbols "+gdbmi.Quote(filepath.Join(kdir, "vmlinux")), false); errors.As(err, &ge) {
+		load, console := "-file-exec-and-symbols "+gdbmi.Quote(kernel.vmlinux()), false
+		if kernel.Distro {
+			load, console = fmt.Sprintf("add-symbol-file %s -o 0x%x", kernel.vmlinux(), kernel.Offset), true
+			if kernel.perCPU {
+				load += " -s " + debuginfo.PerCPUSection + " 0"
+			}
+		}
+		if err := run(load, console); errors.As(err, &ge) {
 			// A gdb built without ELF (MacPorts' without +multiarch): still good for registers,
 			// memory and addresses.
 			msgs.WriteString("warning: no symbols, this gdb cannot read the kernel's vmlinux: " + ge.Msg + "\n")
