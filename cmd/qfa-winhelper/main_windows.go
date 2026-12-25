@@ -121,6 +121,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "procdump" {
 		os.Exit(procdumpMain(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "vbs" {
+		os.Exit(vbsMain(os.Args[2:]))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "ps" {
 		os.Exit(psMain())
 	}

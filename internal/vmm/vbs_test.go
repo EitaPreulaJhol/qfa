@@ -3,6 +3,7 @@ package vmm
 import (
 	"fmt"
 	"io"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -18,18 +19,18 @@ func TestParseSKLine(t *testing.T) {
 }
 
 func TestParseVBSStatus(t *testing.T) {
-	st, err := parseVBSStatus("\r\n{\"status\":2,\"available\":[1,5],\"required\":[1],\"services\":[1],\"hypervisor\":true,\"launch\":\"Auto\",\"bootdebug\":true,\"hvci\":false}\r\n")
+	st, _, err := parseVBSStatus("\r\n{\"status\":2,\"available\":[1,5],\"required\":[1],\"services\":[1],\"hypervisor\":true,\"launch\":\"Auto\",\"bootdebug\":true,\"hvci\":false}\r\n")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if st.StatusText != "running" || !hasInt(st.Available, 1) || st.Launch != "Auto" || !st.BootDebug || !st.Hypervisor {
 		t.Fatalf("got %+v", st)
 	}
-	st, err = parseVBSStatus(`{"status":0,"available":null,"required":[],"services":[0],"hypervisor":false}`)
-	if err != nil || st.StatusText != "off" || st.Available == nil {
+	st, note, err := parseVBSStatus(`{"status":0,"available":null,"required":[],"services":[0],"hypervisor":false,"note":"no WMI"}`)
+	if err != nil || st.StatusText != "off" || st.Available == nil || note != "no WMI" {
 		t.Fatalf("got %+v %v", st, err)
 	}
-	if _, err := parseVBSStatus("Get-CimInstance : Invalid namespace"); err == nil {
+	if _, _, err := parseVBSStatus("Get-CimInstance : Invalid namespace"); err == nil {
 		t.Fatal("no error for non-JSON output")
 	}
 }
@@ -135,5 +136,18 @@ func TestStateChangeTap(t *testing.T) {
 	feed(hdr(0x30))
 	if !seen.Load() {
 		t.Fatal("exception state change not seen")
+	}
+}
+
+func TestVBSScript(t *testing.T) {
+	on := vbsScript(true, true)
+	for _, s := range []string{"EnableVirtualizationBasedSecurity /t REG_DWORD /d 1", "reg delete", "Integrity /v Enabled /t REG_DWORD /d 1", "hypervisorlaunchtype auto"} {
+		if !strings.Contains(on, s) {
+			t.Errorf("no %q in %s", s, on)
+		}
+	}
+	off := vbsScript(false, false)
+	if strings.Contains(off, "/d 1") || !strings.Contains(off, "hypervisorlaunchtype off") || strings.Contains(on+off, `"`) {
+		t.Errorf("off: %s", off)
 	}
 }

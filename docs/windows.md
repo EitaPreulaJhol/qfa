@@ -314,6 +314,8 @@ For a loaded kernel module of a VM, `va` is where it is now; for others
 Windows by default), so Windows can launch its hypervisor; `win_vbs
 action=enable` turns Virtualization-Based Security on (registry +
 `hypervisorlaunchtype auto`, one reboot) and reports Device Guard's state.
+`action=disable` undoes both: the Windows hypervisor goes off as well, since
+while it runs Windows starts the Secure Kernel whatever the registry says.
 qfa's Windows VMs (stealth ones aside) boot without Secure Boot, so `win_vbs` leaves out
 `RequirePlatformSecurityFeatures` (with it set to 1, VBS stays "configured,
 not running").

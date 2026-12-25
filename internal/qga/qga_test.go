@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -52,8 +53,15 @@ func fakeAgent(t *testing.T, alive bool) string {
 						_, _ = conn.Write([]byte{0xff})
 						_ = enc.Encode(map[string]any{"return": req.Arguments["id"]})
 					case "guest-exec":
-						_ = enc.Encode(map[string]any{"return": map[string]any{"pid": 7}})
+						pid := 7
+						if req.Arguments["path"] == "/slow" {
+							pid = 8
+						}
+						_ = enc.Encode(map[string]any{"return": map[string]any{"pid": pid}})
 					case "guest-exec-status":
+						if req.Arguments["pid"] == 8.0 {
+							time.Sleep(200 * time.Millisecond)
+						}
 						polls++
 						if polls < 2 {
 							_ = enc.Encode(map[string]any{"return": map[string]any{"exited": false}})
@@ -109,5 +117,20 @@ func TestMissingAgentFailsFast(t *testing.T) {
 	}
 	if d := time.Since(start); d > 2*time.Second {
 		t.Fatalf("took %s", d)
+	}
+}
+
+func TestSlowAgent(t *testing.T) {
+	c := New(fakeAgent(t, true))
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c.PollTimeout = 50 * time.Millisecond
+	if _, err := c.Exec(ctx, "/slow", nil, nil, 0); err == nil || !strings.Contains(err.Error(), "did not say within 50ms") {
+		t.Fatalf("err = %v", err)
+	}
+	c.PollTimeout = 3 * time.Second
+	if res, err := c.Exec(ctx, "/slow", nil, nil, 0); err != nil || !res.Exited {
+		t.Fatalf("%+v %v", res, err)
 	}
 }

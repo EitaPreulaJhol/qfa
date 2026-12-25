@@ -128,23 +128,80 @@ $h = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenar
 // psRun runs a PowerShell script in a Windows guest and fails on a non-zero
 // exit.
 func psRun(ctx context.Context, vm *VM, script string, timeout time.Duration) (string, error) {
+	return winRun(ctx, vm, "powershell", powershell, []string{"-NoProfile", "-NonInteractive", "-Command", script}, timeout)
+}
+
+// cmdRun is psRun for cmd, which starts in seconds where PowerShell takes
+// minutes (emulated guests).
+func cmdRun(ctx context.Context, vm *VM, line string, timeout time.Duration) (string, error) {
+	return winRun(ctx, vm, "cmd", `C:\Windows\System32\cmd.exe`, []string{"/c", line}, timeout)
+}
+
+func winRun(ctx context.Context, vm *VM, name, path string, args []string, timeout time.Duration) (string, error) {
 	timeout = vm.patience(timeout)
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	res, err := vm.QGA().Exec(cctx, powershell, []string{"-NoProfile", "-NonInteractive", "-Command", script}, nil, 256<<10)
+	res, err := vm.QGA().Exec(cctx, path, args, nil, 256<<10)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%s: %w", name, err)
 	}
 	if res.TimedOut {
-		return "", fmt.Errorf("powershell did not finish in %s: is the guest still starting?", timeout)
+		return "", fmt.Errorf("%s did not finish in %s: is the guest still starting?", name, timeout)
 	}
 	if res.ExitCode == nil || *res.ExitCode != 0 {
-		return "", fmt.Errorf("powershell failed: %s", strings.TrimSpace(res.Stdout+"\n"+res.Stderr))
+		return "", fmt.Errorf("%s failed: %s", name, strings.TrimSpace(res.Stdout+"\n"+res.Stderr))
 	}
 	return res.Stdout, nil
 }
 
-func parseVBSStatus(out string) (*VBSStatus, error) {
+// vbsState asks the guest for its Device Guard state: PowerShell, or
+// qfa's helper where that takes minutes (but not over a stealth VM's COM1,
+// which would take as long to carry it).
+func (m *Manager) vbsState(ctx context.Context, vm *VM) (string, error) {
+	if vm.Accel != "tcg" || vm.Stealth {
+		return psRun(ctx, vm, vbsQuery, 2*time.Minute)
+	}
+	pctx, cancel := context.WithTimeout(ctx, vm.patience(2*time.Minute))
+	defer cancel()
+	helper, err := pushWinHelper(pctx, vm.QGA())
+	if err != nil {
+		return "", err
+	}
+	return winRun(ctx, vm, "qfa-winhelper", helper, []string{"vbs", "180"}, 2*time.Minute)
+}
+
+const (
+	guardKey = `HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard`
+	hvciKey  = guardKey + `\Scenarios\HypervisorEnforcedCodeIntegrity`
+)
+
+// vbsScript is the cmd line that turns VBS on or off from the next boot on.
+func vbsScript(on, hvci bool) string {
+	set := func(key, name string, v bool) string {
+		n := 0
+		if v {
+			n = 1
+		}
+		return fmt.Sprintf("reg add %s /v %s /t REG_DWORD /d %d /f", key, name, n)
+	}
+	if !on {
+		// The registry alone is not enough: with the hypervisor on, Windows
+		// starts the Secure Kernel all the same (seen on Windows 10 LTSC
+		// 2021), with vsmlaunchtype off too.
+		return set(guardKey, "EnableVirtualizationBasedSecurity", false) +
+			" && (reg query " + hvciKey + " >nul 2>&1 && " + set(hvciKey, "Enabled", false) + " || ver >nul)" +
+			" && bcdedit /set {current} hypervisorlaunchtype off"
+	}
+	// RequirePlatformSecurityFeatures=1 means "Secure Boot required":
+	// qfa's Windows VMs boot without Secure Boot, so it would keep VBS
+	// from starting. Leaving it out means "hypervisor support only".
+	return set(guardKey, "EnableVirtualizationBasedSecurity", true) +
+		" && (reg delete " + guardKey + " /v RequirePlatformSecurityFeatures /f >nul 2>&1 || ver >nul)" +
+		" && " + set(hvciKey, "Enabled", hvci) +
+		" && bcdedit /set {current} hypervisorlaunchtype auto"
+}
+
+func parseVBSStatus(out string) (st *VBSStatus, note string, err error) {
 	var raw struct {
 		Status     int    `json:"status"`
 		Available  []int  `json:"available"`
@@ -154,15 +211,16 @@ func parseVBSStatus(out string) (*VBSStatus, error) {
 		Launch     string `json:"launch"`
 		BootDebug  bool   `json:"bootdebug"`
 		HVCI       bool   `json:"hvci"`
+		Note       string `json:"note"`
 	}
 	i := strings.Index(out, "{")
 	if i < 0 {
-		return nil, fmt.Errorf("unexpected Device Guard output: %q", strings.TrimSpace(out))
+		return nil, "", fmt.Errorf("unexpected Device Guard output: %q", strings.TrimSpace(out))
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out[i:])), &raw); err != nil {
-		return nil, fmt.Errorf("Device Guard output: %w", err)
+		return nil, "", fmt.Errorf("Device Guard output: %w", err)
 	}
-	st := &VBSStatus{Status: raw.Status, Available: raw.Available, Required: raw.Required, Services: raw.Services,
+	st = &VBSStatus{Status: raw.Status, Available: raw.Available, Required: raw.Required, Services: raw.Services,
 		Hypervisor: raw.Hypervisor, Launch: raw.Launch, BootDebug: raw.BootDebug, HVCI: raw.HVCI}
 	st.StatusText = [...]string{"off", "configured, not running", "running"}[min(max(st.Status, 0), 2)]
 	for _, p := range []*[]int{&st.Available, &st.Required, &st.Services} {
@@ -170,7 +228,7 @@ func parseVBSStatus(out string) (*VBSStatus, error) {
 			*p = []int{}
 		}
 	}
-	return st, nil
+	return st, raw.Note, nil
 }
 
 func kdBroken(vm *VM) bool {
@@ -204,15 +262,15 @@ func (m *Manager) WinVBS(ctx context.Context, id string, o WinVBSOptions) (*VBSR
 		return nil, errors.New("VBS is a Windows feature")
 	}
 	status := func() (*VBSResult, error) {
-		out, err := psRun(ctx, vm, vbsQuery, 2*time.Minute)
+		out, err := m.vbsState(ctx, vm)
 		if err != nil {
 			return nil, err
 		}
-		st, err := parseVBSStatus(out)
+		st, note, err := parseVBSStatus(out)
 		if err != nil {
 			return nil, err
 		}
-		return &VBSResult{VBSStatus: *st, SecureKernel: vm.currentSK()}, nil
+		return &VBSResult{VBSStatus: *st, SecureKernel: vm.currentSK(), Message: note}, nil
 	}
 	var script, done string
 	switch o.Action {
@@ -222,28 +280,10 @@ func (m *Manager) WinVBS(ctx context.Context, id string, o WinVBSOptions) (*VBSR
 		if !vm.VBS {
 			return nil, errors.New("this VM does not expose VT-x to Windows: create it with vbs=true (or profile securekernel)")
 		}
-		hvci := "0"
-		if o.HVCI {
-			hvci = "1"
-		}
-		// RequirePlatformSecurityFeatures=1 means "Secure Boot required":
-		// qfa's Windows VMs boot without Secure Boot, so it would keep VBS
-		// from starting. Leaving it out means "hypervisor support only".
-		script = `$ErrorActionPreference='Stop'
-$k = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard'
-Set-ItemProperty $k EnableVirtualizationBasedSecurity 1 -Type DWord
-Remove-ItemProperty $k RequirePlatformSecurityFeatures -ErrorAction SilentlyContinue
-$h = "$k\Scenarios\HypervisorEnforcedCodeIntegrity"
-New-Item $h -Force | Out-Null
-Set-ItemProperty $h Enabled ` + hvci + ` -Type DWord
-& bcdedit /set '{current}' hypervisorlaunchtype auto | Out-Null
-if ($LASTEXITCODE) { throw 'bcdedit failed' }`
+		script = vbsScript(true, o.HVCI)
 		done = "VBS enabled"
 	case "disable":
-		script = `$ErrorActionPreference='Stop'
-$k = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard'
-Set-ItemProperty $k EnableVirtualizationBasedSecurity 0 -Type DWord
-Set-ItemProperty "$k\Scenarios\HypervisorEnforcedCodeIntegrity" Enabled 0 -Type DWord -ErrorAction SilentlyContinue`
+		script = vbsScript(false, false)
 		done = "VBS disabled"
 	default:
 		return nil, fmt.Errorf("unknown action %q (status, enable, disable)", o.Action)
@@ -251,7 +291,7 @@ Set-ItemProperty "$k\Scenarios\HypervisorEnforcedCodeIntegrity" Enabled 0 -Type 
 	if vm.kdSession() != nil {
 		return nil, errors.New("kd is attached; kd_detach first (the reboot would stall in the debugger)")
 	}
-	if _, err := psRun(ctx, vm, script, 2*time.Minute); err != nil {
+	if _, err := cmdRun(ctx, vm, script, 2*time.Minute); err != nil {
 		return nil, err
 	}
 	start := time.Now()
@@ -263,12 +303,18 @@ Set-ItemProperty "$k\Scenarios\HypervisorEnforcedCodeIntegrity" Enabled 0 -Type 
 		return nil, fmt.Errorf("%s and the guest rebooted, but its state could not be read: %w", done, err)
 	}
 	vm.Events.Publish(events.Event{Class: events.ClassLifecycle, Type: "vbs", Source: "qfa", Detail: "VBS " + res.StatusText})
+	note := res.Message
 	res.Message = fmt.Sprintf("%s; rebooted in %s", done, time.Since(start).Round(time.Second))
+	if note != "" {
+		res.Message += "; " + note
+	}
 	switch {
-	case o.Action == "enable" && res.Status != 2 && !hasInt(res.Available, 1):
+	case o.Action == "enable" && res.Status != 2 && note == "" && !hasInt(res.Available, 1):
 		res.Message += "; VBS is not running: Windows reports no hypervisor support (is VT-x exposed? the host needs kvm_intel nested=1)"
 	case o.Action == "enable" && res.Status != 2:
 		res.Message += "; VBS is not running yet (see required_properties); it may need one more reboot"
+	case o.Action == "disable" && res.Status == 2:
+		res.Message += "; but VBS still runs: a policy or a UEFI lock may hold it on"
 	}
 	return res, nil
 }

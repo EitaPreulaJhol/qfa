@@ -1065,6 +1065,7 @@ func (m *Manager) attach(ctx context.Context, vm *VM, timeout time.Duration) err
 		con.SetPace(rrConsolePace, rrConsoleDelay)
 		ga = qga.NewPipe(filepath.Join(run, rrAgentPipe))
 	}
+	ga.PollTimeout = vm.patience(10 * time.Second)
 	vm.mu.Lock()
 	vm.qmp, vm.console, vm.qga = q, con, ga
 	vm.mu.Unlock()
@@ -1296,6 +1297,7 @@ func (vm *VM) QGA() *qga.Client {
 	defer vm.mu.Unlock()
 	if vm.qga == nil {
 		vm.qga = qga.New(filepath.Join(vm.dir, "run", "qga.sock"))
+		vm.qga.PollTimeout = vm.patience(10 * time.Second)
 	}
 	return vm.qga
 }

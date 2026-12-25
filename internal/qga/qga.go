@@ -5,6 +5,7 @@ package qga
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -35,6 +36,10 @@ var readTimeout = 30 * time.Second
 
 // Client talks to qemu-ga. Calls are serialized.
 type Client struct {
+	// PollTimeout is how long Exec waits for one answer about a running
+	// command (0: 10 s). Set it before the first call.
+	PollTimeout time.Duration
+
 	path   string
 	pipe   bool
 	maxReq int           // bytes per request; 0: unlimited
@@ -291,9 +296,13 @@ func (c *Client) Exec(ctx context.Context, path string, args []string, input []b
 	}
 	delay := 50 * time.Millisecond
 	for {
-		pollCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		wait := cmp.Or(c.PollTimeout, 10*time.Second)
+		pollCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
 		res, err := c.ExecStatus(pollCtx, pid, maxOut)
 		cancel()
+		if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+			return res, fmt.Errorf("the guest agent did not say within %s whether the command (pid %d) ended: %w", wait, pid, err)
+		}
 		if err != nil || res.Exited {
 			return res, err
 		}

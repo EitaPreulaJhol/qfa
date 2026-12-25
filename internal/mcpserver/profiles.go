@@ -332,7 +332,7 @@ func (s *Server) registerProfiles() {
 			return nil, out, nil
 		})
 
-	addTool(s, &mcp.Tool{Name: "win_vbs", Description: "Virtualization-Based Security in a Windows VM: status (Win32_DeviceGuard: vbs off / configured / running, hypervisor, services such as HVCI), enable or disable (registry + hypervisorlaunchtype, then a reboot, ~2-3 min). enable needs a VM created with vbs=true (VT-x exposed). Profile securekernel does all of this."},
+	addTool(s, &mcp.Tool{Name: "win_vbs", Description: "Virtualization-Based Security in a Windows VM: status (Win32_DeviceGuard: vbs off / configured / running, hypervisor, services such as HVCI), enable or disable (registry + hypervisorlaunchtype, then a reboot, ~2-3 min; disable turns the Windows hypervisor off too). enable needs a VM created with vbs=true (VT-x exposed). Profile securekernel does all of this."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in winVBSIn) (*mcp.CallToolResult, *vmm.VBSResult, error) {
 			r, err := s.mgr.WinVBS(ctx, in.VMID, vmm.WinVBSOptions{Action: in.Action, HVCI: in.HVCI})
 			return nil, r, err
