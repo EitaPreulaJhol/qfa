@@ -19,6 +19,7 @@ import (
 
 	"qfa/internal/events"
 	"qfa/internal/qga"
+	"qfa/internal/tailout"
 )
 
 // Collected files: what was taken out of a VM (guest files, memory dumps,
@@ -497,6 +498,17 @@ func (m *Manager) ExecTask(ctx context.Context, id string, o ExecOptions) (*Task
 		return nil, err
 	}
 	path, args := o.Path, o.Args
+	// Through the helper, its output can be seen before it ends.
+	partial, forget, note := "", func() {}, ""
+	hctx, hcancel := context.WithTimeout(ctx, 2*time.Minute)
+	helper, err := pushHelper(hctx, vm)
+	hcancel()
+	if err == nil {
+		partial, forget = guestTemp(ctx, vm, helper, "out-"+newID())
+		path, args = helper, append([]string{"tail", partial, "--", path}, args...)
+	} else {
+		note = "its output comes at the end only: " + err.Error()
+	}
 	if vm.OS != "windows" {
 		path, args = "/bin/sh", append([]string{"-c", ownGroup, "sh", path}, args...)
 	}
@@ -512,19 +524,31 @@ func (m *Manager) ExecTask(ctx context.Context, id string, o ExecOptions) (*Task
 	}
 	return m.StartTask(ctx, "guest_exec", id, title, func(ctx context.Context, t *TaskRun) (any, error) {
 		t.Logf("PID %d", pid)
+		if note != "" {
+			t.Logf("%s", note)
+		}
+		t.partial = partial
 		tctx, cancel := context.WithTimeout(ctx, o.Timeout)
 		defer cancel()
 		res, err := m.followExec(tctx, vm, pid, o.MaxBytes, t)
-		if err != nil || res.Exited {
-			return res, err
+		if err != nil {
+			return res, err // the task keeps the output seen
+		}
+		if res.Exited {
+			t.setOutput(nil)
+			return res, nil
 		}
 		// Stopped or timed out.
+		defer forget()
 		kctx, kcancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer kcancel()
 		m.killExec(kctx, vm, pid)
 		kres, kerr := m.followExec(kctx, vm, pid, o.MaxBytes, t)
 		if kres != nil {
 			res = kres
+		}
+		if res.Exited {
+			t.setOutput(nil)
 		}
 		res.TimedOut = ctx.Err() == nil
 		if kerr != nil || !res.Exited {
@@ -573,6 +597,7 @@ func (m *Manager) followExec(ctx context.Context, vm *VM, pid, maxOut int, t *Ta
 				t.Logf("the guest agent does not answer, still trying: %v", err)
 			case err == nil:
 				quiet = false
+				m.partialOutput(vm, t)
 			}
 		}
 		select {
@@ -582,6 +607,22 @@ func (m *Manager) followExec(ctx context.Context, vm *VM, pid, maxOut int, t *Ta
 		}
 		delay = min(delay*2, 2*time.Second)
 	}
+}
+
+// partialOutput reads what a task's command has written so far.
+func (m *Manager) partialOutput(vm *VM, t *TaskRun) {
+	if t == nil || t.partial == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	b, _, err := vm.QGA().ReadFile(ctx, t.partial, 0, 256<<10)
+	o := &tailout.Output{}
+	if err != nil || json.Unmarshal(b, o) != nil {
+		return // nothing written yet, or it has just ended
+	}
+	o.At = time.Now().UTC()
+	t.setOutput(o)
 }
 
 func (m *Manager) killExec(ctx context.Context, vm *VM, pid int) {

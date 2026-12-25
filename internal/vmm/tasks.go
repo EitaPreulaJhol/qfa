@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"qfa/internal/tailout"
 )
 
 // Tasks are qfa's long operations (backups, restores, copies, clones,
@@ -36,7 +38,10 @@ type Task struct {
 	Ended    *time.Time `json:"ended,omitempty"`
 	Error    string     `json:"error,omitempty"`
 	Result   any        `json:"result,omitempty"`
-	Log      []string   `json:"log,omitempty"`
+	// Output is what the guest command of a guest_exec task wrote so far;
+	// once it has ended, Result has it.
+	Output *tailout.Output `json:"output,omitempty"`
+	Log    []string        `json:"log,omitempty"`
 }
 
 // TaskRun is a task being run: what the operation reports to.
@@ -45,6 +50,8 @@ type TaskRun struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
 	done   chan struct{}
+
+	partial string // guest file with the command's output so far
 }
 
 const (
@@ -82,6 +89,12 @@ func (t *TaskRun) SetProgress(p float64) {
 func (t *TaskRun) setState(s string) {
 	t.mu.Lock()
 	t.State = s
+	t.mu.Unlock()
+}
+
+func (t *TaskRun) setOutput(o *tailout.Output) {
+	t.mu.Lock()
+	t.Output = o
 	t.mu.Unlock()
 }
 

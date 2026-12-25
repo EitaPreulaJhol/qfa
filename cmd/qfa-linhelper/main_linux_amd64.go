@@ -11,6 +11,7 @@
 //	qfa-linhelper module PID OUT WHAT [NAME] (module_dump)
 //	qfa-linhelper kmodule MODULE FILE OUT    (module_dump)
 //	qfa-linhelper bpf < SPEC                 (bpf_run)
+//	qfa-linhelper tail FILE -- COMMAND...    (guest_exec in the background)
 //
 // and in the containers that build Windows drivers:
 //
@@ -53,6 +54,8 @@ func main() {
 		err = ioctlMain()
 	case len(os.Args) == 2 && os.Args[1] == "ioctl-run":
 		err = ioctlRun()
+	case len(os.Args) > 4 && os.Args[1] == "tail" && os.Args[3] == "--":
+		err = tailMain(os.Args[2], os.Args[4:])
 	case len(os.Args) == 2 && os.Args[1] == "bpf":
 		err = bpfMain()
 	case len(os.Args) > 1 && os.Args[1] == "mkcat":

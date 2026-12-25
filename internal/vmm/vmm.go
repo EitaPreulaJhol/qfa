@@ -1198,7 +1198,11 @@ type Status struct {
 	KD         *KDStatus `json:"kd,omitempty"`
 	// HypervisorKD is the session debugging the hypervisor (kd_attach
 	// target=hypervisor).
-	HypervisorKD *KDStatus `json:"hypervisor_kd,omitempty"`
+	HypervisorKD *KDStatus       `json:"hypervisor_kd,omitempty"`
+	Debugger     *DebuggerStatus `json:"debugger,omitempty"`
+	// HaltedBy: the debugger that holds the whole guest halted. QEMU says
+	// "running" even so where the debugger is kd.
+	HaltedBy string `json:"halted_by,omitempty"`
 }
 
 // Status inspects the container, QEMU and the guest agent.
@@ -1214,6 +1218,8 @@ func (m *Manager) Status(ctx context.Context, id string) (*Status, error) {
 	if kd := vm.KDStatusOf(true); kd.Attached {
 		st.HypervisorKD = &kd
 	}
+	st.Debugger = vm.DebuggerStatus()
+	st.HaltedBy = st.haltedBy()
 	if cs, err := m.cfg.Runtime.Inspect(ctx, vm.ContainerID); err == nil {
 		st.Container = cs.Status
 	} else {
@@ -1230,7 +1236,7 @@ func (m *Manager) Status(ctx context.Context, id string) (*Status, error) {
 	if c, err := vm.Console(); err == nil {
 		st.SerialEnd = c.End()
 	}
-	if st.QEMU == "running" {
+	if st.QEMU == "running" && st.HaltedBy == "" {
 		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		st.GuestAgent = vm.QGA().Ping(pctx) == nil
 		cancel()
@@ -1308,6 +1314,9 @@ func (vm *VM) onQMPEvent(e qmp.Event) {
 	case "GUEST_PANICKED", "GUEST_CRASHLOADED":
 		ev.Class, ev.Type = events.ClassCrash, "guest_panicked"
 		ev.Detail = "guest reported a panic via pvpanic/hv-crash; VM is paused (panic=pause) for inspection"
+		if ev.Data["action"] == "run" { // it says it handles the crash itself: Windows writes its dump and reboots
+			ev.Detail = "guest reported a panic via pvpanic and goes on by itself (a crash dump, a reboot)"
+		}
 	case "WATCHDOG":
 		ev.Class = events.ClassCrash
 	case "STOP", "RESUME":

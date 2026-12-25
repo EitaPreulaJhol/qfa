@@ -24,6 +24,14 @@
   `0x109` (PatchGuard), `args[3].decoded` reads e.g. `0x1: Modification of a
   function or .pdata`, and `0x1c` is a hooked `DRIVER_OBJECT`.
 
+`screen_capture` of a Windows blue screen gives the stop code, its name and
+its parameters as text next to the image. They come from the crash event or,
+where Windows reported none to QEMU (no Hyper-V enlightenments, or it still
+collects its dump), from `nt!KiBugCheckData` in the guest's memory, with the
+driver that Windows blames, if it does. That needs nt's PDB (downloaded once)
+and is only tried when the screen is mostly of one colour. `crash_report`
+reads it there too when the event has no code, while the guest is still at it.
+
 An oops followed by the panic it caused is one crash, reported where it
 started. The report is read once the kernel has finished printing it (its end
 marker, or the console going quiet).

@@ -899,7 +899,12 @@ func (vm *VM) KDStatusOf(hv bool) KDStatus {
 	}
 	st := KDStatus{Attached: true, DebuggerVM: k.DebuggerVM, Transport: k.Transport, DumpFile: k.DumpFile, State: "running", AttachedAt: k.AttachedAt}
 	st.ToTarget, st.ToDebugger = k.linkBytes()
-	if k.broken.Load() {
+	broken := k.broken.Load()
+	if !broken && k.cmdmu.TryLock() { // it may have stopped since the last command
+		broken = atPrompt(k.con, k.cursor, kdPromptRe)
+		k.cmdmu.Unlock()
+	}
+	if broken {
 		st.State = "broken"
 	}
 	return st

@@ -42,6 +42,12 @@ bin/qfa call dbg_backtrace '{"vm_id":"<id>"}'
 bin/qfa call dbg_command '{"vm_id":"<id>","command":"next"}'
 ```
 
+`dbg_attach` halts the guest: until `dbg_continue` or `dbg_detach`, nothing in
+it answers. `vm_status` tells: `debugger` is the gdb or cdb session, with its
+target (the guest, or `dbg_user`'s process), whether that runs, and where it
+stopped; `halted_by` is there while a debugger, kd included, holds the whole
+guest halted.
+
 ## Symbols of a distribution's kernel: kernel_symbols
 
 VMs made by `vm_quick_create`, cloud images and installed systems run their

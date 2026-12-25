@@ -775,7 +775,13 @@ var bugcheckNames = map[uint64]string{
 	0x139: "KERNEL_SECURITY_CHECK_FAILURE", 0x13A: "KERNEL_MODE_HEAP_CORRUPTION", 0x15F: "CONNECTED_STANDBY_WATCHDOG_TIMEOUT_LIVEDUMP",
 	0x18B: "SECURE_KERNEL_ERROR", 0x1A: "MEMORY_MANAGEMENT", 0x19: "BAD_POOL_HEADER", 0x4E: "PFN_LIST_CORRUPT",
 	0xBE: "ATTEMPTED_WRITE_TO_READONLY_MEMORY", 0xFC: "ATTEMPTED_EXECUTE_OF_NOEXECUTE_MEMORY", 0x1C6: "FAST_ERESOURCE_PRECONDITION_VIOLATION",
-	0x1D5: "DRIVER_PNP_WATCHDOG", 0xDEADDEAD: "MANUALLY_INITIATED_CRASH1",
+	0x24: "NTFS_FILE_SYSTEM", 0x3D: "INTERRUPT_EXCEPTION_NOT_HANDLED", 0x74: "BAD_SYSTEM_CONFIG_INFO", 0x77: "KERNEL_STACK_INPAGE_ERROR",
+	0x7A: "KERNEL_DATA_INPAGE_ERROR", 0x7B: "INACCESSIBLE_BOOT_DEVICE", 0xA0: "INTERNAL_POWER_ERROR", 0xC6: "DRIVER_CAUGHT_MODIFYING_FREED_POOL",
+	0xCB: "DRIVER_LEFT_LOCKED_PAGES_IN_PROCESS", 0xDE: "POOL_CORRUPTION_IN_FILE_AREA", 0xEA: "THREAD_STUCK_IN_DEVICE_DRIVER", 0xED: "UNMOUNTABLE_BOOT_VOLUME",
+	0xF4: "CRITICAL_OBJECT_TERMINATION", 0xF7: "DRIVER_OVERRAN_STACK_BUFFER", 0xFE: "BUGCODE_USB_DRIVER", 0x10D: "WDF_VIOLATION", 0x116: "VIDEO_TDR_FAILURE",
+	0x119: "VIDEO_SCHEDULER_INTERNAL_ERROR", 0x124: "WHEA_UNCORRECTABLE_ERROR", 0x154: "UNEXPECTED_STORE_EXCEPTION", 0x20001: "HYPERVISOR_ERROR",
+	0xC000021A: "WINLOGON_FATAL_ERROR",
+	0x1D5:      "DRIVER_PNP_WATCHDOG", 0xDEADDEAD: "MANUALLY_INITIATED_CRASH1",
 }
 
 var (
@@ -918,22 +924,15 @@ func hexArg(v any) (uint64, bool) {
 }
 
 func (m *Manager) windowsCrash(ctx context.Context, vm *VM, ev events.Event, r *CrashReport) {
-	bc := &Bugcheck{}
-	// pvpanic/Hyper-V: GUEST_PANICKED {"info": {"type": "hyper-v", "arg1": code, "arg2".."arg5": parameters}}
-	if info, ok := ev.Data["info"].(map[string]any); ok && info["type"] == "hyper-v" {
-		if c, ok := hexArg(info["arg1"]); ok {
-			bc.Code = fmt.Sprintf("0x%X", c)
+	bc := eventBugcheck(ev)
+	if bc.Code == "" && vm.kdSession() == nil {
+		// Without Hyper-V's enlightenments the event has no code. The guest
+		// may still be at it.
+		mctx, cancel := context.WithTimeout(ctx, time.Minute)
+		if b, err := m.memoryBugcheck(mctx, vm); err == nil && b != nil {
+			bc = b
 		}
-		for i := 2; i <= 5; i++ {
-			if p, ok := hexArg(info[fmt.Sprintf("arg%d", i)]); ok {
-				bc.Parameters = append(bc.Parameters, fmt.Sprintf("0x%x", p))
-			}
-		}
-	}
-	if c, ok := ev.Data["code"].(string); ok && bc.Code == "" {
-		if n, ok := hexArg(c); ok {
-			bc.Code = fmt.Sprintf("0x%X", n)
-		}
+		cancel()
 	}
 	if vm.kdSession() != nil {
 		// kd's state is only read while a command waits: an empty command

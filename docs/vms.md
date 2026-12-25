@@ -61,10 +61,15 @@ an image: *Options → Save as image* (`image_create_from_vm`).
 
 `guest_exec` runs a command through the guest agent and waits for it. With
 `background=true` it returns a task at once, for commands longer than an MCP
-client waits: `task_info wait=N` waits for the exit code and output (which
-the agent hands over only when the command ends), `task_cancel` and the
-timeout (default 1 h, at most 24 h) kill it with its children. While a
-debugger holds the VM paused, the task waits. A server restart loses track
+client waits: `task_info wait=N` waits for the exit code and output,
+`task_cancel` and the timeout (default 1 h, at most 24 h) kill it with its
+children. While it runs, the task's `output` has the last 8 KiB it wrote to
+stdout and to stderr, the size of each in all, and when that was read (every
+2 s). Programs that see no terminal often hold back what they print: `stdbuf
+-oL`, `python -u`. The guest agent gives output only at the end, so qfa's
+helper runs the command; where it cannot (a guest that is not x86-64), the
+task's log says so and the output comes at the end. While a debugger holds
+the VM paused, the task waits. A server restart loses track
 of it; the command goes on in the guest.
 
 | Tool | What it does |

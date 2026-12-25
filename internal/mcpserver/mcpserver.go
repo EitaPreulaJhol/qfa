@@ -714,7 +714,7 @@ type execIn struct {
 	Timeout  int      `json:"timeout_s,omitempty" jsonschema:"default 60, max 1800; with background default 3600, max 86400"`
 	MaxBytes int      `json:"max_bytes,omitempty" jsonschema:"cap per stream (default 32768); the tail is kept"`
 	// Background: return the task at once (task_info wait=N follows it).
-	Background bool `json:"background,omitempty" jsonschema:"return at once with a task: task_info task_id wait=N waits for it and gives exit code and output, task_cancel kills the command, and so does the timeout"`
+	Background bool `json:"background,omitempty" jsonschema:"return at once with a task: task_info task_id wait=N waits for it and gives exit code and output (while it runs, the end of what it printed so far), task_cancel kills the command, and so does the timeout"`
 }
 
 type fileReadIn struct {
@@ -872,7 +872,7 @@ func (s *Server) register() {
 			return nil, out, nil
 		})
 
-	addTool(s, &mcp.Tool{Name: "vm_status", Description: "Container state, QEMU run state (running, paused, guest-panicked, ...), guest agent availability, last event seq and serial cursor.", Annotations: ro},
+	addTool(s, &mcp.Tool{Name: "vm_status", Description: "Container state, QEMU run state (running, paused, guest-panicked, ...), guest agent availability, last event seq and serial cursor; debugger, kd and hypervisor_kd: the sessions attached and their state; halted_by: the debugger that holds the whole guest halted (then nothing in it answers).", Annotations: ro},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in vmRef) (*mcp.CallToolResult, *vmm.Status, error) {
 			st, err := s.mgr.Status(ctx, in.VMID)
 			return nil, st, err
@@ -1249,13 +1249,20 @@ func (s *Server) register() {
 			return nil, okOut{OK: true, Message: fmt.Sprintf("%d bytes written", len(data))}, nil
 		})
 
-	addTool(s, &mcp.Tool{Name: "screen_capture", Description: "Screenshot of the VM display as PNG (useful for BSODs, firmware screens and GUI-only states).", Annotations: ro},
+	addTool(s, &mcp.Tool{Name: "screen_capture", Description: "Screenshot of the VM display as PNG (useful for BSODs, firmware screens and GUI-only states). Of a Windows blue screen, the stop code and its parameters too, as text.", Annotations: ro},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in vmRef) (*mcp.CallToolResult, any, error) {
 			png, err := s.mgr.Screenshot(ctx, in.VMID)
 			if err != nil {
 				return nil, nil, err
 			}
-			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.ImageContent{Data: png, MIMEType: "image/png"}}}, nil, nil
+			res := &mcp.CallToolResult{Content: []mcp.Content{&mcp.ImageContent{Data: png, MIMEType: "image/png"}}}
+			switch bc, err := s.mgr.StopCode(ctx, in.VMID, png); {
+			case err != nil:
+				res.Content = append(res.Content, &mcp.TextContent{Text: "the screen is mostly one colour, as a blue screen is; no stop code read: " + err.Error()})
+			case bc != nil:
+				res.Content = append(res.Content, &mcp.TextContent{Text: "Windows stop code: " + bc.String()})
+			}
+			return res, nil, nil
 		})
 
 	addTool(s, &mcp.Tool{Name: "events_wait", Description: "Return VM events (crashes detected on the serial console or via pvpanic, lifecycle changes, snapshots) newer than after_seq, optionally waiting up to timeout_s for one to arrive. Crash events carry serial_cursor for serial_read.", Annotations: ro},
