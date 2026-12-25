@@ -70,44 +70,9 @@ func (m *Manager) SymLookup(ctx context.Context, o SymLookupOptions) (*SymLookup
 		return nil, errors.New("give one of module (with vm_id), artifact_id, build_id and pdb")
 	}
 	res := &SymLookupResult{Matches: []SymMatch{}}
-	key := ""
-	switch {
-	case o.PDB != "":
-		name, id, ok := strings.Cut(strings.Trim(o.PDB, "/"), "/")
-		id, _, _ = strings.Cut(id, "/")
-		if !ok {
-			return nil, errors.New("pdb: <name>.pdb/<GUID><age>, as on the symbol server")
-		}
-		key, res.Module = name+"/"+id+"/"+name, name
-	case o.Module != "":
-		vm, err := m.Get(o.VM)
-		if err != nil {
-			return nil, err
-		}
-		if vm.OS != "windows" {
-			return nil, errors.New("sym_lookup reads PDBs, of Windows modules; on Linux, dbg_eval and mem_read take kernel symbols")
-		}
-		if key, err = m.guestModule(ctx, vm, &o, res); err != nil {
-			return nil, err
-		}
-	default:
-		file := o.Image
-		if o.ArtifactID != "" {
-			a, err := m.Artifact(o.ArtifactID)
-			if err != nil {
-				return nil, err
-			}
-			file = a.Path
-		}
-		k, err := symcache.Keys(file)
-		if err != nil {
-			return nil, fmt.Errorf("not a PE image: %w", err)
-		}
-		key, _, _ = strings.Cut(k.Image, "/")
-		res.Module, key = key, k.PDB
-	}
-	if key == "" {
-		return nil, fmt.Errorf("%s names no PDB (no CodeView record)", res.Module)
+	key, err := m.modulePDB(ctx, &o, res)
+	if err != nil {
+		return nil, err
 	}
 	res.PDB = key
 	f, done, err := m.openPDB(ctx, key)
@@ -121,6 +86,51 @@ func (m *Manager) SymLookup(ctx context.Context, o SymLookupOptions) (*SymLookup
 	}
 	lookupSymbols(f, o, res)
 	return res, nil
+}
+
+// modulePDB finds the PDB of the module that o names (its key in the symbol
+// cache), and o.Base if the module is loaded in the VM's kernel.
+func (m *Manager) modulePDB(ctx context.Context, o *SymLookupOptions, res *SymLookupResult) (string, error) {
+	key := ""
+	switch {
+	case o.PDB != "":
+		name, id, ok := strings.Cut(strings.Trim(o.PDB, "/"), "/")
+		id, _, _ = strings.Cut(id, "/")
+		if !ok {
+			return "", errors.New("pdb: <name>.pdb/<GUID><age>, as on the symbol server")
+		}
+		key, res.Module = name+"/"+id+"/"+name, name
+	case o.Module != "":
+		vm, err := m.Get(o.VM)
+		if err != nil {
+			return "", err
+		}
+		if vm.OS != "windows" {
+			return "", errors.New("sym_lookup reads PDBs, of Windows modules; on Linux, dbg_eval and mem_read take kernel symbols")
+		}
+		if key, err = m.guestModule(ctx, vm, o, res); err != nil {
+			return "", err
+		}
+	default:
+		file := o.Image
+		if o.ArtifactID != "" {
+			a, err := m.Artifact(o.ArtifactID)
+			if err != nil {
+				return "", err
+			}
+			file = a.Path
+		}
+		k, err := symcache.Keys(file)
+		if err != nil {
+			return "", fmt.Errorf("not a PE image: %w", err)
+		}
+		key, _, _ = strings.Cut(k.Image, "/")
+		res.Module, key = key, k.PDB
+	}
+	if key == "" {
+		return "", fmt.Errorf("%s names no PDB (no CodeView record)", res.Module)
+	}
+	return key, nil
 }
 
 // openPDB opens a PDB of the symbol cache, which fetches it if need be.

@@ -339,7 +339,7 @@ func (m *Manager) WinSecureKernel(ctx context.Context, id string, o SKOptions) (
 			}
 			msgs = append(msgs, notes...)
 		}
-		res.Message = strings.Join(append(msgs, "read VTL1 with mem_read, mem_search and mem_translate cr3="+sk.CR3+"; break there with dbg_attach + dbg_break location=*ADDR hardware=true (software breakpoints do not work there)"), "; ")
+		res.Message = strings.Join(append(msgs, "read VTL1 with mem_read, mem_search and mem_translate cr3="+sk.CR3+"; break there with dbg_attach symbols=[{\"module\":\"securekernel\"}] + dbg_break location=securekernel!function"), "; ")
 		return res, nil
 	}
 	if sk == nil {
@@ -414,7 +414,7 @@ func (m *Manager) WinSecureKernel(ctx context.Context, id string, o SKOptions) (
 		}
 		msgs = append(msgs, "target resumed")
 	}
-	msgs = append(msgs, "kd has securekernel symbols loaded (x securekernel!..., ln ADDR); break in VTL1 with dbg_attach + dbg_break location=*ADDR hardware=true (software breakpoints do not work there)")
+	msgs = append(msgs, "kd has securekernel symbols loaded (x securekernel!..., ln ADDR); break in VTL1 with dbg_attach symbols=[{\"module\":\"securekernel\"}] + dbg_break location=securekernel!function")
 	res.Message = strings.Join(msgs, "; ")
 	return res, nil
 }

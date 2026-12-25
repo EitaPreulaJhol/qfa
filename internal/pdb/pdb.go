@@ -29,14 +29,19 @@ type File struct {
 	bs      uint32
 	sizes   []uint32
 	blocks  [][]uint32
-	secs    []section
+	secs    []section // as the symbols count them
+	final   []section // of the image as it is
+	machine uint16
 	omap    []omapEntry // original RVA to final RVA, if the image was reordered
 	modules []module
 	names   []byte   // the /names string table
 	syms    []Symbol // by RVA
 }
 
-type section struct{ rva, size uint32 }
+type section struct {
+	rva, size, flags uint32
+	name             string
+}
 type omapEntry struct{ from, to uint32 }
 type module struct {
 	stream           uint16
@@ -160,6 +165,7 @@ func (f *File) debugInfo() error {
 		return errors.New("the PDB has no debug information")
 	}
 	symRecs := le.Uint16(dbi[20:])
+	f.machine = le.Uint16(dbi[58:])
 	var sub [7]uint32 // modules, contributions, section map, sources, type servers, EC, debug header
 	for i, o := range []int{24, 28, 32, 36, 40, 52, 48} {
 		sub[i] = le.Uint32(dbi[o:])
@@ -179,6 +185,7 @@ func (f *File) debugInfo() error {
 	}
 	// A reordered image (OMAP) has symbols in its original layout.
 	secs := debugStream(5)
+	f.final = sections(secs)
 	if om := debugStream(4); len(om) > 0 {
 		for ; len(om) >= 8; om = om[8:] {
 			f.omap = append(f.omap, omapEntry{le.Uint32(om), le.Uint32(om[4:])})
@@ -187,9 +194,7 @@ func (f *File) debugInfo() error {
 			secs = orig
 		}
 	}
-	for ; len(secs) >= 40; secs = secs[40:] {
-		f.secs = append(f.secs, section{rva: le.Uint32(secs[12:]), size: le.Uint32(secs[8:])})
-	}
+	f.secs = sections(secs)
 	if len(f.secs) == 0 {
 		return errors.New("the PDB has no section headers")
 	}
@@ -240,6 +245,14 @@ func (f *File) debugInfo() error {
 	f.syms = out
 	f.names = f.stringTable()
 	return nil
+}
+
+// sections reads PE section headers.
+func sections(b []byte) (out []section) {
+	for ; len(b) >= 40; b = b[40:] {
+		out = append(out, section{rva: le.Uint32(b[12:]), size: le.Uint32(b[8:]), flags: le.Uint32(b[36:]), name: cstr(b[:8])})
+	}
+	return out
 }
 
 func cstr(b []byte) string {

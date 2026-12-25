@@ -163,6 +163,30 @@ type symLookupIn struct {
 	Limit      int      `json:"limit,omitempty" jsonschema:"matches per name with * or ? (default 50, max 1000)"`
 }
 
+// hexBase reads a module's address, as kd prints it too; "" is 0.
+func hexBase(s string) (uint64, error) {
+	if s == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseUint(strings.TrimPrefix(strings.ReplaceAll(s, "`", ""), "0x"), 16, 64)
+	if err != nil {
+		return 0, fmt.Errorf("base: %q is not a hex address", s)
+	}
+	return v, nil
+}
+
+// driverImage is the .sys of a Windows driver build.
+func (s *Server) driverImage(id string) (string, error) {
+	st, err := s.bld.Get(id)
+	if err != nil {
+		return "", err
+	}
+	if f := st.Artifacts[st.Name+".sys"]; f != "" {
+		return f, nil
+	}
+	return "", fmt.Errorf("build %s has no .sys", id)
+}
+
 func collectWait(w *int) int {
 	if w == nil {
 		return 30
@@ -323,20 +347,13 @@ func (s *Server) registerCollect() {
 	addTool(s, &mcp.Tool{Name: "sym_lookup", Description: "Windows symbols without a debugger: names to addresses, addresses to names (and source lines, for private PDBs such as your drivers'), from the module's PDB, fetched through qfa's symbol cache. For a loaded kernel module of a running VM the addresses are the live ones."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in symLookupIn) (*mcp.CallToolResult, *vmm.SymLookupResult, error) {
 			o := vmm.SymLookupOptions{VM: in.VMID, Module: in.Module, ArtifactID: in.ArtifactID, PDB: in.PDB, Queries: in.Queries, Limit: min(in.Limit, 1000)}
-			if in.Base != "" {
-				v, err := strconv.ParseUint(strings.TrimPrefix(strings.ReplaceAll(in.Base, "`", ""), "0x"), 16, 64)
-				if err != nil {
-					return nil, nil, fmt.Errorf("base: %q is not a hex address", in.Base)
-				}
-				o.Base = v
+			var err error
+			if o.Base, err = hexBase(in.Base); err != nil {
+				return nil, nil, err
 			}
 			if in.BuildID != "" {
-				st, err := s.bld.Get(in.BuildID)
-				if err != nil {
+				if o.Image, err = s.driverImage(in.BuildID); err != nil {
 					return nil, nil, err
-				}
-				if o.Image = st.Artifacts[st.Name+".sys"]; o.Image == "" {
-					return nil, nil, fmt.Errorf("build %s has no .sys", in.BuildID)
 				}
 			}
 			r, err := s.mgr.SymLookup(ctx, o)

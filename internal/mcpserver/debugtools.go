@@ -17,9 +17,17 @@ import (
 )
 
 type dbgAttachIn struct {
-	VMID         string   `json:"vm_id" jsonschema:"VM id"`
-	KernelBuild  string   `json:"kernel_build,omitempty" jsonschema:"kernel build whose vmlinux to load (default: the build the VM booted, or its distribution's kernel if kernel_symbols fetched it)"`
-	ModuleBuilds []string `json:"module_builds,omitempty" jsonschema:"module build ids whose .ko symbols lx-symbols should load (also for modules loaded later)"`
+	VMID         string         `json:"vm_id" jsonschema:"VM id"`
+	KernelBuild  string         `json:"kernel_build,omitempty" jsonschema:"kernel build whose vmlinux to load (default: the build the VM booted, or its distribution's kernel if kernel_symbols fetched it)"`
+	ModuleBuilds []string       `json:"module_builds,omitempty" jsonschema:"module build ids whose .ko symbols lx-symbols should load (also for modules loaded later)"`
+	Symbols      []dbgSymbolsIn `json:"symbols,omitempty" jsonschema:"Windows modules whose symbols to load from their PDBs, so that dbg_break takes module!function and stops show names; securekernel is found in memory, others through the guest agent, unless base is given"`
+}
+
+type dbgSymbolsIn struct {
+	Module  string `json:"module,omitempty" jsonschema:"securekernel, nt, or a loaded driver's file name, e.g. tcpip.sys"`
+	BuildID string `json:"build_id,omitempty" jsonschema:"or a build_windows_driver build"`
+	PDB     string `json:"pdb,omitempty" jsonschema:"or the PDB's symbol server path, <name>.pdb/<GUID><age>; needs base"`
+	Base    string `json:"base,omitempty" jsonschema:"the module's address, hex (default: where it is loaded now)"`
 }
 
 type dbgUserIn struct {
@@ -43,7 +51,7 @@ type dbgCommandIn struct {
 
 type dbgBreakIn struct {
 	VMID      string `json:"vm_id" jsonschema:"VM id"`
-	Location  string `json:"location" jsonschema:"function, file:line or *address; unknown locations stay pending (e.g. functions of modules not loaded yet)"`
+	Location  string `json:"location" jsonschema:"function, file:line or *address; with symbols loaded by dbg_attach, module!function[+0xoffset] (securekernel! ones always get a hardware breakpoint); unknown locations stay pending (e.g. functions of modules not loaded yet)"`
 	Hardware  bool   `json:"hardware,omitempty" jsonschema:"use a hardware breakpoint (limited to 4)"`
 	Temporary bool   `json:"temporary,omitempty" jsonschema:"delete after the first hit"`
 	Condition string `json:"condition,omitempty" jsonschema:"C condition, e.g. 'pid == 1'"`
@@ -140,7 +148,7 @@ type memData struct {
 func (s *Server) registerDebug() {
 	ro := &mcp.ToolAnnotations{ReadOnlyHint: true}
 
-	addTool(s, &mcp.Tool{Name: "dbg_attach", Description: "Attach gdb to the VM's gdbstub (the guest halts until dbg_continue or dbg_detach). Loads vmlinux and the Linux gdb scripts (lx-dmesg, lx-ps, lx-lsmod, lx-symbols...) from the kernel build. Works on a panicked VM too, to inspect the crash state."},
+	addTool(s, &mcp.Tool{Name: "dbg_attach", Description: "Attach gdb to the VM's gdbstub (the guest halts until dbg_continue or dbg_detach). Loads vmlinux and the Linux gdb scripts (lx-dmesg, lx-ps, lx-lsmod, lx-symbols...) from the kernel build. Works on a panicked VM too, to inspect the crash state. Windows: symbols loads modules' PDBs, e.g. [{\"module\":\"securekernel\"},{\"module\":\"nt\"}]; called again with symbols alone, it adds them to the attached gdb."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in dbgAttachIn) (*mcp.CallToolResult, *vmm.AttachResult, error) {
 			var dirs []string
 			for _, id := range in.ModuleBuilds {
@@ -153,7 +161,21 @@ func (s *Server) registerDebug() {
 				}
 				dirs = append(dirs, st.ArtifactDir)
 			}
-			res, err := s.mgr.DebugAttach(ctx, in.VMID, vmm.AttachOptions{KernelBuild: in.KernelBuild, ModuleDirs: dirs})
+			o := vmm.AttachOptions{KernelBuild: in.KernelBuild, ModuleDirs: dirs}
+			for _, x := range in.Symbols {
+				y := vmm.ModuleSymbols{Module: x.Module, PDB: x.PDB}
+				var err error
+				if y.Base, err = hexBase(x.Base); err != nil {
+					return nil, nil, err
+				}
+				if x.BuildID != "" {
+					if y.Image, err = s.driverImage(x.BuildID); err != nil {
+						return nil, nil, err
+					}
+				}
+				o.Symbols = append(o.Symbols, y)
+			}
+			res, err := s.mgr.DebugAttach(ctx, in.VMID, o)
 			return nil, res, err
 		})
 

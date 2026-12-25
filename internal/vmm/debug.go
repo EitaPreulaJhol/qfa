@@ -2,6 +2,7 @@ package vmm
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/hex"
@@ -30,7 +31,8 @@ const ClassDebug = "debug"
 // Debugger is a gdb attached to a VM's gdbstub, or to a process in it.
 type Debugger struct {
 	s    *gdbmi.Session
-	gone chan struct{} // of a process: closed once its port is unplugged
+	gone chan struct{}  // of a process: closed once its port is unplugged
+	mods []*debugModule // whose PDBs gdb has
 
 	Process     *DebuggedProcess `json:"process,omitempty"`
 	KernelBuild string           `json:"kernel_build,omitempty"`
@@ -122,6 +124,8 @@ type AttachOptions struct {
 	KernelBuild string
 	// ModuleDirs are searched by lx-symbols for loaded modules' .ko files.
 	ModuleDirs []string
+	// Symbols are Windows modules whose PDBs to load.
+	Symbols []ModuleSymbols
 
 	quiet bool // no event per stop (dbg_trace)
 }
@@ -129,8 +133,9 @@ type AttachOptions struct {
 // AttachResult is returned by DebugAttach.
 type AttachResult struct {
 	Debugger
-	Stop     *StopInfo `json:"stop,omitempty"`
-	Messages string    `json:"messages,omitempty"`
+	Modules  []DebugModule `json:"modules,omitempty"`
+	Stop     *StopInfo     `json:"stop,omitempty"`
+	Messages string        `json:"messages,omitempty"`
 }
 
 // DebugAttach starts gdb, loads symbols and the Linux gdb scripts, and
@@ -139,6 +144,14 @@ func (m *Manager) DebugAttach(ctx context.Context, id string, o AttachOptions) (
 	vm, err := m.Get(id)
 	if err != nil {
 		return nil, err
+	}
+	if len(o.Symbols) > 0 {
+		if err := checkModuleSymbols(vm, o.Symbols); err != nil {
+			return nil, err
+		}
+		if dbg, err := vm.debugger(); err == nil && dbg.Process == nil && o.KernelBuild == "" && len(o.ModuleDirs) == 0 {
+			return m.addDebugSymbols(ctx, vm, dbg, o.Symbols)
+		}
 	}
 	if vm.Debugging() {
 		return nil, fmt.Errorf("a debugger is already attached to VM %s", id)
@@ -163,6 +176,11 @@ func (m *Manager) DebugAttach(ctx context.Context, id string, o AttachOptions) (
 		dir = kdir // lx-* scripts also search the working directory
 	}
 	gdb, err := findGDB()
+	if err != nil {
+		return nil, err
+	}
+	// Before gdb halts the guest, whose agent has to answer.
+	mods, notes, err := m.debugModules(ctx, vm, o.Symbols)
 	if err != nil {
 		return nil, err
 	}
@@ -239,11 +257,17 @@ func (m *Manager) DebugAttach(ctx context.Context, id string, o AttachOptions) (
 			msgs.WriteString("warning: module symbols: " + err.Error() + "\n")
 		}
 	}
+	for _, n := range notes {
+		msgs.WriteString(n + "\n")
+	}
+	if err := dbg.load(ctx, mods); err != nil {
+		return fail(err)
+	}
 	vm.mu.Lock()
 	vm.dbg = dbg
 	vm.mu.Unlock()
 	vm.Events.Publish(events.Event{Class: ClassDebug, Type: "attached", Source: "gdb", Detail: "guest halted by debugger"})
-	res := &AttachResult{Debugger: *dbg, Messages: trimMessages(msgs.String())}
+	res := &AttachResult{Debugger: *dbg, Modules: dbg.modules(), Messages: trimMessages(msgs.String())}
 	res.Stop = &StopInfo{Reason: "attached"}
 	if fr, err := m.DebugFrames(ctx, id, 1); err == nil && len(fr) > 0 {
 		res.Stop.Frame = &fr[0]
@@ -547,6 +571,19 @@ func (m *Manager) DebugBreak(ctx context.Context, id, location string, hw, temp 
 	if dbg.s.Running() {
 		return nil, fmt.Errorf("the target is running; dbg_interrupt it first")
 	}
+	name := ""
+	if len(dbg.mods) > 0 || moduleSymRe.MatchString(location) && vm.OS == "windows" {
+		at, err := findDebugSymbol(dbg.mods, location)
+		if err != nil {
+			return nil, err
+		}
+		if at != nil {
+			// By address: for a name gdb reads the function's code first,
+			// which the page tables of the moment need not have.
+			name, location = at.name, fmt.Sprintf("*0x%x", at.addr)
+			hw = hw || at.secure
+		}
+	}
 	cmd := "-break-insert -f"
 	if hw {
 		cmd += " -h"
@@ -562,7 +599,9 @@ func (m *Manager) DebugBreak(ctx context.Context, id, location string, hw, temp 
 	if err != nil {
 		return nil, err
 	}
-	return bkptFrom(rec.Data["bkpt"]), nil
+	b := bkptFrom(rec.Data["bkpt"])
+	b.Func = cmp.Or(b.Func, name)
+	return b, nil
 }
 
 func bkptFrom(v any) *Breakpoint {

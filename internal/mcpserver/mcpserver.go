@@ -139,7 +139,7 @@ Kernel/driver development:
    persistent cache (kd_symbols), so debugger VMs need no network.
  - Secure Kernel (VBS, VTL1): profile securekernel, or vm_create vbs=true + win_vbs enable;
    win_securekernel finds securekernel.exe and VTL1's CR3 and resolves its symbols; break in VTL1
-   with dbg_attach + dbg_break location=*ADDR hardware=true.
+   with dbg_attach symbols=[{"module":"securekernel"}] + dbg_break location=securekernel!function.
  - image_create_from_vm turns a prepared VM (packages installed, configured) into a new base image.
  - After a crash, crash_collect packs all there is to know about it (report, registers, memory, serial log)
    into one artifact, before you restore a snapshot. proc_dump dumps a live user process, proc_stacks

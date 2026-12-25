@@ -45,8 +45,8 @@ Without a matching profile, use vm_create with explicit fields and follow the sa
   debug port: kdcom over COM2 by default, KDNET (transport net, target with no_hyperv) for
   speed. One debugger VM per target.
 - Secure Kernel (VTL1): kd covers NT, the boot path and finds securekernel.exe; VTL1 itself
-  is debugged through QEMU's gdbstub with hardware breakpoints (dbg_attach + dbg_break
-  hardware=true) at the addresses win_securekernel resolves. Detach one debugger before
+  is debugged through QEMU's gdbstub with hardware breakpoints: dbg_attach with symbols
+  [{"module":"securekernel"}], then dbg_break securekernel!function. Detach one debugger before
   using the other when they would both stop the guest.
 
 ## Windows debugging pitfalls

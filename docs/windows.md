@@ -339,10 +339,25 @@ qfa call vm_create '{"profile":"securekernel","name":"ium"}'   # all of the belo
 qfa call win_securekernel '{"vm_id":"<id>","symbols":["IumInvokeSecureService"]}'
 # -> base 0xfffff8062e429000, cr3 0x7600000, symbols {IumInvokeSecureService: 0xfffff8062e43c7f0}
 qfa call mem_read '{"vm_id":"<id>","cr3":"0x7600000","addr":"0xfffff8062e43c7f0","len":64}'   # VTL1's memory, any time
-qfa call dbg_attach '{"vm_id":"<id>"}'
-qfa call dbg_break '{"vm_id":"<id>","location":"*0xfffff8062e43c7f0","hardware":true}'
+qfa call dbg_attach '{"vm_id":"<id>","symbols":[{"module":"securekernel"},{"module":"nt"}]}'
+qfa call dbg_break '{"vm_id":"<id>","location":"securekernel!IumInvokeSecureService"}'
 qfa call dbg_continue '{"vm_id":"<id>","wait_s":180}'   # -> breakpoint-hit in VTL1
 ```
+
+**Names in gdb.** gdb does not read PDBs, so `symbols` turns them into
+symbol files it reads, each loaded where its module is: `securekernel` (found
+in memory), `nt` and loaded drivers (`tcpip.sys`; asked of the guest agent
+before gdb halts the guest), a driver build (`build_id`), or any `pdb` with
+its `base`. `dbg_break` then takes `module!function`, with `+0x10` after it if
+need be, or the function alone if only one module has it; `securekernel!`
+gets a hardware breakpoint by itself. Stops, `info symbol`, `x/i` and `x/2gx
+&NtBuildNumber` show and take the names. Set breakpoints with `dbg_break`
+rather than `dbg_command break`: gdb reads a function's code before it breaks
+on its name, and the page tables of the moment may not map VTL1.
+`dbg_attach` again with `symbols` alone adds more to the attached gdb. The
+symbols have no types, source lines or unwind data, so backtraces past the
+first frame are guesses; and after a reset the modules are elsewhere, so attach
+again.
 
 Limits: hardware breakpoints only (4; software breakpoints do not work in
 VTL1), single-stepping in VTL1 is unreliable (set another breakpoint and

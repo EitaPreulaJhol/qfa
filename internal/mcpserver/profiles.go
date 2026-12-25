@@ -345,7 +345,7 @@ func (s *Server) registerProfiles() {
 			return nil, r, err
 		})
 
-	addTool(s, &mcp.Tool{Name: "win_securekernel", Description: "Locate the Windows Secure Kernel (securekernel.exe, VTL1) in a VBS VM: its base in this boot and VTL1's CR3 (for mem_read, mem_search and mem_translate cr3=...), found in the guest's physical memory (under a minute), without kd, a reboot or the guest agent, and the given names resolved to addresses with its PDB. With kd attached the symbols are loaded there too (kd breaks in for it). NT's debugger cannot stop in VTL1: break there with dbg_attach + dbg_break location=*ADDR hardware=true (max 4; software breakpoints fail in VTL1; single-stepping is unreliable). Addresses change at every boot (KASLR), not across snapshot_restore."},
+	addTool(s, &mcp.Tool{Name: "win_securekernel", Description: "Locate the Windows Secure Kernel (securekernel.exe, VTL1) in a VBS VM: its base in this boot and VTL1's CR3 (for mem_read, mem_search and mem_translate cr3=...), found in the guest's physical memory (under a minute), without kd, a reboot or the guest agent, and the given names resolved to addresses with its PDB. With kd attached the symbols are loaded there too (kd breaks in for it). NT's debugger cannot stop in VTL1: break there with dbg_attach symbols=[{\"module\":\"securekernel\"}] + dbg_break location=securekernel!function (hardware, max 4; single-stepping is unreliable). Addresses change at every boot (KASLR), not across snapshot_restore."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in winSKIn) (*mcp.CallToolResult, *vmm.SKResult, error) {
 			r, err := s.mgr.WinSecureKernel(ctx, in.VMID, vmm.SKOptions{Symbols: in.Symbols, Reboot: in.Reboot,
 				Wait: time.Duration(capInt(in.WaitS, 600, 1800)) * time.Second})
