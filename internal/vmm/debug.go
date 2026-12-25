@@ -759,7 +759,7 @@ var symOffRe = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_.$]*)(\+(0x[0-9a-fA-F]+
 // ResolveAddress turns "0xffff...", "symbol" or "symbol+off" into an
 // address, using the System.map of the VM's kernel build for symbols.
 func (m *Manager) ResolveAddress(vm *VM, s string) (uint64, error) {
-	s = strings.TrimSpace(s)
+	s = strings.ReplaceAll(strings.TrimSpace(s), "`", "") // as kd writes them
 	if hexAddrRe.MatchString(s) {
 		return strconv.ParseUint(strings.TrimPrefix(s, "0x"), 16, 64)
 	}
@@ -821,7 +821,7 @@ func (m *Manager) ReadMemory(ctx context.Context, id, addr string, length int, p
 	if err != nil {
 		return 0, nil, err
 	}
-	name := fmt.Sprintf("mem-%d.bin", time.Now().UnixNano())
+	name := fmt.Sprintf("mem-%d.bin", memFile.Add(1))
 	args := map[string]any{"val": a, "size": length, "filename": vm.inRun(name)}
 	cmd := "pmemsave"
 	if !phys {

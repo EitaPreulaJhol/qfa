@@ -292,6 +292,25 @@ access the first time). Linux symbols are generated from the kernel build's
 vmlinux with dwarf2json (about 30 s the first time, then cached with the
 build); module symbols are not included.
 
+## Reading memory: mem_read
+
+`mem_read` reads virtual or physical memory from outside the guest, without a
+debugger and also after a panic. With `ranges` it reads up to 256 places in
+one call (1 MiB in all), to follow the pointers of a structure or to walk
+tables of one's own:
+
+```sh
+bin/qfa call mem_read '{"vm_id":"<id>","addr":"0xffffffff82a00000","len":256}'
+bin/qfa call mem_read '{"vm_id":"<id>","format":"u64","cr3":"0x1ae000","ranges":[
+  {"addr":"0xffffb80f12345080","len":64}, {"addr":"0xffffb80f1234a000","len":16}, {"addr":"0x7fe0000","len":4096,"phys":true}]}'
+```
+
+- A range that cannot be read has an `error` in its place; the others are
+  still read. The guest runs on between them: `vm_pause` it for one instant.
+- Virtual addresses are translated with what vCPU `cpu` uses at that moment,
+  which changes with the process it runs. With `cr3` all ranges are read in
+  the same address space.
+
 ## Searching memory: mem_search
 
 `mem_search` finds bytes, text, pointers and regular expressions in guest

@@ -169,6 +169,10 @@ func (m *Manager) runningKernel(ctx context.Context, vm *VM, only string) (*kern
 	if err != nil {
 		return nil, err
 	}
+	pt, err := m.pageTables(ctx, vm)
+	if err != nil {
+		return nil, err
+	}
 	for _, cpu := range splitCPUs(regs) {
 		idt, cr3 := hexMatch(hmpIDTRe, cpu), hexMatch(hmpCR3Re, cpu)
 		if idt == 0 || cr3 == 0 {
@@ -177,7 +181,7 @@ func (m *Manager) runningKernel(ctx context.Context, vm *VM, only string) (*kern
 		// In user mode, page table isolation leaves the kernel out of the
 		// tables; its own are the page before.
 		for _, c := range []uint64{cr3, cr3 &^ 0x1000} {
-			gate, err := m.ReadVirtualCR3(ctx, vm.ID, c, idt, 16)
+			gate, err := pt.read(c, idt, 16)
 			if err != nil {
 				continue
 			}
@@ -190,7 +194,7 @@ func (m *Manager) runningKernel(ctx context.Context, vm *VM, only string) (*kern
 				if !ok {
 					continue
 				}
-				notes, err := m.ReadVirtualCR3(ctx, vm.ID, c, k.NotesAddr+off, int(k.NotesSize))
+				notes, err := pt.read(c, k.NotesAddr+off, int(k.NotesSize))
 				if err != nil || debuginfo.NoteBuildID(notes) != k.BuildID {
 					continue
 				}

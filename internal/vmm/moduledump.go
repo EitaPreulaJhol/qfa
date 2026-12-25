@@ -262,10 +262,14 @@ func (m *Manager) kernelCR3(ctx context.Context, vm *VM, va uint64) (uint64, err
 		if err != nil {
 			return 0, err
 		}
+		pt, err := m.pageTables(ctx, vm)
+		if err != nil {
+			return 0, err
+		}
 		for _, cr3 := range all {
 			for _, c := range []uint64{cr3, cr3 &^ 0x1000} { // Linux: the kernel's half of the pair
 				if c == cr3 || vm.OS != "windows" {
-					if w, err := m.WalkPage(ctx, vm.ID, c, va, 0); err == nil && w.PA != "" {
+					if w, err := pt.walk(c, va); err == nil && w.PA != "" {
 						return c, nil
 					}
 				}
@@ -287,7 +291,11 @@ func (m *Manager) readKernel(ctx context.Context, vm *VM, cr3, va uint64, n int,
 	if err != nil {
 		return nil, nil, err
 	}
-	mapped, err := mappedRanges(cr3, va, va+uint64(n)-1, func(pa uint64) ([]byte, error) {
+	depth, err := m.pagingDepth(ctx, vm)
+	if err != nil {
+		return nil, nil, err
+	}
+	mapped, err := mappedRanges(cr3, depth, va, va+uint64(n)-1, func(pa uint64) ([]byte, error) {
 		if len(inRAM([]memRange{{0, pa, 4096}}, ram)) == 0 {
 			return nil, nil
 		}

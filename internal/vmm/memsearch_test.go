@@ -63,9 +63,24 @@ func TestMappedRanges(t *testing.T) {
 		{1 << 63, 1<<64 - 1, []memRange{{high, 0x40000000, 2 << 20}}},
 		{0x5000, 0x6000, nil},
 	} {
-		got, err := mappedRanges(0x1000|0x18, c.from, c.to, read)
+		got, err := mappedRanges(0x1000|0x18, 4, c.from, c.to, read)
 		if err != nil || !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%x-%x: %x, %v", c.from, c.to, got, err)
+		}
+	}
+	// The same tables below a fifth level, which has them twice: for the low
+	// half, and at its end for the kernel's.
+	set(0x7000, 0, 0x1000|1)
+	set(0x7000, 511, 0x1000|1)
+	for _, c := range []struct {
+		from, to uint64
+		want     []memRange
+	}{
+		{0, 1<<47 - 1, []memRange{{0x1000, 0x10000, 0x2000}, {0x3000, 0x20000, 0x1000}}},
+		{high + 0x100, high + 0x10ff, []memRange{{high + 0x100, 0x40000100, 0x1000}}},
+	} {
+		if got, err := mappedRanges(0x7000, 5, c.from, c.to, read); err != nil || !reflect.DeepEqual(got, c.want) {
+			t.Errorf("5 levels, %x-%x: %x, %v", c.from, c.to, got, err)
 		}
 	}
 	if got := inRAM([]memRange{{0x7000, 0xf000, 0x3000}}, []memRange{{0, 0, 0x10000}, {0x11000, 0x11000, 0x1000}}); !reflect.DeepEqual(got, []memRange{{0x7000, 0xf000, 0x1000}, {0x9000, 0x11000, 0x1000}}) {

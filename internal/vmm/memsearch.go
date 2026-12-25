@@ -136,7 +136,11 @@ func (m *Manager) MemSearch(ctx context.Context, id string, o MemSearchOptions) 
 				res.Where = fmt.Sprintf("0x%x-0x%x with CR3 0x%x", addr, end, cr3)
 				t.Logf("reading the page tables")
 				tables := 0
-				mapped, err := mappedRanges(cr3, addr, end, func(pa uint64) ([]byte, error) {
+				depth, err := m.pagingDepth(ctx, vm)
+				if err != nil {
+					return nil, err
+				}
+				mapped, err := mappedRanges(cr3, depth, addr, end, func(pa uint64) ([]byte, error) {
 					if tables++; tables > searchTables {
 						return nil, errors.New("too much is mapped there: give a smaller range")
 					}
@@ -296,9 +300,9 @@ func inRAM(rs, ram []memRange) []memRange {
 	return out
 }
 
-// mappedRanges lists what the page tables at cr3 map in [from, to], in
+// mappedRanges lists what the page tables at cr3, of 4 or 5 levels, map in [from, to], in
 // order, pages that follow each other joined. table returns a 4 KiB table.
-func mappedRanges(cr3, from, to uint64, table func(pa uint64) ([]byte, error)) ([]memRange, error) {
+func mappedRanges(cr3 uint64, depth int, from, to uint64, table func(pa uint64) ([]byte, error)) ([]memRange, error) {
 	var out []memRange
 	add := func(va, pa, size uint64) {
 		// The first and the last page may be wanted in part.
@@ -314,6 +318,7 @@ func mappedRanges(cr3, from, to uint64, table func(pa uint64) ([]byte, error)) (
 		}
 		out = append(out, memRange{va, pa, size})
 	}
+	top := uint(12 + 9*(depth-1))
 	var level func(pa, base uint64, shift uint) error
 	level = func(pa, base uint64, shift uint) error {
 		b, err := table(pa)
@@ -324,8 +329,8 @@ func mappedRanges(cr3, from, to uint64, table func(pa uint64) ([]byte, error)) (
 		for i := range uint64(512) {
 			e := binary.LittleEndian.Uint64(b[i*8:])
 			va := base + i<<shift
-			if shift == 39 && i >= 256 {
-				va |= 0xffff << 48
+			if shift == top && i >= 256 {
+				va |= ^uint64(0) << (top + 9)
 			}
 			if e&ptePresent == 0 || va+(size-1) < from || va > to {
 				continue
@@ -343,6 +348,6 @@ func mappedRanges(cr3, from, to uint64, table func(pa uint64) ([]byte, error)) (
 		}
 		return nil
 	}
-	err := level(cr3&pteAddrMask, 0, 39)
+	err := level(cr3&pteAddrMask, 0, top)
 	return out, err
 }

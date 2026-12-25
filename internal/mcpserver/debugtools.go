@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -80,14 +81,22 @@ type dbgEvalOut struct {
 	Value string `json:"value"`
 }
 
+type memRangeIn struct {
+	Addr string `json:"addr" jsonschema:"as the call's addr"`
+	Len  int    `json:"len" jsonschema:"bytes to read"`
+	Phys bool   `json:"phys,omitempty" jsonschema:"this one is a physical address"`
+	CR3  string `json:"cr3,omitempty" jsonschema:"page tables for this one (default: the call's cr3)"`
+}
+
 type memReadIn struct {
-	VMID   string `json:"vm_id" jsonschema:"VM id"`
-	Addr   string `json:"addr" jsonschema:"hex address, or kernel symbol[+offset] (resolved with the VM kernel build's System.map)"`
-	Len    int    `json:"len" jsonschema:"bytes to read (max 1048576)"`
-	Phys   bool   `json:"phys,omitempty" jsonschema:"treat addr as a guest physical address"`
-	CPU    int    `json:"cpu,omitempty" jsonschema:"vCPU whose page tables translate virtual addresses (default 0)"`
-	CR3    string `json:"cr3,omitempty" jsonschema:"hex CR3: translate with these page tables instead of a vCPU's current ones, e.g. the Secure Kernel's (VTL1) CR3 from dbg_registers at a VTL1 breakpoint, or another process's directory base"`
-	Format string `json:"format,omitempty" jsonschema:"hexdump (default), u64 (little-endian words) or base64"`
+	VMID   string       `json:"vm_id" jsonschema:"VM id"`
+	Addr   string       `json:"addr,omitempty" jsonschema:"hex address, or kernel symbol[+offset] (resolved with the VM kernel build's System.map)"`
+	Len    int          `json:"len,omitempty" jsonschema:"bytes to read (max 1048576)"`
+	Ranges []memRangeIn `json:"ranges,omitempty" jsonschema:"instead of addr and len: several places in one call (at most 256, 1048576 bytes in all). One that cannot be read has an error in its place, the others are still read"`
+	Phys   bool         `json:"phys,omitempty" jsonschema:"treat addr as a guest physical address"`
+	CPU    int          `json:"cpu,omitempty" jsonschema:"vCPU whose page tables translate virtual addresses (default 0)"`
+	CR3    string       `json:"cr3,omitempty" jsonschema:"hex CR3: translate with these page tables instead of a vCPU's current ones, e.g. the Secure Kernel's (VTL1) CR3 from dbg_registers at a VTL1 breakpoint, or another process's directory base"`
+	Format string       `json:"format,omitempty" jsonschema:"hexdump (default), u64 (little-endian words) or base64"`
 }
 
 type memPatternIn struct {
@@ -115,8 +124,14 @@ type memSearchIn struct {
 }
 
 type memReadOut struct {
-	Addr string   `json:"addr"`
-	Len  int      `json:"len"`
+	memData
+	Ranges []memData `json:"ranges,omitempty"` // in the order asked for
+}
+
+type memData struct {
+	Addr string   `json:"addr,omitempty"`
+	Len  int      `json:"len,omitempty"`
+	Err  string   `json:"error,omitempty"`
 	Dump string   `json:"hexdump,omitempty"`
 	U64  []string `json:"u64,omitempty"`
 	B64  string   `json:"base64,omitempty"`
@@ -201,36 +216,58 @@ func (s *Server) registerDebug() {
 			return nil, dbgEvalOut{Value: v}, err
 		})
 
-	addTool(s, &mcp.Tool{Name: "mem_read", Description: "Read guest memory (virtual or physical) through QEMU, with or without a debugger attached, even while the guest runs or after a panic.", Annotations: ro},
+	addTool(s, &mcp.Tool{Name: "mem_read", Description: "Read guest memory (virtual or physical) through QEMU, with or without a debugger attached, even while the guest runs or after a panic. ranges reads many places in one call, e.g. the fields that a structure points to.", Annotations: ro},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in memReadIn) (*mcp.CallToolResult, memReadOut, error) {
-			var addr uint64
-			var b []byte
-			var err error
-			if in.CR3 != "" && !in.Phys {
-				var cr3 uint64
-				if addr, err = parseHex(in.Addr); err == nil {
-					if cr3, err = parseHex(in.CR3); err == nil {
-						b, err = s.mgr.ReadVirtualCR3(ctx, in.VMID, cr3, addr, in.Len)
-					}
-				}
-			} else {
-				addr, b, err = s.mgr.ReadMemory(ctx, in.VMID, in.Addr, in.Len, in.Phys, in.CPU)
+			ask := in.Ranges
+			if len(ask) == 0 {
+				ask = []memRangeIn{{Addr: in.Addr, Len: in.Len}}
+			} else if in.Addr != "" || in.Len != 0 {
+				return nil, memReadOut{}, fmt.Errorf("give addr and len, or ranges")
 			}
+			switch in.Format {
+			case "", "hexdump", "u64", "base64":
+			default:
+				return nil, memReadOut{}, fmt.Errorf("format must be hexdump, u64 or base64")
+			}
+			rs := make([]vmm.MemRange, len(ask))
+			for i, r := range ask {
+				rs[i] = vmm.MemRange{Addr: r.Addr, Len: r.Len, Phys: r.Phys || in.Phys && r.CR3 == ""}
+				if cr3 := cmp.Or(r.CR3, in.CR3); cr3 != "" && !rs[i].Phys {
+					v, err := parseHex(cr3)
+					if err != nil {
+						return nil, memReadOut{}, err
+					}
+					rs[i].CR3 = v
+				}
+			}
+			got, err := s.mgr.ReadRanges(ctx, in.VMID, rs, in.CPU)
 			if err != nil {
 				return nil, memReadOut{}, err
 			}
-			out := memReadOut{Addr: fmt.Sprintf("0x%x", addr), Len: len(b)}
-			switch in.Format {
-			case "", "hexdump":
-				out.Dump = vmm.HexDump(addr, b)
-			case "u64":
-				for i := 0; i+8 <= len(b); i += 8 {
-					out.U64 = append(out.U64, fmt.Sprintf("0x%016x", binary.LittleEndian.Uint64(b[i:])))
+			var out memReadOut
+			for i, g := range got {
+				if g.Err != nil {
+					if len(in.Ranges) == 0 {
+						return nil, memReadOut{}, g.Err
+					}
+					out.Ranges = append(out.Ranges, memData{Addr: ask[i].Addr, Err: g.Err.Error()})
+					continue
 				}
-			case "base64":
-				out.B64 = base64.StdEncoding.EncodeToString(b)
-			default:
-				return nil, memReadOut{}, fmt.Errorf("format must be hexdump, u64 or base64")
+				d := memData{Addr: fmt.Sprintf("0x%x", g.Addr), Len: len(g.Data)}
+				switch in.Format {
+				case "u64":
+					for i := 0; i+8 <= len(g.Data); i += 8 {
+						d.U64 = append(d.U64, fmt.Sprintf("0x%016x", binary.LittleEndian.Uint64(g.Data[i:])))
+					}
+				case "base64":
+					d.B64 = base64.StdEncoding.EncodeToString(g.Data)
+				default:
+					d.Dump = vmm.HexDump(g.Addr, g.Data)
+				}
+				out.Ranges = append(out.Ranges, d)
+			}
+			if len(in.Ranges) == 0 {
+				out = memReadOut{memData: out.Ranges[0]}
 			}
 			return nil, out, nil
 		})

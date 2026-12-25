@@ -3,13 +3,12 @@ package vmm
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
-	"time"
+	"sync/atomic"
 )
 
 // Page walks with an explicit CR3: virtual memory of any address space,
@@ -49,13 +48,16 @@ type PageWalk struct {
 	Fault    string         `json:"fault,omitempty"` // not present at this level
 }
 
+// memFile numbers the files that QEMU saves memory to.
+var memFile atomic.Int64
+
 // readPhys reads guest physical memory.
 func (m *Manager) readPhys(ctx context.Context, vm *VM, pa uint64, n int) ([]byte, error) {
 	q, err := vm.QMP()
 	if err != nil {
 		return nil, err
 	}
-	name := fmt.Sprintf("pmem-%d.bin", time.Now().UnixNano())
+	name := fmt.Sprintf("pmem-%d.bin", memFile.Add(1))
 	if err := q.Execute(ctx, "pmemsave", map[string]any{"val": pa, "size": n, "filename": vm.inRun(name)}, nil); err != nil {
 		return nil, err
 	}
@@ -122,54 +124,90 @@ func (m *Manager) WalkPage(ctx context.Context, id string, cr3, va uint64, cpu i
 			return nil, err
 		}
 	}
+	p, err := m.pageTables(ctx, vm)
+	if err != nil {
+		return nil, err
+	}
+	return p.walk(cr3, va)
+}
+
+// pageTables walks a guest's page tables. The tables it reads are kept, whole:
+// the walks of neighbouring pages share theirs. So it is for one look only.
+type pageTables struct {
+	depth  int
+	ram    []memRange
+	phys   func(pa uint64, n int) ([]byte, error)
+	tables map[uint64][]byte
+}
+
+func (m *Manager) pageTables(ctx context.Context, vm *VM) (*pageTables, error) {
 	depth, err := m.pagingDepth(ctx, vm)
 	if err != nil {
 		return nil, err
 	}
-	return m.walkVM(ctx, vm, cr3, va, depth)
+	ram, err := vm.ramRanges(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &pageTables{depth: depth, ram: ram, tables: map[uint64][]byte{},
+		phys: func(pa uint64, n int) ([]byte, error) { return m.readPhys(ctx, vm, pa, n) }}, nil
 }
 
-func (m *Manager) walkVM(ctx context.Context, vm *VM, cr3, va uint64, depth int) (*PageWalk, error) {
-	return walk(cr3, va, depth, func(pa uint64) (uint64, error) {
-		b, err := m.readPhys(ctx, vm, pa, 8)
-		if err != nil {
+func (p *pageTables) entry(pa uint64) (uint64, error) {
+	at, off := pa&^0xfff, pa&0xfff
+	t, ok := p.tables[at]
+	if !ok {
+		if len(inRAM([]memRange{{0, at, 4096}}, p.ram)) == 0 {
+			// Firmware has tables in ROM. A wrong CR3 leads to devices, where
+			// reading a whole page could do something.
+			b, err := p.phys(pa, 8)
+			if err != nil {
+				return 0, err
+			}
+			return binary.LittleEndian.Uint64(b), nil
+		}
+		var err error
+		if t, err = p.phys(at, 4096); err != nil {
 			return 0, err
 		}
-		return binary.LittleEndian.Uint64(b), nil
-	})
+		p.tables[at] = t
+	}
+	return binary.LittleEndian.Uint64(t[off:]), nil
 }
 
-// ReadVirtualCR3 reads n bytes at va in the address space of cr3.
-func (m *Manager) ReadVirtualCR3(ctx context.Context, id string, cr3, va uint64, n int) ([]byte, error) {
-	if n <= 0 || n > 1<<20 {
-		return nil, errors.New("len must be 1..1048576")
-	}
-	vm, err := m.Get(id)
-	if err != nil {
-		return nil, err
-	}
-	depth, err := m.pagingDepth(ctx, vm)
-	if err != nil {
-		return nil, err
-	}
-	var out []byte
-	for n > 0 {
-		w, err := m.walkVM(ctx, vm, cr3, va, depth)
+func (p *pageTables) walk(cr3, va uint64) (*PageWalk, error) { return walk(cr3, va, p.depth, p.entry) }
+
+// read reads n bytes at va, in as few pieces as they lie in.
+func (p *pageTables) read(cr3, va uint64, n int) ([]byte, error) {
+	var runs []memRange
+	for left := uint64(n); left > 0; {
+		w, err := p.walk(cr3, va)
 		if err != nil {
 			return nil, err
 		}
 		if w.PA == "" {
 			return nil, fmt.Errorf("0x%x is not mapped (%s)", va, w.Fault)
 		}
-		pa, _ := strconv.ParseUint(w.PA[2:], 16, 64)
-		chunk := min(n, int(0x1000-va&0xfff))
-		b, err := m.readPhys(ctx, vm, pa, chunk)
+		pa, err := strconv.ParseUint(w.PA[2:], 16, 64)
+		if err != nil {
+			return nil, err
+		}
+		page := map[string]uint64{"4K": 4 << 10, "2M": 2 << 20, "1G": 1 << 30}[w.PageSize]
+		size := min(left, page-va&(page-1))
+		if i := len(runs) - 1; i >= 0 && runs[i].pa+runs[i].size == pa {
+			runs[i].size += size
+		} else {
+			runs = append(runs, memRange{va, pa, size})
+		}
+		va, left = va+size, left-size
+	}
+	out := make([]byte, 0, n)
+	for _, r := range runs {
+		b, err := p.phys(r.pa, int(r.size))
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, b...)
-		va += uint64(chunk)
-		n -= chunk
 	}
 	return out, nil
 }
