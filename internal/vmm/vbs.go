@@ -22,9 +22,10 @@ import (
 // debugger (kd) cannot see VTL1, but QEMU's gdbstub sees every VTL: the
 // Secure Kernel is debugged with gdb hardware breakpoints (dbg_break
 // hardware=true) at addresses kd computes from the PDB once it knows where
-// winload put the image. winload prints that base to the boot debugger
+// winload put the image. qfa finds that in the guest's memory (skfind.go).
+// Should it not be there, winload prints the base to the boot debugger
 // ("SecureKernel virtual image base = 0x... Image size = 0x...") when boot
-// debugging is on, which is how qfa finds it.
+// debugging is on.
 
 const powershell = `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
 
@@ -33,9 +34,12 @@ var skBaseRe = regexp.MustCompile(`SecureKernel virtual image base = 0x([0-9A-Fa
 
 // SecureKernel is where winload loaded securekernel.exe in the current boot.
 type SecureKernel struct {
-	Base      string `json:"base"`
-	Size      string `json:"size"`
-	Entry     string `json:"entry,omitempty"`
+	Base  string `json:"base"`
+	Size  string `json:"size"`
+	Entry string `json:"entry,omitempty"`
+	// CR3 is VTL1's page tables, for mem_read, mem_search and mem_translate.
+	CR3       string `json:"cr3,omitempty"`
+	PDB       string `json:"pdb,omitempty"`
 	Timestamp string `json:"timestamp,omitempty"` // PE TimeDateStamp of the guest's securekernel.exe
 	Seq       int64  `json:"event_seq"`           // the "securekernel" event
 }
@@ -124,11 +128,15 @@ $h = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenar
 // psRun runs a PowerShell script in a Windows guest and fails on a non-zero
 // exit.
 func psRun(ctx context.Context, vm *VM, script string, timeout time.Duration) (string, error) {
+	timeout = vm.patience(timeout)
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res, err := vm.QGA().Exec(cctx, powershell, []string{"-NoProfile", "-NonInteractive", "-Command", script}, nil, 256<<10)
 	if err != nil {
 		return "", err
+	}
+	if res.TimedOut {
+		return "", fmt.Errorf("powershell did not finish in %s: is the guest still starting?", timeout)
 	}
 	if res.ExitCode == nil || *res.ExitCode != 0 {
 		return "", fmt.Errorf("powershell failed: %s", strings.TrimSpace(res.Stdout+"\n"+res.Stderr))
@@ -252,7 +260,7 @@ Set-ItemProperty "$k\Scenarios\HypervisorEnforcedCodeIntegrity" Enabled 0 -Type 
 	}
 	res, err := status()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s and the guest rebooted, but its state could not be read: %w", done, err)
 	}
 	vm.Events.Publish(events.Event{Class: events.ClassLifecycle, Type: "vbs", Source: "qfa", Detail: "VBS " + res.StatusText})
 	res.Message = fmt.Sprintf("%s; rebooted in %s", done, time.Since(start).Round(time.Second))
@@ -269,7 +277,8 @@ Set-ItemProperty "$k\Scenarios\HypervisorEnforcedCodeIntegrity" Enabled 0 -Type 
 type SKOptions struct {
 	// Symbols to resolve (securekernel!Name), e.g. IumInvokeSecureService.
 	Symbols []string
-	// Reboot even if the base of the current boot is known.
+	// Reboot, to read winload's report through kd, instead of looking in
+	// memory.
 	Reboot bool
 	Wait   time.Duration // for the reboot (default 10 min)
 }
@@ -284,10 +293,10 @@ type SKResult struct {
 
 var kdSymRe = regexp.MustCompile("(?m)^([0-9a-f]{8}`[0-9a-f]{8})\\s+securekernel!(\\S+)")
 
-// WinSecureKernel finds securekernel.exe in a VBS guest with kd attached,
-// loads its symbols in kd and resolves the given names to VTL1 addresses.
-// If the current boot's base was not seen, boot debugging is turned on and
-// the guest rebooted (kd stays attached and reads winload's line).
+// WinSecureKernel finds securekernel.exe in a VBS guest and resolves the
+// given names to VTL1 addresses; with kd attached, it loads the symbols there
+// too. Should memory not have it and kd be attached, boot debugging is turned
+// on and the guest rebooted (kd stays attached and reads winload's line).
 func (m *Manager) WinSecureKernel(ctx context.Context, id string, o SKOptions) (*SKResult, error) {
 	vm, err := m.Get(id)
 	if err != nil {
@@ -296,20 +305,44 @@ func (m *Manager) WinSecureKernel(ctx context.Context, id string, o SKOptions) (
 	if vm.OS != "windows" {
 		return nil, errors.New("not a Windows VM")
 	}
-	if vm.kdSession() == nil {
-		return nil, errors.New("kd is not attached: kd_attach first (qfa reads the Secure Kernel's base from winload's boot debugger output)")
+	kd := vm.kdSession()
+	if kd != nil && kd.Transport == "dump" {
+		kd = nil
+	}
+	if o.Reboot && kd == nil {
+		return nil, errors.New("reboot reads winload's report through kd: kd_attach first, or leave reboot out")
 	}
 	if o.Wait <= 0 {
 		o.Wait = 10 * time.Minute
 	}
 	for _, s := range o.Symbols {
-		if !regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_@?$*]*$`).MatchString(s) {
+		if !regexp.MustCompile(`^[A-Za-z_?*][A-Za-z0-9_@?$*]*$`).MatchString(s) {
 			return nil, fmt.Errorf("invalid symbol %q", s)
 		}
 	}
 	var msgs []string
-	sk := vm.currentSK()
-	if sk == nil || o.Reboot {
+	var sk *SecureKernel
+	if !o.Reboot {
+		if sk, msgs, err = m.findSecureKernel(ctx, vm); err != nil {
+			if kd == nil || ctx.Err() != nil {
+				return nil, err
+			}
+			sk, msgs = vm.currentSK(), []string{"not found in memory: " + err.Error()}
+		}
+	}
+	if kd == nil {
+		res := &SKResult{SecureKernel: *sk}
+		if len(o.Symbols) > 0 {
+			var notes []string
+			if res.Symbols, res.Missing, notes, err = m.skSymbols(ctx, sk, o.Symbols); err != nil {
+				notes = []string{"no symbols: " + err.Error()}
+			}
+			msgs = append(msgs, notes...)
+		}
+		res.Message = strings.Join(append(msgs, "read VTL1 with mem_read, mem_search and mem_translate cr3="+sk.CR3+"; break there with dbg_attach + dbg_break location=*ADDR hardware=true (software breakpoints do not work there)"), "; ")
+		return res, nil
+	}
+	if sk == nil {
 		if kdBroken(vm) {
 			if _, err := m.KDCommand(ctx, id, "g", 2*time.Second); err != nil {
 				return nil, err
@@ -347,13 +380,10 @@ func (m *Manager) WinSecureKernel(ctx context.Context, id string, o SKOptions) (
 	res := &SKResult{SecureKernel: *sk}
 	// The PE timestamp names the PDB on the symbol server; VTL1 memory is
 	// unreadable from NT, so kd cannot read the header itself.
-	ts, err := psRun(ctx, vm, `$b = [IO.File]::ReadAllBytes("$env:windir\System32\securekernel.exe"); $p = [BitConverter]::ToInt32($b, 0x3c); '{0:x}' -f [BitConverter]::ToUInt32($b, $p + 8)`, time.Minute)
-	if err != nil {
-		return nil, fmt.Errorf("read securekernel.exe's timestamp: %w", err)
-	}
-	res.Timestamp = "0x" + strings.TrimSpace(ts)
-	if _, err := strconv.ParseUint(strings.TrimPrefix(res.Timestamp, "0x"), 16, 32); err != nil {
-		return nil, fmt.Errorf("unexpected timestamp %q", ts)
+	if res.Timestamp == "" {
+		if err := m.skStamp(ctx, vm, &res.SecureKernel); err != nil {
+			return nil, err
+		}
 	}
 	running := !kdBroken(vm)
 	if r, err := m.KDBreak(ctx, id, time.Minute); err != nil {
@@ -387,6 +417,19 @@ func (m *Manager) WinSecureKernel(ctx context.Context, id string, o SKOptions) (
 	msgs = append(msgs, "kd has securekernel symbols loaded (x securekernel!..., ln ADDR); break in VTL1 with dbg_attach + dbg_break location=*ADDR hardware=true (software breakpoints do not work there)")
 	res.Message = strings.Join(msgs, "; ")
 	return res, nil
+}
+
+// skStamp reads the timestamp of the guest's securekernel.exe.
+func (m *Manager) skStamp(ctx context.Context, vm *VM, sk *SecureKernel) error {
+	ts, err := psRun(ctx, vm, `$b = [IO.File]::ReadAllBytes("$env:windir\System32\securekernel.exe"); $p = [BitConverter]::ToInt32($b, 0x3c); '{0:x}' -f [BitConverter]::ToUInt32($b, $p + 8)`, time.Minute)
+	if err != nil {
+		return fmt.Errorf("read securekernel.exe's timestamp: %w", err)
+	}
+	sk.Timestamp = "0x" + strings.TrimSpace(ts)
+	if _, err := strconv.ParseUint(strings.TrimPrefix(sk.Timestamp, "0x"), 16, 32); err != nil {
+		return fmt.Errorf("unexpected timestamp %q", ts)
+	}
+	return nil
 }
 
 // KDConfigureHypervisor turns debugging of the Windows hypervisor (hvix64)

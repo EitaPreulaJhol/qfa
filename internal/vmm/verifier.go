@@ -139,10 +139,11 @@ func (m *Manager) winReboot(ctx context.Context, vm *VM) error {
 	if _, err := g.Exec(ctx, `C:\Windows\System32\shutdown.exe`, []string{"/r", "/t", "0"}, nil, 4096); err != nil {
 		return err
 	}
-	wctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	wait := vm.patience(5 * time.Minute)
+	wctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	if ev := vm.Events.Wait(wctx, after, []string{"reset"}); ev == nil {
-		return errors.New("no reset within 5 minutes")
+		return fmt.Errorf("no reset within %s", wait)
 	}
 	for wctx.Err() == nil {
 		pctx, pcancel := context.WithTimeout(wctx, 5*time.Second)
@@ -156,7 +157,7 @@ func (m *Manager) winReboot(ctx context.Context, vm *VM) error {
 		}
 		time.Sleep(2 * time.Second)
 	}
-	return errors.New("guest agent did not come back within 5 minutes")
+	return fmt.Errorf("guest agent did not come back within %s", wait)
 }
 
 // verifierFlagNames are Driver Verifier's flags ("verifier /querysettings").

@@ -95,6 +95,15 @@ func (m *Manager) accelOf(o CreateOptions) string {
 	return firstNonEmpty(o.Accel, m.cfg.Native.Accel)
 }
 
+// patience is how long to wait for what takes a guest d at most, where the
+// CPU is emulated: Windows with VBS then needs minutes to start PowerShell.
+func (vm *VM) patience(d time.Duration) time.Duration {
+	if vm.Accel == "tcg" {
+		return 5 * d
+	}
+	return d
+}
+
 // inRun and inDisk are a file of the VM's run and disk directories as its
 // QEMU sees it: in its container, or on the host.
 func (vm *VM) inRun(name string) string {
@@ -163,6 +172,8 @@ func (m *Manager) nativeCheck(img *Image, o *CreateOptions) error {
 		return no("this Windows image", linux)
 	case img.OS == "windows" && m.accelOf(*o) == "hvf":
 		return no("a Windows guest", "it crashes under HVF; accel=tcg emulates it (slow), or use a Linux host with KVM")
+	case o.VBS && m.accelOf(*o) == "tcg" && o.CPUs > 1:
+		return no("vbs with more than one vCPU", "give cpus=1; Windows' hypervisor crashes or hangs on several emulated ones")
 	case o.Stealth || o.CPU != "":
 		return no("stealth and CPU profiles", linux)
 	case o.Record || o.replay != nil:
@@ -182,6 +193,11 @@ func (m *Manager) nativeCheck(img *Image, o *CreateOptions) error {
 	return nil
 }
 
+// tcgVBSCPU is a CPU on which Windows starts its hypervisor under TCG, which
+// emulates AMD's SVM. Windows wants two features that TCG does not claim to
+// have, and gets by without them. QEMU needs patches/0005 for it.
+const tcgVBSCPU = "max,-invtsc,+vme,+fxsr-opt,x-force-features=on"
+
 // powerSock is the QMP socket kept for native.Runtime's Stop.
 const powerSock = "run/power.sock"
 
@@ -196,6 +212,9 @@ func (m *Manager) nativeSpec(ctx context.Context, id, dir string, img *Image, o 
 	cpu := "host,-invtsc"
 	if accel == "tcg" {
 		cpu = "max,-invtsc"
+		if o.VBS {
+			cpu = tcgVBSCPU
+		}
 	}
 	// A comma ends an option's value: doubled in paths.
 	file := func(p string) string { return strings.ReplaceAll(p, ",", ",,") }

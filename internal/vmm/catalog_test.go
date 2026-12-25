@@ -116,6 +116,7 @@ func TestNativeCheck(t *testing.T) {
 		"cpu":      {linux, CreateOptions{CPU: "x"}},
 		"firewall": {linux, CreateOptions{Network: "nat", Firewall: &Firewall{Enabled: true}}},
 		"qemu":     {linux, CreateOptions{QemuBuild: "q"}},
+		"vbs smp":  {&Image{Name: "w", OS: "windows", BootMode: "uefi"}, CreateOptions{Accel: "tcg", VBS: true, CPUs: 2}},
 		"accel":    {linux, CreateOptions{Accel: "kvm"}},
 	} {
 		if err := m.nativeCheck(c.img, &c.o); err == nil {
@@ -157,6 +158,16 @@ func TestNativeSpec(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(dir, "disk", "uefi.vars")); string(b) != "mine" {
 		t.Errorf("firmware variables overwritten: %q", b)
+	}
+	if args := strings.Join(spec.Entrypoint, " "); !strings.Contains(args, "-cpu max,-invtsc -") {
+		t.Error("tcg: ", args)
+	}
+	o.VBS = true
+	if spec, _, err = m.nativeSpec(context.Background(), "abc", dir, &Image{Name: "w", OS: "windows", BootMode: "uefi"}, o); err != nil {
+		t.Fatal(err)
+	}
+	if args := strings.Join(spec.Entrypoint, " "); !strings.Contains(args, "-cpu "+tcgVBSCPU+" ") {
+		t.Error("vbs: ", args)
 	}
 	if slices.Contains(spec.Entrypoint, "-netdev") || !slices.Contains(spec.Entrypoint, "tcg") {
 		t.Errorf("network none, accel tcg: %v", spec.Entrypoint)

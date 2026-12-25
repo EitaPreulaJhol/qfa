@@ -319,16 +319,26 @@ qfa's Windows VMs (stealth ones aside) boot without Secure Boot, so `win_vbs` le
 not running").
 
 NT's debugger cannot see VTL1, but QEMU's gdbstub sees every VTL.
-`win_securekernel` (kd attached) turns boot debugging on and reboots once:
-winload prints `SecureKernel virtual image base = 0x...` to the boot
-debugger, qfa records it (event `securekernel`), reads `securekernel.exe`'s
-PE timestamp from the guest, loads the PDB in kd with
-`.reload /f securekernel.exe=base,size,timestamp` and resolves names:
+`win_securekernel` finds the Secure Kernel in the guest's physical memory, in
+under a minute and without kd, a reboot or the guest agent. winload writes the base
+it chose into the image's header; VTL1's CR3 is the top-level page table that
+leads from that base back to the header. The names come from the PDB, through
+qfa's symbol cache. Secure processes (LsaIso and the like) have page tables of
+their own that map the Secure Kernel as well: the message lists their CR3s, for
+reading their memory. After a reset, an earlier boot's Secure Kernel may still
+be in memory: qfa then takes the one whose data changes, or lists them.
+
+With kd attached it also loads the PDB there (`.reload /f
+securekernel.exe=base,size,timestamp`). Should memory not have it, or with
+`reboot=true`, it turns boot debugging on and reboots once: winload prints
+`SecureKernel virtual image base = 0x...` to the boot debugger, which gives
+the base but not the CR3.
 
 ```sh
 qfa call vm_create '{"profile":"securekernel","name":"ium"}'   # all of the below, ~6 min
 qfa call win_securekernel '{"vm_id":"<id>","symbols":["IumInvokeSecureService"]}'
-# -> base 0xfffff8062e429000, symbols {IumInvokeSecureService: 0xfffff8062e43c7f0}
+# -> base 0xfffff8062e429000, cr3 0x7600000, symbols {IumInvokeSecureService: 0xfffff8062e43c7f0}
+qfa call mem_read '{"vm_id":"<id>","cr3":"0x7600000","addr":"0xfffff8062e43c7f0","len":64}'   # VTL1's memory, any time
 qfa call dbg_attach '{"vm_id":"<id>"}'
 qfa call dbg_break '{"vm_id":"<id>","location":"*0xfffff8062e43c7f0","hardware":true}'
 qfa call dbg_continue '{"vm_id":"<id>","wait_s":180}'   # -> breakpoint-hit in VTL1
@@ -364,7 +374,7 @@ qfa call dbg_trace '{"vm_id":"<id>","shell":"type C:\\Windows\\win.ini","points"
 ```
 
 **VTL1 memory after the fact.** At a VTL1 breakpoint, `dbg_registers`
-gives VTL1's CR3; `mem_translate` and `mem_read` with `cr3` walk those page
+gives VTL1's CR3, as `win_securekernel` does at any time; `mem_translate` and `mem_read` with `cr3` walk those page
 tables later, from VTL0 (`mem_translate` shows each level's entry).
 
 **Replaying a secure call.** `snapshot_create` while gdb holds the guest at

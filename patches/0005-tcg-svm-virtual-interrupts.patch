@@ -1,0 +1,77 @@
+qfa: TCG's SVM: virtual interrupts
+
+Faults that keep the Windows hypervisor (VBS) from running under TCG:
+
+- A write to CR8 changes the pending virtual interrupt with cpu_interrupt()
+  without holding the BQL, which QEMU asserts: it aborts.
+- A virtual interrupt was taken when its priority equalled the virtual TPR.
+  AMD's manual wants it above the TPR, as an APIC does. Windows' DPC
+  interrupt (vector 0x2f) so ran at DISPATCH_LEVEL (CR8 = 2), inside spin
+  locks, and boot hung on the boot screen's lock.
+- When the delivery of an interrupt causes a #VMEXIT (a nested page fault),
+  EXITINTINFO called it an exception, and a virtual one stayed pending as
+  well: the hypervisor could not inject it again, or it came twice.
+
+diff -ruN a/target/i386/cpu.h b/target/i386/cpu.h
+--- a/target/i386/cpu.h	2026-12-25 15:44:02
++++ b/target/i386/cpu.h	2026-12-25 15:44:02
+@@ -3122,7 +3122,7 @@
+         return (env->int_ctl & V_IRQ_MASK);
+     }
+ 
+-    return (env->int_ctl & V_IRQ_MASK) && (int_prio >= tpr);
++    return (env->int_ctl & V_IRQ_MASK) && (int_prio > tpr);
+ }
+ 
+ static inline bool x86_cpu_interrupts_enabled(CPUX86State *env)
+diff -ruN a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+--- a/target/i386/tcg/system/misc_helper.c	2026-12-25 15:44:02
++++ b/target/i386/tcg/system/misc_helper.c	2026-12-25 15:44:02
+@@ -119,9 +119,13 @@
+ 
+         CPUState *cs = env_cpu(env);
+         if (ctl_has_irq(env)) {
++            bql_lock();
+             cpu_interrupt(cs, CPU_INTERRUPT_VIRQ);
++            bql_unlock();
+         } else {
++            bql_lock();
+             cpu_reset_interrupt(cs, CPU_INTERRUPT_VIRQ);
++            bql_unlock();
+         }
+         break;
+     default:
+diff -ruN a/target/i386/tcg/system/seg_helper.c b/target/i386/tcg/system/seg_helper.c
+--- a/target/i386/tcg/system/seg_helper.c	2026-12-25 16:28:52
++++ b/target/i386/tcg/system/seg_helper.c	2026-12-25 16:28:52
+@@ -94,11 +94,14 @@
+ 
+         if (is_int) {
+             type = SVM_EVTINJ_TYPE_SOFT;
++        } else if (is_hw) {
++            type = intno == EXCP02_NMI ? SVM_EVTINJ_TYPE_NMI
++                                       : SVM_EVTINJ_TYPE_INTR;
+         } else {
+             type = SVM_EVTINJ_TYPE_EXEPT;
+         }
+         event_inj = intno | type | SVM_EVTINJ_VALID;
+-        if (!rm && exception_has_error_code(intno)) {
++        if (!rm && !is_hw && exception_has_error_code(intno)) {
+             event_inj |= SVM_EVTINJ_VALID_ERR;
+             x86_stl_phys(cs, env->vm_vmcb + offsetof(struct vmcb,
+                                              control.event_inj_err),
+@@ -214,9 +217,13 @@
+                              + offsetof(struct vmcb, control.int_vector));
+         qemu_log_mask(CPU_LOG_INT,
+                       "Servicing virtual hardware INT=0x%02x\n", intno);
+-        do_interrupt_x86_hardirq(env, intno, 1);
++        /*
++         * Before the delivery: should that fault and exit, the interrupt is
++         * in EXITINTINFO, and must not be pending as well.
++         */
+         cpu_reset_interrupt(cs, CPU_INTERRUPT_VIRQ);
+         env->int_ctl &= ~V_IRQ_MASK;
++        do_interrupt_x86_hardirq(env, intno, 1);
+         break;
+     }
+ 

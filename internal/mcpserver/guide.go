@@ -61,9 +61,9 @@ Without a matching profile, use vm_create with explicit fields and follow the sa
   (both calls) is faster but needs a VM created with vbs=true no_hyperv=true.
 - VTL1: kd cannot read or break there. win_sk_trace maps secure call numbers (SSCNs, which
   change between builds) to the NT functions that make them; win_securekernel resolves
-  securekernel! symbols; mem_translate/mem_read with VTL1's CR3 (dbg_registers at a VTL1
-  breakpoint) read its memory after the guest went back to VTL0. snapshot_create while gdb
-  holds the guest at a VTL1 breakpoint saves that stop; snapshot_restore brings it back paused
+  securekernel! symbols; mem_translate/mem_read with VTL1's CR3 (win_securekernel gives
+  it) read its memory after the guest went back to VTL0. snapshot_create while gdb holds
+  the guest at a VTL1 breakpoint saves that stop; snapshot_restore brings it back paused
   there (dbg_attach, change the input, dbg_continue): replay one secure call many times.
 
 ## Malware and anti-VM checks

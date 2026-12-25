@@ -138,7 +138,7 @@ Kernel/driver development:
    (~10 s, no debug link, any transport); then kd_command and kd_detach as usual. Symbols come from qfa's
    persistent cache (kd_symbols), so debugger VMs need no network.
  - Secure Kernel (VBS, VTL1): profile securekernel, or vm_create vbs=true + win_vbs enable;
-   win_securekernel (kd attached) finds securekernel.exe and resolves its symbols; break in VTL1
+   win_securekernel finds securekernel.exe and VTL1's CR3 and resolves its symbols; break in VTL1
    with dbg_attach + dbg_break location=*ADDR hardware=true.
  - image_create_from_vm turns a prepared VM (packages installed, configured) into a new base image.
  - After a crash, crash_collect packs all there is to know about it (report, registers, memory, serial log)

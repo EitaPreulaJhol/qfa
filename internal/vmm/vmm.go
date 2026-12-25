@@ -465,6 +465,9 @@ func (m *Manager) plan(img *Image, o *CreateOptions, id string) (*createPlan, er
 	}
 	if o.CPUs <= 0 {
 		o.CPUs = 2
+		if o.VBS && m.accelOf(*o) == "tcg" {
+			o.CPUs = 1
+		}
 	}
 	switch o.Network {
 	case "":
