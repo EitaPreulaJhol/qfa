@@ -2,9 +2,13 @@ package mcpserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"qfa/internal/vmm"
 )
@@ -56,6 +60,32 @@ func TestOrTask(t *testing.T) {
 		task, err = m.TaskInfo(ctx, task.ID, 10*time.Second)
 		if err != nil || task.State != "done" || task.Result.(lifecycleOut).Message != "up" {
 			t.Errorf("%s, later: %+v %v", name, task, err)
+		}
+	}
+}
+
+// A win_vbs answer with only a task, or only a result, passes its tool's
+// output schema.
+func TestWinVBSOut(t *testing.T) {
+	s := &Server{}
+	s.srv = mcp.NewServer(&mcp.Implementation{Name: "t", Version: "0"}, nil)
+	type in struct {
+		Late bool `json:"late"`
+	}
+	addTool(s, &mcp.Tool{Name: "x", Description: "x", OutputSchema: winVBSSchema()}, func(_ context.Context, _ *mcp.CallToolRequest, a in) (*mcp.CallToolResult, winVBSOut, error) {
+		if a.Late {
+			return nil, winVBSOut{Task: &vmm.Task{ID: "t1", State: "running"}}, nil
+		}
+		return nil, winVBSOut{VBSResult: &vmm.VBSResult{VBSStatus: vmm.VBSStatus{StatusText: "running", Available: []int{}, Required: []int{}, Services: []int{}}}}, nil
+	})
+	for args, want := range map[string]string{`{"late":true}`: `"task":{"id":"t1"`, `{"late":false}`: `"vbs":"running"`} {
+		res, err := s.UI().Call(context.Background(), "x", json.RawMessage(args))
+		if err != nil || res.IsError {
+			t.Fatalf("%s: %v %+v", args, err, res)
+		}
+		b, _ := json.Marshal(res.StructuredContent)
+		if !strings.Contains(string(b), want) || strings.Contains(string(b), `"vbs"`) == strings.Contains(string(b), `"task"`) {
+			t.Errorf("%s: %s", args, b)
 		}
 	}
 }

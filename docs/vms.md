@@ -37,7 +37,7 @@ at most. Record/replay VMs cannot be restarted, and a replay cannot be reset
 or rebooted. The web UI has the same actions.
 
 Many MCP clients give up on a call after 60 s, so these tools, and
-`vm_create` with `wait_for_serial` or `profile`, answer after `wait` seconds
+`vm_create` with `wait_for_serial` or `profile` and `win_vbs`, answer after `wait` seconds
 (default 45) even if the guest is not up yet: the answer then has a `task`,
 and the work goes on without the client. `task_info task_id=... wait=45`
 waits for it, as often as needed; once it has ended, its `result` is what the

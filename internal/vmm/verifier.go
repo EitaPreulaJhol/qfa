@@ -142,8 +142,13 @@ func (m *Manager) winReboot(ctx context.Context, vm *VM) error {
 	wait := vm.patience(5 * time.Minute)
 	wctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	if ev := vm.Events.Wait(wctx, after, []string{"reset"}); ev == nil {
+	switch ev := vm.Events.Wait(wctx, after, []string{"reset", "qmp_disconnected"}); {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case ev == nil:
 		return fmt.Errorf("no reset within %s", wait)
+	case ev[0].Type != "reset":
+		return fmt.Errorf("VM %s stopped instead of rebooting", vm.ID)
 	}
 	for wctx.Err() == nil {
 		pctx, pcancel := context.WithTimeout(wctx, 5*time.Second)
@@ -155,7 +160,13 @@ func (m *Manager) winReboot(ctx context.Context, vm *VM) error {
 			time.Sleep(5 * time.Second)
 			return nil
 		}
+		if _, err := vm.QMP(); err != nil {
+			return fmt.Errorf("VM %s stopped while it booted", vm.ID)
+		}
 		time.Sleep(2 * time.Second)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	return fmt.Errorf("guest agent did not come back within %s", wait)
 }

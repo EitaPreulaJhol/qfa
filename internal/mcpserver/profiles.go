@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"qfa/internal/build"
@@ -299,6 +300,24 @@ type winVBSIn struct {
 	VMID   string `json:"vm_id" jsonschema:"Windows VM id"`
 	Action string `json:"action,omitempty" jsonschema:"status (default), enable or disable; enable/disable reboot the VM (kd must be detached)"`
 	HVCI   bool   `json:"hvci,omitempty" jsonschema:"enable: also turn on memory integrity (HVCI); unsigned/test-signed drivers may then fail to load"`
+	Wait   *int   `json:"wait,omitempty" jsonschema:"how long this call lasts at most (default 45, 0: do not wait, max 1800; many clients give up after 60 s); then it returns a task to follow with task_info, whose result is this call's, and the work goes on"`
+}
+
+// winVBSOut is the result or, while there is none, the task.
+type winVBSOut struct {
+	*vmm.VBSResult
+	Task *vmm.Task `json:"task,omitempty"`
+}
+
+// winVBSSchema is winVBSOut's schema without the result's fields being
+// required: an answer with the task has none of them.
+func winVBSSchema() *jsonschema.Schema {
+	sc, err := jsonschema.For[winVBSOut](nil)
+	if err != nil {
+		panic(err) // as mcp.AddTool does for the types it infers from
+	}
+	sc.Required = nil
+	return sc
 }
 
 type winSKIn struct {
@@ -337,10 +356,21 @@ func (s *Server) registerProfiles() {
 			return nil, out, nil
 		})
 
-	addTool(s, &mcp.Tool{Name: "win_vbs", Description: "Virtualization-Based Security in a Windows VM: status (Win32_DeviceGuard: vbs off / configured / running, hypervisor, services such as HVCI), enable or disable (registry + hypervisorlaunchtype, then a reboot, ~2-3 min; disable turns the Windows hypervisor off too). enable needs a VM created with vbs=true (VT-x exposed). Profile securekernel does all of this."},
-		func(ctx context.Context, _ *mcp.CallToolRequest, in winVBSIn) (*mcp.CallToolResult, *vmm.VBSResult, error) {
-			r, err := s.mgr.WinVBS(ctx, in.VMID, vmm.WinVBSOptions{Action: in.Action, HVCI: in.HVCI})
-			return nil, r, err
+	addTool(s, &mcp.Tool{Name: "win_vbs", OutputSchema: winVBSSchema(), Description: "Virtualization-Based Security in a Windows VM: status (Win32_DeviceGuard: vbs off / configured / running, hypervisor, services such as HVCI), enable or disable (registry + hypervisorlaunchtype, then a reboot, ~2-3 min; disable turns the Windows hypervisor off too). enable needs a VM created with vbs=true (VT-x exposed). What takes longer than wait (45 s), as enable and disable do, goes on as the task returned. Profile securekernel does all of this."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in winVBSIn) (*mcp.CallToolResult, winVBSOut, error) {
+			start := time.Now()
+			vm, err := s.mgr.Get(in.VMID)
+			if err != nil {
+				return nil, winVBSOut{}, err
+			}
+			action := in.Action
+			if action == "" {
+				action = "status"
+			}
+			r, t, err := orTask(ctx, s, start, in.Wait, "win_vbs", vm.ID, "VBS "+action+" on "+vmLabel(vm), func(ctx context.Context, _ *vmm.TaskRun) (*vmm.VBSResult, error) {
+				return s.mgr.WinVBS(ctx, in.VMID, vmm.WinVBSOptions{Action: in.Action, HVCI: in.HVCI})
+			})
+			return nil, winVBSOut{VBSResult: r, Task: t}, err
 		})
 
 	addTool(s, &mcp.Tool{Name: "win_sk_trace", Description: "Trace the secure calls (VTL0 -> VTL1) Windows makes: counts per secure service call number (SSCN), with the NT functions that made them (e.g. nt!VslCreateSecureSection+0x5c), over a time window or while a guest command runs. A dbg_trace of nt!VslpEnterIumSecureMode: a hardware breakpoint that logs and goes on, with names from the PDBs; kd is not needed, but may be attached with the guest running. The artifact has every call in order. SSCNs change between Windows builds: this maps them on the guest's own build. Use it to find the secure service an action reaches before setting VTL1 breakpoints (win_securekernel, dbg_break hardware=true)."},

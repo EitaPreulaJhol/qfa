@@ -316,6 +316,8 @@ action=enable` turns Virtualization-Based Security on (registry +
 `hypervisorlaunchtype auto`, one reboot) and reports Device Guard's state.
 `action=disable` undoes both: the Windows hypervisor goes off as well, since
 while it runs Windows starts the Secure Kernel whatever the registry says.
+After 45 s (`wait`) `win_vbs` returns a task and goes on: `task_info` has the
+result later. That is the rule for `enable` and `disable`, which reboot.
 qfa's Windows VMs (stealth ones aside) boot without Secure Boot, so `win_vbs` leaves out
 `RequirePlatformSecurityFeatures` (with it set to 1, VBS stays "configured,
 not running").
