@@ -34,6 +34,7 @@ func hostAgent(t *testing.T, path string) {
 	t.Cleanup(func() { ln.Close() })
 	type proc struct {
 		out  bytes.Buffer
+		err  bytes.Buffer
 		cmd  *exec.Cmd
 		done chan struct{}
 	}
@@ -51,6 +52,8 @@ func hostAgent(t *testing.T, path string) {
 			Whence string   `json:"whence"`
 			Count  int      `json:"count"`
 			PID    int      `json:"pid"`
+			Mode   string   `json:"mode"`
+			Buf    []byte   `json:"buf-b64"`
 		}
 		_ = json.Unmarshal(a, &r)
 		switch cmd {
@@ -59,7 +62,11 @@ func hostAgent(t *testing.T, path string) {
 		case "guest-sync-delimited":
 			return r.ID, nil
 		case "guest-file-open":
-			f, err := os.Open(r.Path)
+			flag := os.O_RDONLY
+			if r.Mode == "wb" {
+				flag = os.O_CREATE | os.O_TRUNC | os.O_WRONLY
+			}
+			f, err := os.OpenFile(r.Path, flag, 0o644)
 			if err != nil {
 				return nil, err
 			}
@@ -73,11 +80,16 @@ func hostAgent(t *testing.T, path string) {
 			b := make([]byte, r.Count)
 			n, err := io.ReadFull(files[r.Handle], b)
 			return map[string]any{"count": n, "buf-b64": base64.StdEncoding.EncodeToString(b[:n]), "eof": err != nil}, nil
+		case "guest-file-write":
+			n, err := files[r.Handle].Write(r.Buf)
+			return map[string]any{"count": n, "eof": false}, err
+		case "guest-file-flush":
+			return map[string]any{}, nil
 		case "guest-file-close":
 			return map[string]any{}, files[r.Handle].Close()
 		case "guest-exec":
 			p := &proc{cmd: exec.Command(r.Path, r.Arg...), done: make(chan struct{})}
-			p.cmd.Stdout = &p.out
+			p.cmd.Stdout, p.cmd.Stderr = &p.out, &p.err
 			if err := p.cmd.Start(); err != nil {
 				return nil, err
 			}
@@ -95,7 +107,8 @@ func hostAgent(t *testing.T, path string) {
 				return map[string]any{"exited": false}, nil
 			}
 			delete(procs, r.PID)
-			return map[string]any{"exited": true, "exitcode": p.cmd.ProcessState.ExitCode(), "out-data": base64.StdEncoding.EncodeToString(p.out.Bytes())}, nil
+			return map[string]any{"exited": true, "exitcode": p.cmd.ProcessState.ExitCode(), "out-data": base64.StdEncoding.EncodeToString(p.out.Bytes()),
+				"err-data": base64.StdEncoding.EncodeToString(p.err.Bytes())}, nil
 		}
 		return nil, os.ErrInvalid
 	}

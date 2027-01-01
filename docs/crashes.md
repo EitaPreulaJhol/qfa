@@ -52,6 +52,33 @@ that crashed with `keep_crashed`, left paused at its crash for inspection.
 Note that runs restored from one snapshot share the kernel's random state:
 use the clock, not `/dev/urandom`, to vary them.
 
+## Try something and throw it away: experiment_run
+
+`experiment_run` forks a VM, runs commands in the fork, collects what they
+leave and destroys the fork. The VM itself is only paused while its state is
+copied, so a dangerous experiment needs no snapshot before and no cleanup
+after:
+
+```sh
+bin/qfa call experiment_run '{"vm_id":"<id>","shell":"wrmsr 0x1a0 0","keep":"crash"}'
+bin/qfa call experiment_run '{"vm_id":"<id>","wait":600,
+  "push":[{"build_id":"<build>","file":"hello.ko","dest":"/root/hello.ko"}],
+  "steps":[{"shell":"insmod /root/hello.ko"},{"shell":"/root/test.sh > /root/out.log","timeout_s":300},{"shell":"dmesg"}],
+  "files":["/root/*.log"]}'
+# -> task.result: outcome, steps [{command, outcome, exit_code, stdout, stderr}], crash, artifacts
+```
+
+It is a task: after `wait` seconds (45) the call returns and `task_info` has
+the result later; `task_cancel` destroys the fork and what was collected. The
+commands run in order, until one fails, times out (`timeout_s`, 60; it is
+killed) or the guest crashes; `keep_going` goes on after the first two. After
+a crash the result has `crash_report`'s findings, and a `crash_collect`
+archive is among the artifacts (`crash_memory` puts the memory in). `files`
+are collected whatever the outcome, if the guest still answers. Artifacts
+outlive the fork. `keep` leaves the fork for a closer look: `crash` (a Linux
+guest stays paused at its panic; Windows writes its dump and reboots), `failure` (any outcome but `ok`) or `always`.
+For how often something happens, `repro_run`.
+
 ## One archive per crash: crash_collect
 
 `crash_collect` packs a crash into a `.tar.gz` that outlives the VM (an

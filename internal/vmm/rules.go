@@ -404,22 +404,30 @@ func (m *Manager) waitAgent(ctx context.Context, vm *VM, d time.Duration) error 
 	}
 }
 
-// ruleCollect waits for a task that makes artifacts.
-func (m *Manager) ruleCollect(ctx context.Context, task *Task, err error, run *RuleRun) (string, error) {
+// join waits for a task that was just started, as part of another one.
+func (m *Manager) join(ctx context.Context, task *Task, err error) (*Task, error) {
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	for task.Ended == nil {
 		if ctx.Err() != nil {
 			_ = m.CancelTask(task.ID)
-			return "", ctx.Err()
+			return nil, ctx.Err()
 		}
 		if task, err = m.TaskInfo(ctx, task.ID, time.Minute); err != nil {
-			return "", err
+			return nil, err
 		}
 	}
 	if task.State != "done" {
-		return "", errors.New(task.Error)
+		return nil, errors.New(task.Error)
+	}
+	return task, nil
+}
+
+// ruleCollect waits for a task that makes artifacts.
+func (m *Manager) ruleCollect(ctx context.Context, task *Task, err error, run *RuleRun) (string, error) {
+	if task, err = m.join(ctx, task, err); err != nil {
+		return "", err
 	}
 	var names []string
 	if res, ok := task.Result.(*PullResult); ok {

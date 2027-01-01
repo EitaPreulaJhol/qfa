@@ -167,7 +167,7 @@ is in use and what to stop (`system_status` shows the same):
 | Variable | Default | Limits |
 |---|---|---|
 | `QFA_MAX_VMS` | 16 | VMs, running or stopped |
-| `QFA_MAX_RAM_MIB` | 75% of the host's RAM | RAM of running VMs (`vm_create`, `vm_start`, all the clones of a `vm_fork` or `repro_run` up front) |
+| `QFA_MAX_RAM_MIB` | 75% of the host's RAM | RAM of running VMs (`vm_create`, `vm_start`, all the clones of a `vm_fork`, `repro_run` or `experiment_run` up front) |
 | `QFA_MAX_CPUS` | 2x the host's CPUs | vCPUs of running VMs |
 | `QFA_MAX_BUILDS` | 2 | builds running at once; more wait in state `queued` |
 | `QFA_MIN_FREE_GIB` | 20 | free space kept on `QFA_ROOT`'s filesystem: VMs, snapshots, fork states, memory dumps (sized as the VM's RAM) and builds (~5 GiB) are refused below it |

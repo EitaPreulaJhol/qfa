@@ -745,6 +745,19 @@ func TestDebugTools(t *testing.T) {
 		must(t, "temporary snapshot gone", str(call(t, "snapshot_list", obj{"vm_id": vm}), "snapshots"), `^\[\{[^]]*"name":"md"[^]]*\}\]$`)
 	})
 
+	t.Run("experiment_run", func(t *testing.T) {
+		out := call(t, "experiment_run", obj{"vm_id": vm, "wait": 600, "files": []string{"/root/exp.log"},
+			"steps": []obj{{"shell": "echo made > /root/exp.log"}, {"shell": "sync; echo c > /proc/sysrq-trigger"}}})
+		must(t, "the crash", str(out, "result", "outcome"), `^crash$`)
+		must(t, "its steps", str(out, "result", "steps"), `"outcome":"ok"[\s\S]*"outcome":"crash"`)
+		must(t, "its report", str(out, "result", "crash", "signature"), `(?i)sysrq`)
+		must(t, "its archive", str(out, "result", "artifacts"), `"kind":"crash"`)
+		if _, err := callE(t, "vm_status", obj{"vm_id": str(out, "result", "fork_vm_id")}, true); err == nil {
+			t.Error("the fork is still there")
+		}
+		must(t, "the VM is untouched", shell(t, vm, "ls /root/exp.log 2>&1 || true"), `(?i)no such file`)
+	})
+
 	t.Run("devices", func(t *testing.T) {
 		dvm := createVM(t, obj{"image": "debian12-dbg", "name": "e2e-devices", "wait_for_serial": "login: $"})
 		call(t, "device_add", obj{"vm_id": dvm, "driver": "edu", "name": "edu"})

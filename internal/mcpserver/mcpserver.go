@@ -90,6 +90,8 @@ Typical loop:
  build_qemu builds a patched or modified QEMU; vm_create qemu_build runs VMs on it.
  repro_run runs a reproducer N times from the same state in parallel clones and reports the
  crash rate and the distinct crash signatures: for races and other intermittent bugs.
+ experiment_run tries something in a fork of a VM in one call: copies build files in, runs commands,
+ returns their output, the crash and the files they left, and destroys the fork.
  mem_analyze runs Volatility 3 over a memory dump (hidden processes/drivers, hooks, handles).
  vm_create record=true + vm_replay: deterministic re-execution of a recorded run, with
  reverse debugging in gdb (dbg_command reverse-continue / reverse-stepi).
@@ -196,6 +198,7 @@ func New(mgr *vmm.Manager, bld *build.Builder, bis *bisect.Bisector, al *audit.L
 	s.registerTrace()
 	s.registerFuzz()
 	s.registerIoctl()
+	s.registerExperiment()
 	s.registerNetTools()
 	s.registerAuthTools()
 	s.registerAccess()
@@ -1370,20 +1373,9 @@ func (s *Server) register() {
 			if err != nil {
 				return nil, okOut{}, err
 			}
-			st, err := s.bld.Get(in.BuildID)
+			path, err := s.pushFile(in.BuildID, in.File)
 			if err != nil {
 				return nil, okOut{}, err
-			}
-			path, ok := st.Artifacts[in.File]
-			if !ok {
-				return nil, okOut{}, fmt.Errorf("build %s has no artifact %q", in.BuildID, in.File)
-			}
-			fi, err := os.Stat(path)
-			if err != nil {
-				return nil, okOut{}, err
-			}
-			if fi.Size() > 64<<20 {
-				return nil, okOut{}, fmt.Errorf("artifact is %d bytes; guest_file_push is limited to 64 MiB", fi.Size())
 			}
 			data, err := os.ReadFile(path)
 			if err != nil {
