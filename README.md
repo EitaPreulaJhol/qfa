@@ -18,9 +18,9 @@ HVF.
 > [!WARNING]
 > **Experimental.** qfa is a personal project, without releases or a stable
 > API. The macOS (HVF) path was tested live only on an Intel Mac with
-> Debian 13. The Linux (KVM) path has not been run end to end since VMs
-> can also run without Docker; if it breaks, please open an issue. Access
-> control is off by default: keep the server on localhost, or read
+> Debian 13 and Windows 10. The Linux (KVM) path has not been run end to end
+> since VMs can also run without Docker; if it breaks, please open an issue.
+> Access control is off by default: keep the server on localhost, or read
 > `deploy/.env.example` before you expose it.
 
 ## Quick start

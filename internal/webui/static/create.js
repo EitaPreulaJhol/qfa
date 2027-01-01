@@ -158,7 +158,7 @@ export function createPage(root, { go, me }) {
       if (gone) return;
       host = cat.host_runtime;
       sizes = cat.sizes;
-      const mine = (im.images ?? []).filter((i) => !cat.systems.some((s) => s.id === i.name) && !i.stealth && (host.windows || i.os !== 'windows'));
+      const mine = (im.images ?? []).filter((i) => !cat.systems.some((s) => s.id === i.name) && !i.stealth && (i.os !== 'windows' || host.windows && (host.kind === 'docker' || ['uefi', 'legacy'].includes(i.boot_mode))));
       systems.replaceChildren();
       own.replaceChildren();
       cat.systems.forEach((s, i) => card(systems, { kind: 'os', id: s.id, cloud: true, download: s.ready ? 0 : s.download_mib },

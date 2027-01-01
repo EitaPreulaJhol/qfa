@@ -111,7 +111,7 @@ func TestNativeCheck(t *testing.T) {
 		o   CreateOptions
 	}{
 		"windows":  {&Image{Name: "w", OS: "windows"}, CreateOptions{Accel: "tcg"}},
-		"win hvf":  {&Image{Name: "w", OS: "windows", BootMode: "uefi"}, CreateOptions{}},
+		"vbs hvf":  {&Image{Name: "w", OS: "windows", BootMode: "uefi"}, CreateOptions{VBS: true, CPUs: 1}},
 		"stealth":  {linux, CreateOptions{Stealth: true}},
 		"cpu":      {linux, CreateOptions{CPU: "x"}},
 		"firewall": {linux, CreateOptions{Network: "nat", Firewall: &Firewall{Enabled: true}}},
@@ -126,8 +126,10 @@ func TestNativeCheck(t *testing.T) {
 	if err := m.nativeCheck(linux, &CreateOptions{Network: "nat", Accel: "tcg"}); err != nil {
 		t.Error(err)
 	}
-	if err := m.nativeCheck(&Image{Name: "w", OS: "windows", BootMode: "uefi"}, &CreateOptions{Network: "nat", Accel: "tcg"}); err != nil {
-		t.Error(err)
+	for _, accel := range []string{"", "tcg"} {
+		if err := m.nativeCheck(&Image{Name: "w", OS: "windows", BootMode: "uefi"}, &CreateOptions{Network: "nat", Accel: accel}); err != nil {
+			t.Errorf("windows, accel %q: %v", accel, err)
+		}
 	}
 }
 
@@ -147,6 +149,12 @@ func TestNativeSpec(t *testing.T) {
 		if !strings.Contains(args, want) {
 			t.Errorf("no %q in %s", want, args)
 		}
+	}
+	if spec, _, err = m.nativeSpec(context.Background(), "abc", dir, &Image{Name: "w", OS: "windows", BootMode: "uefi"}, o); err != nil {
+		t.Fatal(err)
+	}
+	if args := strings.Join(spec.Entrypoint, " "); !strings.Contains(args, "-cpu "+hvfWindowsCPU+" ") {
+		t.Error("windows on hvf: ", args)
 	}
 	// The variables are the VM's own: written once, kept after.
 	if err := os.WriteFile(filepath.Join(dir, "disk", "uefi.vars"), []byte("mine"), 0o644); err != nil {

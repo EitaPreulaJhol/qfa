@@ -40,8 +40,9 @@ type HostRuntime struct {
 	// everyday VMs first.
 	Networks []string `json:"networks"`
 	Firewall bool     `json:"firewall"`
-	Windows  bool     `json:"windows"`
-	Stealth  bool     `json:"stealth"`
+	// Windows guests run here; native only from ready images (nativeCheck).
+	Windows bool `json:"windows"`
+	Stealth bool `json:"stealth"`
 	// Breakpoints: gdb can step and set breakpoints on accelerated VMs
 	// (else create the VM with accel=tcg).
 	Breakpoints bool   `json:"breakpoints"`
@@ -54,7 +55,7 @@ func (m *Manager) Host() HostRuntime {
 	if q == nil {
 		return HostRuntime{Kind: "docker", Accel: "kvm", Networks: []string{"isolated", "nat", "none"}, Firewall: true, Windows: true, Stealth: true, Breakpoints: true}
 	}
-	h := HostRuntime{Kind: "native", Accel: q.Accel, QEMU: q.Version, Networks: []string{"nat", "none"}, Breakpoints: q.Accel != "hvf"}
+	h := HostRuntime{Kind: "native", Accel: q.Accel, QEMU: q.Version, Networks: []string{"nat", "none"}, Windows: true, Breakpoints: q.Accel != "hvf"}
 	if q.Accel == "tcg" {
 		h.Note = "VMs are emulated (slow): " + q.Why
 	}
@@ -170,8 +171,8 @@ func (m *Manager) nativeCheck(img *Image, o *CreateOptions) error {
 		return no("the VM firewall", "forwarded ports only listen on the addresses you bind")
 	case img.OS == "windows" && img.BootMode != "uefi" && img.BootMode != "legacy":
 		return no("this Windows image", linux)
-	case img.OS == "windows" && m.accelOf(*o) == "hvf":
-		return no("a Windows guest", "it crashes under HVF; accel=tcg emulates it (slow), or use a Linux host with KVM")
+	case o.VBS && m.accelOf(*o) == "hvf":
+		return no("vbs", "QEMU's HVF has no nested virtualization; accel=tcg emulates it (very slow, one vCPU), or use a Linux host with KVM")
 	case o.VBS && m.accelOf(*o) == "tcg" && o.CPUs > 1:
 		return no("vbs with more than one vCPU", "give cpus=1; Windows' hypervisor crashes or hangs on several emulated ones")
 	case o.Stealth || o.CPU != "":
@@ -198,6 +199,14 @@ func (m *Manager) nativeCheck(img *Image, o *CreateOptions) error {
 // have, and gets by without them. QEMU needs patches/0005 for it.
 const tcgVBSCPU = "max,-invtsc,+vme,+fxsr-opt,x-force-features=on"
 
+// hvfWindowsCPU is the host's CPU without two ways in which QEMU's HVF (11.1)
+// makes Windows blue-screen minutes later:
+//   - "host" has no extended CPUID leaves there: QEMU takes the highest one
+//     for 0. Windows needs 0x80000008, the address sizes.
+//   - Snapshots and forks lose the MSR TSC_AUX, which Windows sets on CPUs
+//     with RDTSCP or RDPID and then checks (0x109, critical MSR modified).
+const hvfWindowsCPU = "host,-invtsc,xlevel=0x80000008,-rdtscp,-rdpid"
+
 // powerSock is the QMP socket kept for native.Runtime's Stop.
 const powerSock = "run/power.sock"
 
@@ -210,11 +219,13 @@ func (m *Manager) nativeSpec(ctx context.Context, id, dir string, img *Image, o 
 	accel := firstNonEmpty(o.Accel, q.Accel)
 	// invtsc off: QEMU refuses snapshots with it.
 	cpu := "host,-invtsc"
-	if accel == "tcg" {
+	switch {
+	case accel == "tcg" && o.VBS:
+		cpu = tcgVBSCPU
+	case accel == "tcg":
 		cpu = "max,-invtsc"
-		if o.VBS {
-			cpu = tcgVBSCPU
-		}
+	case accel == "hvf" && img.OS == "windows":
+		cpu = hvfWindowsCPU
 	}
 	// A comma ends an option's value: doubled in paths.
 	file := func(p string) string { return strings.ReplaceAll(p, ",", ",,") }
