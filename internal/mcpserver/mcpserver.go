@@ -149,6 +149,8 @@ Kernel/driver development:
    and Windows too. vm_rules has the server act on events by itself: on a crash collect it, restore, run again.
  - guest_file_pull copies guest files of any size (dumps, drivers, logs) to the host as artifacts, which
    outlive the VM; artifact_save keeps a memory dump or capture. guest_exec background=true runs long commands.
+   Boots and profiles that take longer than 45 s return a task and go on: task_info task_id wait=45, again until it
+   has ended; its result is what the call would have returned.
 
 Outputs are capped; use cursors (serial_read) and max_bytes to page through long output.`
 
@@ -411,7 +413,7 @@ type imagesOut struct {
 }
 
 type createIn struct {
-	Profile      string              `json:"profile,omitempty" jsonschema:"build a standard setup from vm_profiles (e.g. linux-module, windows-driver, securekernel): image, kernel, network, debugger VM, snapshot 'clean'; fields given here override the profile's. Returns once the setup is ready, with the playbook in profile.next"`
+	Profile      string              `json:"profile,omitempty" jsonschema:"build a standard setup from vm_profiles (e.g. linux-module, windows-driver, securekernel): image, kernel, network, debugger VM, snapshot 'clean'; fields given here override the profile's. Returns the setup, with the playbook in profile.next, or a task if it takes longer than wait"`
 	Image        string              `json:"image,omitempty" jsonschema:"base image name from vm_list_images (required without profile)"`
 	Name         string              `json:"name,omitempty" jsonschema:"free-form label for humans"`
 	RAM          string              `json:"ram,omitempty" jsonschema:"guest RAM, e.g. 4G (default 4G)"`
@@ -431,7 +433,8 @@ type createIn struct {
 	Accel        string              `json:"accel,omitempty" jsonschema:"macOS hosts only (system_status host_runtime): tcg emulates the CPU instead of using HVF: several times slower, but gdb can step and set breakpoints, which HVF does not support"`
 	HotplugPorts int                 `json:"hotplug_ports,omitempty" jsonschema:"spare PCIe root ports for device_add (default 4, max 8, stealth VMs 6; -1: none)"`
 	WaitFor      string              `json:"wait_for_serial,omitempty" jsonschema:"optional regex; return only after it appears on the serial console (e.g. 'login:')"`
-	WaitSecs     int                 `json:"wait_timeout_s,omitempty" jsonschema:"timeout for wait_for_serial (default 180)"`
+	WaitSecs     int                 `json:"wait_timeout_s,omitempty" jsonschema:"timeout for wait_for_serial (default 180, at most 1800)"`
+	Wait         *int                `json:"wait,omitempty" jsonschema:"with wait_for_serial or profile: how long this call lasts at most (default 45, 0: do not wait, max 1800; many clients give up after 60 s); then it returns a task to follow with task_info, whose result is this call's, and the work goes on"`
 	TTL          string              `json:"ttl,omitempty" jsonschema:"lifetime, e.g. 2h or 3d (default: the server's, see system_status); none: no expiry. An expired VM is stopped, then destroyed after a grace period; vm_ttl extends it"`
 	Pinned       bool                `json:"pinned,omitempty" jsonschema:"never expire (for long-lived VMs a human relies on)"`
 	ISO          string              `json:"iso,omitempty" jsonschema:"instead of image: boot an installation ISO from iso_list onto a blank disk (disk_gib, default 64 for Windows, 32 otherwise; network default isolated). Windows ISOs install unattended (dockurr/windows); others through the VM's display (web UI). iso_list suggests every setting. The VM returns at once and installs meanwhile"`
@@ -449,10 +452,11 @@ type cpuProfilesOut struct {
 }
 
 type createOut struct {
-	VM          vmm.Meta    `json:"vm"`
+	VM          *vmm.Meta   `json:"vm,omitempty"`
 	Profile     *profileOut `json:"profile,omitempty"`
 	SerialSeen  string      `json:"serial_output,omitempty"`
 	WaitTimeout bool        `json:"wait_timed_out,omitempty"`
+	Task        *vmm.Task   `json:"task,omitempty"` // still at it: has the result later
 }
 
 type vmListOut struct {
@@ -464,6 +468,7 @@ type bootWait struct {
 	WaitFor   string `json:"wait_for_serial,omitempty" jsonschema:"optional regex; return only after it appears on the serial console after the boot (e.g. 'login:')"`
 	WaitAgent bool   `json:"wait_for_agent,omitempty" jsonschema:"return only once the guest agent answers (guest_exec works then); for guests without a serial prompt, such as Windows"`
 	WaitSecs  int    `json:"wait_timeout_s,omitempty" jsonschema:"timeout for wait_for_serial and wait_for_agent (default 180, at most 1800)"`
+	Wait      *int   `json:"wait,omitempty" jsonschema:"how long this call lasts at most while the guest boots (default 45, 0: do not wait, max 1800; many clients give up after 60 s); then it returns a task to follow with task_info, and the wait goes on, up to wait_timeout_s"`
 }
 
 type qemuBuildIn struct {
@@ -605,6 +610,7 @@ type lifecycleOut struct {
 	Event       *events.Event `json:"event,omitempty"`
 	SerialSeen  string        `json:"serial_output,omitempty"`
 	WaitTimeout bool          `json:"wait_timed_out,omitempty"`
+	Task        *vmm.Task     `json:"task,omitempty"` // still booting: has the result later
 }
 
 // waitBoot applies w to a VM that is booting, with serial output read from
@@ -629,9 +635,14 @@ func waitBoot(ctx context.Context, vm *vmm.VM, cursor int64, w bootWait, out *li
 		}
 		text, _, err := con.WaitFor(wctx, cursor, re)
 		out.SerialSeen = tail(text, 4096)
-		if err != nil {
+		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case wctx.Err() != nil:
 			out.WaitTimeout = true
 			return nil
+		case err != nil: // the console closed
+			return fmt.Errorf("VM %s stopped while it booted; its last output: %s", vm.ID, tail(out.SerialSeen, 600))
 		}
 	}
 	if w.WaitAgent {
@@ -642,8 +653,14 @@ func waitBoot(ctx context.Context, vm *vmm.VM, cursor int64, w bootWait, out *li
 			if err == nil {
 				break
 			}
+			if _, err := vm.QMP(); err != nil {
+				return fmt.Errorf("VM %s stopped while it booted", vm.ID)
+			}
 			select {
 			case <-wctx.Done():
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				out.WaitTimeout = true
 				return nil
 			case <-time.After(3 * time.Second):
@@ -824,21 +841,22 @@ func (s *Server) register() {
 			return nil, out, err
 		})
 
-	addTool(s, &mcp.Tool{Name: "vm_create", Description: "Create and boot a disposable VM from a base image (copy-on-write; the image is never modified). Returns once QEMU is up, or once wait_for_serial matches. With profile (see vm_profiles), builds a whole standard setup and returns when it is ready."},
+	addTool(s, &mcp.Tool{Name: "vm_create", Description: "Create and boot a disposable VM from a base image (copy-on-write; the image is never modified). Returns once QEMU is up, or once wait_for_serial matches. With profile (see vm_profiles), builds a whole standard setup and returns when it is ready. What takes longer than wait (45 s) goes on as the task returned."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in createIn) (*mcp.CallToolResult, createOut, error) {
+			start := time.Now()
 			if in.Profile != "" {
-				out, err := s.createProfile(ctx, in)
+				out, t, err := orTask(ctx, s, start, in.Wait, "vm_profile", "", fmt.Sprintf("Profile %s: VM %s", in.Profile, in.Name),
+					func(ctx context.Context, t *vmm.TaskRun) (createOut, error) { return s.createProfile(ctx, t, in) })
+				if t != nil {
+					out.Task = t
+				}
 				return nil, out, err
 			}
 			if in.Image == "" && in.ISO == "" {
 				return nil, createOut{}, errors.New("image is required (or iso, or a profile: see vm_profiles; without any image yet, vm_quick_create makes a VM of a system it downloads)")
 			}
-			var re *regexp.Regexp
-			if in.WaitFor != "" {
-				var err error
-				if re, err = regexp.Compile(in.WaitFor); err != nil {
-					return nil, createOut{}, fmt.Errorf("wait_for_serial: %w", err)
-				}
+			if _, err := regexp.Compile(in.WaitFor); err != nil {
+				return nil, createOut{}, fmt.Errorf("wait_for_serial: %w", err)
 			}
 			ttl, err := parseTTL(in.TTL)
 			if err != nil {
@@ -848,18 +866,12 @@ func (s *Server) register() {
 			if err != nil {
 				return nil, createOut{}, err
 			}
-			out := createOut{VM: vm.Meta}
-			if re != nil {
-				con, err := vm.Console()
-				if err != nil {
-					return nil, out, err
-				}
-				wctx, cancel := context.WithTimeout(ctx, time.Duration(capInt(in.WaitSecs, 180, 1800))*time.Second)
-				defer cancel()
-				text, _, err := con.WaitFor(wctx, 0, re)
-				out.SerialSeen = tail(text, 4096)
-				out.WaitTimeout = err != nil
+			meta := vm.Meta
+			lo, err := s.bootTask(ctx, start, vm, 0, bootWait{WaitFor: in.WaitFor, WaitSecs: in.WaitSecs, Wait: in.Wait}, lifecycleOut{})
+			if err != nil {
+				return nil, createOut{}, err
 			}
+			out := createOut{VM: &meta, SerialSeen: lo.SerialSeen, WaitTimeout: lo.WaitTimeout, Task: lo.Task}
 			return nil, out, nil
 		})
 
@@ -1005,6 +1017,10 @@ func (s *Server) register() {
 
 	addTool(s, &mcp.Tool{Name: "vm_start", Description: "Boot a stopped VM again (stopped by vm_stop, from the web UI, or exited on its own): a cold boot from its disk, with the same disk, firmware variables and snapshots. Record/replay VMs cannot be restarted.", Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false)}},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in startIn) (*mcp.CallToolResult, lifecycleOut, error) {
+			start := time.Now()
+			if _, err := regexp.Compile(in.WaitFor); err != nil {
+				return nil, lifecycleOut{}, fmt.Errorf("wait_for_serial: %w", err)
+			}
 			if err := s.mgr.Start(ctx, in.VMID); err != nil {
 				return nil, lifecycleOut{}, err
 			}
@@ -1013,7 +1029,8 @@ func (s *Server) register() {
 			if err != nil {
 				return nil, out, err
 			}
-			return nil, out, waitBoot(ctx, vm, 0, in.bootWait, &out)
+			out, err = s.bootTask(ctx, start, vm, 0, in.bootWait, out)
+			return nil, out, err
 		})
 
 	addTool(s, &mcp.Tool{Name: "vm_stop", Description: "Power a VM off and keep it (disk, snapshots) for vm_start. By default the guest is asked to shut down (ACPI) and killed after 30 s; force kills it at once, like pulling the plug. Use force for a hung guest.", Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)}},
@@ -1030,6 +1047,10 @@ func (s *Server) register() {
 
 	addTool(s, &mcp.Tool{Name: "vm_reset", Description: "Hard reset, like the machine's reset button: QEMU restarts the machine at once without the guest's knowledge (unwritten data is lost; the disk is kept). Works on a hung or panicked guest; a paused VM runs again afterwards. For an orderly reboot use vm_reboot.", Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)}},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in startIn) (*mcp.CallToolResult, lifecycleOut, error) {
+			start := time.Now()
+			if _, err := regexp.Compile(in.WaitFor); err != nil {
+				return nil, lifecycleOut{}, fmt.Errorf("wait_for_serial: %w", err)
+			}
 			vm, err := s.mgr.Get(in.VMID)
 			if err != nil {
 				return nil, lifecycleOut{}, err
@@ -1041,12 +1062,16 @@ func (s *Server) register() {
 			if err := s.mgr.Reset(ctx, in.VMID); err != nil {
 				return nil, lifecycleOut{}, err
 			}
-			out := lifecycleOut{OK: true, Message: "VM reset"}
-			return nil, out, waitBoot(ctx, vm, cursor, in.bootWait, &out)
+			out, err := s.bootTask(ctx, start, vm, cursor, in.bootWait, lifecycleOut{OK: true, Message: "VM reset"})
+			return nil, out, err
 		})
 
 	addTool(s, &mcp.Tool{Name: "vm_reboot", Description: "Orderly reboot: asks the guest, through its guest agent, to reboot itself (services stop, disks are flushed), and returns once QEMU sees the machine reset (and, optionally, the guest is up again). Needs a running guest agent; otherwise use vm_reset.", Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false)}},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in rebootIn) (*mcp.CallToolResult, lifecycleOut, error) {
+			start := time.Now()
+			if _, err := regexp.Compile(in.WaitFor); err != nil {
+				return nil, lifecycleOut{}, fmt.Errorf("wait_for_serial: %w", err)
+			}
 			vm, err := s.mgr.Get(in.VMID)
 			if err != nil {
 				return nil, lifecycleOut{}, err
@@ -1055,16 +1080,24 @@ func (s *Server) register() {
 			if con, err := vm.Console(); err == nil {
 				cursor = con.End()
 			}
-			res, err := s.mgr.Reboot(ctx, in.VMID, time.Duration(capInt(in.TimeoutS, 180, 1800))*time.Second)
-			if err != nil {
-				return nil, lifecycleOut{}, err
+			// The shutdown alone may take minutes: all of it is the task.
+			out, t, err := orTask(ctx, s, start, in.Wait, "vm_reboot", vm.ID, "Reboot of "+vmLabel(vm), func(ctx context.Context, _ *vmm.TaskRun) (lifecycleOut, error) {
+				res, err := s.mgr.Reboot(ctx, in.VMID, time.Duration(capInt(in.TimeoutS, 180, 1800))*time.Second)
+				if err != nil {
+					return lifecycleOut{}, err
+				}
+				out := lifecycleOut{OK: true, Message: "guest rebooted", Event: &res.Event}
+				if res.Event.Type == "shutdown" {
+					out.Message = "the guest powered off instead of rebooting; vm_start boots it again"
+					return out, nil
+				}
+				err = waitBoot(ctx, vm, cursor, in.bootWait, &out)
+				return out, err
+			})
+			if t != nil {
+				out = lifecycleOut{OK: true, Message: "still rebooting: " + followTask, Task: t}
 			}
-			out := lifecycleOut{OK: true, Message: "guest rebooted", Event: &res.Event}
-			if res.Event.Type == "shutdown" {
-				out.Message = "the guest powered off instead of rebooting; vm_start boots it again"
-				return nil, out, nil
-			}
-			return nil, out, waitBoot(ctx, vm, cursor, in.bootWait, &out)
+			return nil, out, err
 		})
 
 	addTool(s, &mcp.Tool{Name: "snapshot_create", Description: "Save the full VM state (RAM, CPU, devices, disk) under a name. Takes a few seconds; the guest pauses meanwhile. With gdb holding the guest stopped (a dbg_* breakpoint), the debugger stays attached and the snapshot captures that exact stop."},

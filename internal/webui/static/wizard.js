@@ -535,6 +535,11 @@ function wizard(overview, go) {
     message('info', source() === 'iso' ? `Starting the install of ${a.iso}…` : 'Creating the VM… (a Windows or stealth VM takes up to a minute; a profile until its setup is ready)');
     try {
       const r = await callTool('vm_create', a);
+      if (!r.vm) { // a profile, still at work
+        message('info', `Setting up profile ${a.profile}: its task has the result.`);
+        go('tasks');
+        return;
+      }
       message('info', `VM ${r.vm.name || r.vm.id} (${r.vm.id}) created.`);
       go(`vm:${r.vm.id}`);
     } catch (e) {

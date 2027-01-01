@@ -87,7 +87,32 @@ func callE(t *testing.T, tool string, args obj, allowErr bool) (obj, error) {
 		}
 		return out, fmt.Errorf("%s", msg.String())
 	}
+	// A boot longer than the call goes on as a task, with the same result.
+	switch tool {
+	case "vm_create", "vm_start", "vm_reset", "vm_reboot":
+		if id := str(out, "task", "id"); id != "" {
+			return followTask(t, tool, id, allowErr)
+		}
+	}
 	return out, nil
+}
+
+func followTask(t *testing.T, tool, id string, allowErr bool) (obj, error) {
+	t.Helper()
+	for {
+		task, _ := callE(t, "task_info", obj{"task_id": id, "wait": 45}, false)
+		if str(task, "ended") == "" {
+			continue
+		}
+		if str(task, "state") != "done" {
+			if !allowErr {
+				t.Fatalf("%s: %s", tool, str(task, "error"))
+			}
+			return obj{}, fmt.Errorf("%s", str(task, "error"))
+		}
+		res, _ := task["result"].(map[string]any)
+		return res, nil
+	}
 }
 
 // fire starts a call in the background and ignores its result: for guest

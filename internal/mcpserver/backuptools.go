@@ -145,7 +145,7 @@ func (s *Server) registerBackupTools() {
 			}
 			return nil, taskListOut{Tasks: s.VisibleTasks(ctx, in.VMID, in.Running, in.Limit)}, nil
 		})
-	addTool(s, &mcp.Tool{Name: "task_info", Description: "A task with its whole log and result; wait=N waits up to N seconds for it to end.",
+	addTool(s, &mcp.Tool{Name: "task_info", Description: "A task with its whole log and result; wait=N waits up to N seconds for it to end. Many clients give up on a call after 60 s: wait=45, and call again while it runs.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in taskIDIn) (*mcp.CallToolResult, *vmm.Task, error) {
 			t, err := s.mgr.TaskInfo(ctx, in.TaskID, time.Duration(min(max(in.Wait, 0), 600))*time.Second)

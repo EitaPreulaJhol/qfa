@@ -5,8 +5,10 @@
 Agents start from a **profile** instead of assembling a VM field by field, so
 every session begins from the same, known state. `vm_create profile=NAME`
 builds the whole setup in one call (kernel, network, debugger VM with kd
-attached, VBS, snapshot `clean`) and returns when it is ready, with the
-playbook of next steps in `profile.next`:
+attached, VBS, snapshot `clean`) and returns it with the playbook of next
+steps in `profile.next`. After 45 s (`wait`) it returns a task instead, whose
+result has all that (`task_info`), and the setup goes on; `task_cancel`
+destroys the VMs made so far:
 
 | Profile | Setup | Ready in |
 |---|---|---|

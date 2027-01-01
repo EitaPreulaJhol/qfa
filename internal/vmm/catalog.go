@@ -240,7 +240,7 @@ func (m *Manager) quickCreate(ctx context.Context, t *TaskRun, sys *CatalogOS, c
 		return nil, err
 	}
 	res.VMID = vm.ID
-	t.setVM(vm.ID)
+	t.SetVM(vm.ID)
 	t.setStep(stepBoot)
 	t.SetProgress(0.85)
 	t.Logf("VM %s started: waiting for its first boot", vm.ID)
@@ -407,7 +407,8 @@ func (t *TaskRun) setStep(s string) {
 	t.mu.Unlock()
 }
 
-func (t *TaskRun) setVM(id string) {
+// SetVM names the VM a task made or works on.
+func (t *TaskRun) SetVM(id string) {
 	t.mu.Lock()
 	t.VM = id
 	t.mu.Unlock()

@@ -78,7 +78,7 @@ func applyProfile(in *createIn, p profile.Profile) {
 
 // createProfile builds a profile's whole setup. On failure the VMs it
 // created are destroyed and the error lists the steps that ran.
-func (s *Server) createProfile(ctx context.Context, in createIn) (createOut, error) {
+func (s *Server) createProfile(ctx context.Context, t *vmm.TaskRun, in createIn) (createOut, error) {
 	p, err := s.profiles().Get(in.Profile)
 	if err != nil {
 		return createOut{}, err
@@ -88,7 +88,10 @@ func (s *Server) createProfile(ctx context.Context, in createIn) (createOut, err
 	}
 	applyProfile(&in, p)
 	po := &profileOut{Name: p.Name, Snapshot: p.Snapshot, Next: p.Next, Durations: map[string]string{}}
-	step := func(format string, a ...any) { po.Setup = append(po.Setup, fmt.Sprintf(format, a...)) }
+	step := func(format string, a ...any) {
+		po.Setup = append(po.Setup, fmt.Sprintf(format, a...))
+		t.Logf(format, a...)
+	}
 	timed := func(name string, t0 time.Time) { po.Durations[name] = time.Since(t0).Round(time.Second).String() }
 	if p.KernelPreset != "" && in.Kernel == "" {
 		if in.Kernel, err = latestKernel(s.bld, p.KernelPreset); err != nil {
@@ -144,11 +147,13 @@ func (s *Server) createProfile(ctx context.Context, in createIn) (createOut, err
 		return fail(err)
 	}
 	created = append([]string{vm.ID}, created...)
+	t.SetVM(vm.ID)
 	step("created VM %s (%s)", vm.ID, in.Image)
 	if dbgVM != nil {
 		step("created debugger VM %s (%s)", dbgVM.ID, dbgVM.Image)
 	}
-	out := createOut{VM: vm.Meta, Profile: po}
+	meta := vm.Meta
+	out := createOut{VM: &meta, Profile: po}
 
 	if vm.OS == "windows" {
 		if err := waitWindows(ctx, vm, 15*time.Minute); err != nil {
@@ -257,7 +262,7 @@ func (s *Server) createProfile(ctx context.Context, in createIn) (createOut, err
 		step("snapshot %q saved", p.Snapshot)
 	}
 	if m, err := s.mgr.Get(vm.ID); err == nil {
-		out.VM = m.Meta
+		meta = m.Meta
 	}
 	return out, nil
 }
