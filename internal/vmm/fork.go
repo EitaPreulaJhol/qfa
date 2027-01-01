@@ -128,10 +128,9 @@ func (m *Manager) Fork(ctx context.Context, id string, o ForkOptions) (*ForkResu
 	defer os.Remove(tmpTop)
 	defer os.Remove(tmpState)
 
+	// Whatever stops the fork from here on, the source must run again: what
+	// QEMU has begun is ended first, not left to itself.
 	freeze := time.Now()
-	if err := q.Execute(ctx, "stop", nil, nil); err != nil {
-		return nil, err
-	}
 	resumed := false
 	resume := func() {
 		if !resumed && res.SourceState == "running" {
@@ -140,6 +139,9 @@ func (m *Manager) Fork(ctx context.Context, id string, o ForkOptions) (*ForkResu
 		resumed = true
 	}
 	defer resume()
+	if err := q.Execute(ctx, "stop", nil, nil); err != nil {
+		return nil, err
+	}
 	if out, err := exec.CommandContext(ctx, "qemu-img", "create", "-q", "-u", "-f", "qcow2", "-F", "qcow2",
 		"-b", backing, tmpTop, fmt.Sprintf("%dG", src.DiskGiB)).CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("qemu-img create: %v: %s", err, out)
@@ -151,7 +153,8 @@ func (m *Manager) Fork(ctx context.Context, id string, o ForkOptions) (*ForkResu
 	}, nil); err != nil {
 		return nil, fmt.Errorf("open fork layer: %w", err)
 	}
-	err = q.RunJob(ctx, "blockdev-backup", map[string]any{"device": nodes[0], "target": "qfafork", "sync": "top"})
+	// Only what the VM wrote: short enough to let it end.
+	err = q.RunJob(context.WithoutCancel(ctx), "blockdev-backup", map[string]any{"device": nodes[0], "target": "qfafork", "sync": "top"})
 	_ = q.Execute(context.WithoutCancel(ctx), "blockdev-del", map[string]any{"node-name": "qfafork"}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("freeze disk: %w", err)
@@ -256,17 +259,32 @@ func migrationCaps(on bool) map[string]any {
 
 // migrateToFile saves the (stopped) VM's state to uri's file and waits for
 // the migration to complete. mapped-ram writes each RAM page at a fixed
-// offset and leaves zero pages out, which keeps the file sparse.
+// offset and leaves zero pages out, which keeps the file sparse. If ctx ends
+// it cancels the migration: one that goes on would stop the VM when it is
+// complete, long after the caller has resumed it.
 func migrateToFile(ctx context.Context, q qmpExecutor, file string) error {
 	if err := q.Execute(ctx, "migrate-set-capabilities", migrationCaps(true), nil); err != nil {
 		return err
 	}
 	// Snapshots (savevm) refuse mapped-ram: switch it off again.
 	defer q.Execute(context.WithoutCancel(ctx), "migrate-set-capabilities", migrationCaps(false), nil)
-	if err := q.Execute(ctx, "migrate", map[string]any{"uri": "file:" + file}, nil); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return waitMigration(ctx, q)
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	if err := q.Execute(dctx, "migrate", map[string]any{"uri": "file:" + file}, nil); err != nil {
+		return err
+	}
+	err := waitMigration(ctx, q)
+	if ctx.Err() != nil {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		_ = q.Execute(cctx, "migrate_cancel", nil, nil)
+		_ = waitMigration(cctx, q)
+		return ctx.Err()
+	}
+	return err
 }
 
 type qmpExecutor interface {
